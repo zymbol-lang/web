@@ -123,7 +123,8 @@ class FunctionCtx {
     this.curSrc = { file: 0, line: 0, column: 0 };
     /** Names some `\` in this body ends (ZYVM-005). */
     this.destroyable = new Set();
-    /** Temporaries holding a call's result, not yet shown to be a number (ZYVM-022). */
+    /** Temporaries holding a call's result or a literal, not yet shown to be a
+     *  number (ZYVM-022; a literal since BUG-ZYE-011). */
     this.callResults = new Set();
   }
 
@@ -190,6 +191,7 @@ class FunctionCtx {
   emit(ins) {
     switch (ins[0]) {
       case 'Call': case 'CallDynamic': case 'CallBuiltin':
+      case 'NewArray': case 'MakeTuple': case 'MakeNamedTuple':
         this.callResults.add(ins[1]); break;
       case 'AddInt': case 'SubInt': case 'MulInt': case 'DivInt': case 'ModInt': case 'PowInt':
       case 'AddFloat': case 'SubFloat': case 'MulFloat': case 'DivFloat': case 'PowFloat':
@@ -423,7 +425,10 @@ export class Compiler {
     if (!program.module_decl) {
       const reachable = new Set();
       for (const s of program.statements) {
-        if (s.k === 'FunctionDecl') for (const n of mentionedNames(s.body)) reachable.add(n);
+        // A parameter shadows the file variable of its name (BUG-ZYE-011).
+        if (s.k !== 'FunctionDecl') continue;
+        const own = new Set(s.parameters.map(p => p.name));
+        for (const n of mentionedNames(s.body)) if (!own.has(n)) reachable.add(n);
       }
       for (const s of program.statements) {
         if (s.k !== 'Assignment') continue;
@@ -951,6 +956,53 @@ export class Compiler {
           Compiler.releaseStateTemps(g, [t, rIdx], ctx);
           ctx.emit(['DetachGlobal', g, t]);
           ctx.emit(['ArrayRemove', t, rIdx]);
+          ctx.emit(['StoreGlobal', g, t]);
+          return;
+        }
+        break;
+      }
+      // `a$+[i] v` and `a$-[i..j]`, edited where they are, as `$-[i]` (BUG-ZYE-014).
+      case 'CollectionInsert': {
+        const recv = receiverOf(v.collection);
+        if (recv.k === 'Own') {
+          const reg = ctx.getReg(name);
+          const rIdx = this.compileExpr(v.index, ctx);
+          const rElem = this.compileExpr(v.element, ctx);
+          if (recv.slot !== null) ctx.emit(['DetachGlobal', recv.slot, reg]);
+          ctx.emit(['ArrayInsert', reg, rIdx, rElem]);
+          if (recv.slot !== null) ctx.emit(['StoreGlobal', recv.slot, reg]);
+          return;
+        }
+        if (recv.k === 'State') {
+          const g = recv.slot;
+          const t = this.compileExpr(v.collection, ctx);
+          const rIdx = this.compileExpr(v.index, ctx);
+          const rElem = this.compileExpr(v.element, ctx);
+          Compiler.releaseStateTemps(g, [t, rIdx, rElem], ctx);
+          ctx.emit(['DetachGlobal', g, t]);
+          ctx.emit(['ArrayInsert', t, rIdx, rElem]);
+          ctx.emit(['StoreGlobal', g, t]);
+          return;
+        }
+        break;
+      }
+      case 'CollectionRemoveRange': {
+        const recv = receiverOf(v.collection);
+        if (recv.k === 'Own') {
+          const reg = ctx.getReg(name);
+          const rLo = this.compileRemoveRangeBounds(v, reg, ctx);
+          if (recv.slot !== null) ctx.emit(['DetachGlobal', recv.slot, reg]);
+          ctx.emit([Compiler.removeRangeOp(v), reg, rLo]);
+          if (recv.slot !== null) ctx.emit(['StoreGlobal', recv.slot, reg]);
+          return;
+        }
+        if (recv.k === 'State') {
+          const g = recv.slot;
+          const t = this.compileExpr(v.collection, ctx);
+          const rLo = this.compileRemoveRangeBounds(v, t, ctx);
+          Compiler.releaseStateTemps(g, [t, rLo, rLo + 1], ctx);
+          ctx.emit(['DetachGlobal', g, t]);
+          ctx.emit([Compiler.removeRangeOp(v), t, rLo]);
           ctx.emit(['StoreGlobal', g, t]);
           return;
         }
@@ -1929,6 +1981,10 @@ export class Compiler {
           const id = unwrapGroup(call.arguments[i]);
           if (id.k === 'Identifier' && ctx.regOf(id.name) === undefined && this.globalVarMap.has(id.name)) {
             toStore.push([this.globalVarMap.get(id.name), reg]);
+          } else if (id.k === 'Identifier' && ctx.name === '<main>' && this.fileVarMap.has(id.name)) {
+            // BUG-ZYE-011: a file variable a function captures is mirrored in a
+            // slot; the write that came back has to reach it too.
+            toStore.push([this.fileVarMap.get(id.name), reg]);
           }
         }
         ctx.emit(['Call', dst, funcIdx, argRegs]);
@@ -2611,16 +2667,24 @@ export class Compiler {
 
   compileCollectionRemoveRange(cr, ctx) {
     const rColl = this.compileExpr(cr.collection, ctx);
+    const rLo = this.compileRemoveRangeBounds(cr, rColl, ctx);
+    const dst = ctx.allocTemp();
+    ctx.emit(['CopyReg', dst, rColl]);
+    ctx.emit([Compiler.removeRangeOp(cr), dst, rLo]);
+    return dst;
+  }
+
+  /** The bounds of `$-[a..b]` / `$-[a:n]` in a consecutive pair; returns the first. */
+  compileRemoveRangeBounds(cr, rColl, ctx) {
     const [rLo, rHi] = ctx.allocTempPair();
     if (cr.start) { const r = this.compileExpr(cr.start, ctx); ctx.emit(['CopyReg', rLo, r]); }
     else ctx.emit(['LoadInt', rLo, 1]);
     if (cr.end) { const r = this.compileExpr(cr.end, ctx); ctx.emit(['CopyReg', rHi, r]); }
     else ctx.emit(['ArrayLen', rHi, rColl]);
-    const dst = ctx.allocTemp();
-    ctx.emit(['CopyReg', dst, rColl]);
-    ctx.emit([cr.count_based && cr.end ? 'ArrayRemoveCount' : 'ArrayRemoveRange', dst, rLo]);
-    return dst;
+    return rLo;
   }
+
+  static removeRangeOp(cr) { return cr.count_based && cr.end ? 'ArrayRemoveCount' : 'ArrayRemoveRange'; }
 
   // ── Higher-order operators ─────────────────────────────────────────────────
 

@@ -1702,9 +1702,8 @@ export class Machine {
               case T_ARRAY: case T_TUPLE: {
                 const what = coll.t === T_ARRAY ? 'array' : 'tuple';
                 if (iv - 1 > coll.items.length) throw indexMsg(`$+[${iv}] index out of bounds for ${what} of length ${coll.items.length}`);
-                const items = cloneItems(coll.items);
-                items.splice(iv - 1, 0, retain(val));
-                put(R, base + ins.a, coll.t === T_ARRAY ? new ZArray(items) : new ZTuple(items)); break;
+                // In place when the register is the only owner, as `$-[i]` (BUG-ZYE-014).
+                this.mutAt(R, base + ins.a).items.splice(iv - 1, 0, retain(val)); break;
               }
               case T_STR: {
                 const cps = codePoints(coll);
@@ -1739,9 +1738,9 @@ export class Machine {
             }
             switch (t) {
               case T_ARRAY: case T_TUPLE: {
-                const items = cloneItems(coll.items);
-                if (a <= b && b <= items.length) for (const v of items.splice(a, b - a)) release(v);
-                put(R, base + ins.a, t === T_ARRAY ? new ZArray(items) : new ZTuple(items)); break;
+                // In place when the register is the only owner (BUG-ZYE-014).
+                if (a < b && b <= coll.items.length) for (const v of this.mutAt(R, base + ins.a).items.splice(a, b - a)) release(v);
+                break;
               }
               case T_DICT: throw typeMsg(dictNotPositional('d$-[a..b]', firstKey(coll)));
               case T_STR: { const cps = codePoints(coll); if (a <= b && b <= cps.length) cps.splice(a, b - a); R[base + ins.a] = fromCps(cps); break; }

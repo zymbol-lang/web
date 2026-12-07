@@ -11389,6 +11389,10 @@ export class Interpreter {
         || (expr.op === '$?' && plainOperand(expr.arg))
         || (own && expr.op === '$+' && plainOperand(expr.arg))
         || (own && expr.op === '$-[i]' && plainOperand(expr.index))
+        // BUG-ZYE-014: inserting and removing a run, too.
+        || (own && expr.op === '$+[i]' && plainOperand(expr.index) && plainOperand(expr.arg))
+        || (own && expr.op === '$-[i:n]' && plainOperand(expr.start) && plainOperand(expr.count))
+        || (own && expr.op === '$-[i..j]' && plainOperand(expr.range?.from) && plainOperand(expr.range?.to))
         || (own && expr.op === '$++' && (expr.items ?? []).every(plainOperand)));
       col = keepsNothing ? env.peek(expr.obj.name) : null;
       if (col?.type !== 'arr' && col?.type !== 'str') col = await this.eval(expr.obj, env);
@@ -11557,7 +11561,13 @@ export class Interpreter {
           throw new ZyRuntimeError(`$+[${nRaw}] index out of bounds for tuple of length ${L}`, '##Index');
         }
         const v = await arg();
-        if (col.type === 'arr') { const r=[...col.v]; r.splice(i,0,v); return mkArr(r); }
+        if (col.type === 'arr') {
+          // In place when the variable is the only holder, as `$+` (BUG-ZYE-014).
+          if (own && col.own) { col.v.splice(i, 0, v); return col; }
+          const r = mkArr([...col.v]); r.v.splice(i, 0, v);
+          if (own) r.own = true;
+          return r;
+        }
         if (col.type === 'str') {
           needCharStr(v, `$+[i] on string requires char or string element, got ${typeLabel(v)}`);
           const r=[...col.v]; r.splice(i,0,this.display(v)); return mkStr(r.join(''));
@@ -11656,7 +11666,12 @@ export class Interpreter {
           throw new ZyRuntimeError(
             `$-[${sv}:${nv}] out of bounds for collection of length ${len}`, '##Index');
         const si = resolveIdx(sv, len);
-        if (col.type === 'arr')   { const r=[...col.v]; r.splice(si, nv); return mkArr(r); }
+        if (col.type === 'arr') {
+          if (own && col.own) { col.v.splice(si, nv); return col; }
+          const r = mkArr([...col.v]); r.v.splice(si, nv);
+          if (own) r.own = true;
+          return r;
+        }
         if (col.type === 'str')   { const r=[...col.v]; r.splice(si, nv); return mkStr(r.join('')); }
         if (col.type === 'tuple') { const r=[...col.v]; r.splice(si, nv); return { type:'tuple', v:r, keys:col.keys?[...col.keys].filter((_,i)=>i<si||i>=si+nv):null }; }
         notSupported('$-[i:n]');
@@ -11672,7 +11687,13 @@ export class Interpreter {
         const [fi, tiEx] = rangeBounds(fv, tv, len, 'remove');
         const ti = tiEx - 1;
         const count = ti - fi + 1;
-        if (col.type === 'arr')   { const r=[...col.v]; r.splice(fi,count); return mkArr(r); }
+        if (col.type === 'arr') {
+          // In place when the variable is the only holder (BUG-ZYE-014).
+          if (own && col.own) { col.v.splice(fi, count); return col; }
+          const r = mkArr([...col.v]); r.v.splice(fi, count);
+          if (own) r.own = true;
+          return r;
+        }
         if (col.type === 'str')   { const r=[...col.v]; r.splice(fi,count); return mkStr(r.join('')); }
         if (isDict(col))
           throw new ZyRuntimeError(Interpreter.notPositionalMsg('d$-[a..b]', col.keys), '##Type');
