@@ -208,6 +208,8 @@ import * as casemap from './casemap.js';
 // Extended grapheme clusters (D-19): UAX #29 from the Unicode version of the
 // Rust engines' `unicode-segmentation`, for `std/text` and `std/term` alike.
 import { graphemes as segmentGraphemes } from './graphemes.js';
+// std/text's utf8 and from_utf8 (C-2): a text's bytes and back, as Rust has them.
+import { utf8Of, fromUtf8, notAByte, notUtf8 } from './utf8.js';
 // The NFC every name is read in (D-20), from the crate's Unicode version.
 import { nfc } from './normalize.js';
 // The three doors between a value and its spellings (D-25).
@@ -530,6 +532,14 @@ export class ZyRuntimeError extends ZyError {
     this.kindDeclared = errType !== undefined;
   }
 }
+// The one set of escapes of a String and a Char (D-30), as Rust's lexer has it
+// (zymbol-lexer/src/literals.rs): an escape is for what cannot stand in the
+// literal as it is, never a way to write a character.
+const ESCAPES = new Map([['n', '\n'], ['t', '\t'], ['r', '\r'], ['0', '\0'], ['\\', '\\'],
+                         ["'", "'"], ['"', '"'], ['{', '{'], ['}', '}']]);
+const invalidEscape = (e, at) => new ZyStaticError(`invalid escape sequence: '\\${e}'`, at,
+  "the escapes are \\n \\t \\r \\0 \\\\ \\' \\\" \\{ \\} — a backslash is written \\\\, and any other character as it is");
+
 export class ZyStaticError extends Error {
   // The line goes in `zyLine`, which is where `checkSource` reads it from —
   // exactly as `ZyError` does. It used to be dropped: the constructor took one
@@ -1284,9 +1294,12 @@ export class Lexer {
       if (this.ch() === '\\') {
         this.consume();
         const e = this.consume();
-        // \{ and \} produce literal braces (not interpolation delimiters).
-        // `\r` is a carriage return, as in Rust's lexer (BUG-ZYE-013).
-        cur += e === 'n' ? '\n' : e === 't' ? '\t' : e === 'r' ? '\r' : e;
+        // One set of escapes for a String and a Char (D-30), and anything
+        // else an error: it used to be kept without its backslash, so
+        // `"\s"` reached grep as `s`. \{ and \} produce literal braces (not
+        // interpolation delimiters); `\r` is a carriage return (BUG-ZYE-013).
+        if (!ESCAPES.has(e)) throw invalidEscape(e, this.at());
+        cur += ESCAPES.get(e);
       } else if (this.ch() === '{') {
         if (cur) { parts.push({ t: 'lit', v: cur }); cur = ''; }
         this.consume();
@@ -1401,21 +1414,16 @@ export class Lexer {
       this.consume();
       if (this.pos >= this.src.length) throw new ZyStaticError('unterminated char literal', this.at());
       const e = this.consume();
-      if (!['n', 't', 'r', "'", '\\', '0'].includes(e)) {
-        // The Rust table and nothing else: `'\q'` used to be the letter q.
-        throw new ZyStaticError(`invalid escape sequence: '\\${e}'`, this.at());
-      }
+      // The Rust table and nothing else: `'\q'` used to be the letter q. The
+      // same set as a String's since D-30.
+      if (!ESCAPES.has(e)) throw invalidEscape(e, this.at());
       // Escape table mirrors Lexer::lex_char in zymbol-lexer/src/literals.rs. This used to
       // take the character after the backslash verbatim, so '\n' lexed as the letter "n" —
       // a pattern like `'\n' => …` then silently never matched a real newline (and did match
       // the letter n). That is why Enter did nothing in TUI programs under the web
       // interpreter while working under the CLI: every arrow key is a literal glyph ('↑')
       // and was unaffected, but Enter is delivered as '\n' and fell through to the wildcard.
-      ch = e === 'n' ? '\n'
-         : e === 't' ? '\t'
-         : e === 'r' ? '\r'
-         : e === '0' ? '\0'
-         : e;                 // \' \\ and anything else: the character itself
+      ch = ESCAPES.get(e);
     } else {
       ch = this.consume();
     }
@@ -3133,7 +3141,11 @@ export class Parser {
     const first = this.parseExpr();
     const juxtStart = new Set(['STR', 'IDENT', 'NUM', 'FLOAT', 'CHAR', 'BOOL']);
     const items = [first];
-    while (this.peek().line === this.prevEndLine() && juxtStart.has(this.peek().type)) {
+    // A `|` opens the bare bars `|n|` (D-25) unless it closes the bars it is
+    // in, as in parseRHS: `f("ab" |0x41|)` and `["x" |0x41|]` were refused
+    // here while both Rust engines ran them (found writing C-2's probes).
+    while (this.peek().line === this.prevEndLine()
+           && (juxtStart.has(this.peek().type) || (this.check('VBAR') && !this.barDepth))) {
       items.push(this.parseExpr());
     }
     if (items.length === 1) return first;
@@ -8508,7 +8520,7 @@ export const STDLIB_ARITIES = new Map([
   ['std/io',     new Map([['read',1],['write',2],['append',2],['exists',1],['delete',1],['list',1],['mkdir',1],['read_bytes',1],['write_bytes',2]])],
   ['std/net',    new Map([['get',-1],['post',-1],['post_json',-1],['head',-1],['timeout',1]])],
   ['std/term',   new Map([['width',1],['pad_left',2],['pad_right',2],['center',2],['truncate',2]])],
-  ['std/text',   new Map([['upper',1],['lower',1],['fold',1],['graphemes',1]])],
+  ['std/text',   new Map([['upper',1],['lower',1],['fold',1],['graphemes',1],['utf8',1],['from_utf8',1]])],
   ['std/bits',   bitsRules.FUNCTIONS],
   // Everything but `now` takes an optional trailing zone, so everything but
   // `now` is variadic.
@@ -9160,6 +9172,22 @@ export function buildStdlibModule(name, vfs = null) {
       if (v?.type === 'str') return mkStr(casemap.fold(v.v));
       if (v?.type === 'char') return mkChar(casemap.foldChar(v.v));
       throw wrong('fold', v);
+    }});
+    // A text's bytes in UTF-8, one Char 0x00–0xFF each, and back (C-2).
+    exports.set('utf8', { type: 'func', name: 'utf8', native: true, call: args => {
+      const v = args[0];
+      if (v?.type === 'str' || v?.type === 'char') return mkStr(utf8Of(v.v));
+      throw wrong('utf8', v);
+    }});
+    // Bytes that are not UTF-8 are data from outside: a soft ##IO, as
+    // io::read gives for the same file. A Char past 0xFF is no byte: ##Range.
+    exports.set('from_utf8', { type: 'func', name: 'from_utf8', native: true, call: args => {
+      const v = args[0];
+      if (v?.type !== 'str' && v?.type !== 'char') throw wrong('from_utf8', v);
+      const r = fromUtf8(v.v);
+      if ('notAByte' in r) throw new ZyError(notAByte(r.notAByte));
+      if ('valid' in r) return { type: 'error', errType: '##IO', v: notUtf8(r.valid) };
+      return mkStr(r.text);
     }});
     return { type: 'module', exports };
   }
