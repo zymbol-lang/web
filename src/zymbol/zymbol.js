@@ -3262,7 +3262,18 @@ export class Parser {
     if (this.inMatchBody) return left;
     const cmp = { EQ:'==', NEQ:'<>', LT:'<', GT:'>', LTE:'<=', GTE:'>=' };
     const op  = cmp[this.peek().type];
-    if (op) { this.adv(); left = { type:'BinOp', op, left, right: this.parseAdditive(), line }; }
+    if (op) {
+      this.adv();
+      left = { type:'BinOp', op, left, right: this.parseAdditive(), line };
+      // D-31: `..` binds tighter than a comparison, so `a < b..c` compares
+      // with a range, and a range is not a value (D4). The Rust engines refuse
+      // it with this sentence; without this, the `..` was left for the
+      // statement and `? 1 < 2..3 { … }` said "expected '{' to start block".
+      if (this.check('RANGE')) {
+        throw new ZyStaticError('ranges can only be used in for-each loops',
+          this.peek(), "write '@ name:a..b { … }'; a range is not a value");
+      }
+    }
     return left;
   }
   parseAdditive()       { return this.parseBinLeft(['PLUS','MINUS'], () => this.parseMultiplicative()); }
