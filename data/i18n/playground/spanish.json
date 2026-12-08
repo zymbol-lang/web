@@ -83,6 +83,8 @@
     "E020_help": "un parámetro de salida es la propia variable de quien llama mientras dura la llamada, así que una variable no puede ser dos de ellos — lo que escribiera uno lo perdería el otro; da a cada '<~' su propia variable",
     "E021": "'##!' no toma un Char desde la v0.0.12: trunca un Float",
     "E021_help": "un carácter pasa a su código con #|c|, y un código a su carácter con |n|",
+    "E022": "'{op}' requiere un valor numérico y recibió un String",
+    "E022_help": "para leer un texto como número, escribe #|texto|",
     "E_ARG_TYPE": "el argumento {index} es de tipo {got}, pero la función '{name}' espera {expected}",
     "E_TYPE": "el mensaje de un error es un String, y este es {type}",
     "E_TYPE_help": "construye antes el texto: ##{kind}(\"…\"), o ##{kind}(\"\" x) para convertir un valor en texto",

@@ -70,9 +70,19 @@ const indexOutOfBounds = (index, length, container) =>
 const indexZero = () => new VmErr('Index', 'index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)');
 const undefinedFunction = i => new VmErr('_', `undefined function index ${i}`);
 
+// The way to read a text as a number, named where a program reaches for a cast
+// or for `+` instead (GAP-ZYE-008).
+const TEXT_AS_NUMBER_HELP = '\nhelp: to read a text as a number, write #|text|';
+const castRefusal = (op, x) =>
+  `${op} requires a numeric value, got ${typeName(x)}${typeName(x) === 'String' ? TEXT_AS_NUMBER_HELP : ''}`;
+
 function arithTypeError(op, a, b) {
   const text = typeof a === 'string' || typeof b === 'string';
-  if (op === '+' && text) return '+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"';
+  // Text beside a number may also have meant reading the text as one —
+  // `"12" + 1` — and that way is named too (GAP-ZYE-008).
+  const num = v => typeof v === 'number' || isFloat(v);
+  if (op === '+' && text)
+    return `+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"${num(a) || num(b) ? TEXT_AS_NUMBER_HELP : ''}`;
   if (op === '/' && text) return '/ requires numeric operands — use $/ to split strings';
   if (op === '^') return `power operator requires numeric operands: ${typeName(a)}, ${typeName(b)}`;
   return `arithmetic requires numeric operands: ${typeName(a)}, ${typeName(b)}`;
@@ -1074,14 +1084,14 @@ export class Machine {
             const x = R[base + ins.b];
             if (typeof x === 'number') put(R, base + ins.a, new ZFloat(x));
             else if (isFloat(x)) put(R, base + ins.a, new ZFloat(x.v));
-            else throw typeMsg(`##. requires a numeric value, got ${typeName(x)}`);
+            else throw typeMsg(castRefusal('##.', x));
             break;
           }
           case 34: { // FloatToIntRound
             const x = R[base + ins.b];
             if (isFloat(x)) { const n = fromF64(roundHalfAway(x.v)); if (n === null) throw castOverflow('###'); put(R, base + ins.a, n); }
             else if (typeof x === 'number') put(R, base + ins.a, x);
-            else throw typeMsg(`### requires a numeric value, got ${typeName(x)}`);
+            else throw typeMsg(castRefusal('###', x));
             break;
           }
           case 35: { // FloatToIntTrunc
@@ -1090,7 +1100,7 @@ export class Machine {
             else if (typeof x === 'number') put(R, base + ins.a, x);
             // `##!` does not take a Char: its code is `#|c|` (D-25).
             else if (tagOf(x) === T_CHAR) throw typeMsg("##! requires a numeric value, got Char: a character's code is #|c|");
-            else throw typeMsg(`##! requires a numeric value, got ${typeName(x)}`);
+            else throw typeMsg(castRefusal('##!', x));
             break;
           }
           case 36: { // IntToChar — retired with `##'` (D-24), never emitted

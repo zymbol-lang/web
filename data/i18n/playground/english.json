@@ -84,6 +84,8 @@
     "E020_help": "an output parameter is the caller's own variable while the call lasts, so one variable cannot be two of them — what one wrote would be lost to the other; give each '<~' a variable of its own",
     "E021": "'##!' does not take a Char since v0.0.12: it truncates a Float",
     "E021_help": "a character becomes its code with #|c|, and a code its character with |n|",
+    "E022": "'{op}' requires a numeric value, got String",
+    "E022_help": "to read a text as a number, write #|text|",
     "E_ARG_TYPE": "argument {index} has type {got}, but function '{name}' expects {expected}",
     "E_TYPE": "an error's message is a String, got {type}",
     "E_TYPE_help": "build the text first: ##{kind}(\"…\"), or ##{kind}(\"\" x) to turn a value into it",

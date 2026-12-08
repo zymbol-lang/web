@@ -511,6 +511,10 @@ export class ZyError extends Error {
 // of its own — replaces the one that made it in the Rust engines, and is not
 // counted here either. This engine's calls live on the heap and would go on
 // far past it; the number is what makes a deep program answer the same.
+// The way to read a text as a number, appended on a line of its own to the
+// refusal of `###`, `##.` or `##!` of a String and of `+` between a text and a
+// number (GAP-ZYE-008, D-34): `TEXT_AS_NUMBER_HELP` in zymbol-common.
+const TEXT_AS_NUMBER_HELP = '\nhelp: to read a text as a number, write #|text|';
 const MAX_ACTIVE_CALLS = 10000;
 const DEPTH_EXCEEDED = `call depth exceeded: more than ${MAX_ACTIVE_CALLS} calls active at once`;
 
@@ -7409,6 +7413,12 @@ export class Checker {
             expr.line ?? operand?.line, null,
             'a character becomes its code with #|c|, and a code its character with |n|');
         }
+        // A String is refused by all three casts when it runs, every time; the
+        // form that reads one as a number is `#|text|` (GAP-ZYE-008).
+        if (this.inferType(operand) === 'String') {
+          this.error('E022', `'${expr.op}' requires a numeric value, got String`,
+            expr.line ?? operand?.line, { op: expr.op }, 'to read a text as a number, write #|text|');
+        }
         return;
       }
 
@@ -11116,7 +11126,10 @@ export class Interpreter {
         if (val.type !== 'int' && val.type !== 'float') {
           const _typeNames = { str:'String', int:'Integer', float:'Float', bool:'Bool', char:'Char', arr:'Array', tuple:'Tuple', unit:'Unit' };
           const typeName = _typeNames[val.type] ?? (val.type.charAt(0).toUpperCase() + val.type.slice(1));
-          throw new ZyRuntimeError(`${expr.op} requires a numeric value, got ${typeName}`, '##Type');
+          // A String gets the way to read it as a number, `#|text|`, which the
+          // casts' error never named (GAP-ZYE-008).
+          const help = typeName === 'String' ? TEXT_AS_NUMBER_HELP : '';
+          throw new ZyRuntimeError(`${expr.op} requires a numeric value, got ${typeName}${help}`, '##Type');
         }
         if (expr.op === '##.') return mkFloat(val.v);
         // A float with no integer form in range is a ##Range error, not the
@@ -12377,8 +12390,11 @@ export class Interpreter {
         // text on either side; with no text in sight `+` names the types like
         // the rest of the family (GLB-059, decided 2026-10-05).
         const text = l.type === 'str' || r.type === 'str';
+        // Text beside a number may also have meant reading the text as one —
+        // `"12" + 1` — and that way is named too (GAP-ZYE-008).
+        const num = v => v.type === 'int' || v.type === 'float';
         if (op === '+' && text)
-          throw new ZyRuntimeError(`+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"`, '##Type');
+          throw new ZyRuntimeError(`+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"${num(l) || num(r) ? TEXT_AS_NUMBER_HELP : ''}`, '##Type');
         // The same for `/` and its guidance about `$/` (GLB-090).
         if (op === '/' && text)
           throw new ZyRuntimeError(`/ requires numeric operands — use $/ to split strings`, '##Type');
