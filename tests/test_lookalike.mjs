@@ -57,6 +57,9 @@ const js = confusableHints(doc).filter(d => d.code === 'W_CONFUSABLE_NAME')
   .map(d => `${d.line}: ${d.message}`);
 
 // ── the language server ──────────────────────────────────────────────────────
+// It is shut down as the protocol asks (`shutdown` answered, then `exit`, then
+// the pipe closed) and killed if it is still there 5 s later: until 2026-12-16
+// every run of this test left a zymbol-lsp behind.
 function lsp() {
   return new Promise((resolve, reject) => {
     const p = spawn(bin, [], { stdio: ['pipe', 'pipe', 'ignore'] });
@@ -69,6 +72,16 @@ function lsp() {
     };
     const uri = 'file:///tmp/lookalike.zy';
     const timer = setTimeout(() => { p.kill(); reject(new Error('no diagnostics within 60 s')); }, 60000);
+    let diagnostics = null, closing = false, unanswered;
+    const close = () => {
+      if (closing) return;
+      closing = true;
+      clearTimeout(unanswered);
+      send({ method: 'exit' });
+      p.stdin.end();
+      const killer = setTimeout(() => p.kill('SIGKILL'), 5000);
+      p.on('exit', () => { clearTimeout(killer); resolve(diagnostics); });
+    };
     p.stdout.on('data', chunk => {
       buf = Buffer.concat([buf, chunk]);
       for (;;) {
@@ -81,11 +94,14 @@ function lsp() {
         if (msg.id === 1) {
           send({ method: 'initialized', params: {} });
           send({ method: 'textDocument/didOpen', params: { textDocument: { uri, languageId: 'zymbol', version: 1, text: doc } } });
-        } else if (msg.method === 'textDocument/publishDiagnostics' && msg.params.uri === uri) {
+        } else if (msg.method === 'textDocument/publishDiagnostics' && msg.params.uri === uri
+                   && diagnostics === null) {
           clearTimeout(timer);
+          diagnostics = msg.params.diagnostics;
           send({ id: 2, method: 'shutdown' });
-          send({ method: 'exit' });
-          resolve(msg.params.diagnostics);
+          unanswered = setTimeout(close, 5000);
+        } else if (msg.id === 2) {
+          close();
         }
       }
     });
