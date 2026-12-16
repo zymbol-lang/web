@@ -518,8 +518,21 @@ const TEXT_AS_NUMBER_HELP = '\nhelp: to read a text as a number, write #|text|';
 const MAX_ACTIVE_CALLS = 10000;
 const DEPTH_EXCEEDED = `call depth exceeded: more than ${MAX_ACTIVE_CALLS} calls active at once`;
 
+// A refusal of the JavaScript engine itself to make a text or a collection that
+// large is the browser's `##Memory` (D-35, MEMORY_LIMITS.md M-5): the Rust
+// engines raise one before the system is left without its reserve; here the
+// engine's own limit is the wall, and the tab is what the browser protects.
+// `null` for any other exception.
+export function engineMemoryRefusal(err) {
+  if (!(err instanceof RangeError)) return null;
+  const m = String(err.message ?? '');
+  if (!/invalid (string|array|typed array) length|array buffer allocation failed|out of memory/i.test(m)) return null;
+  return `out of memory: the browser's engine refused it (${m})`;
+}
+
 function errorKindOfMessage(message) {
   const m = String(message ?? '').toLowerCase();
+  if (m.startsWith('out of memory')) return '##Memory';
   if (m.startsWith('call depth exceeded')) return '##Depth';
   if (m.includes('overflow') || m.includes('out of range')) return '##Range';
   if (m.includes('no key')) return '##Key';
@@ -8494,6 +8507,7 @@ export const STDLIB_ARITIES = new Map([
   ['std/term',   new Map([['width',1],['pad_left',2],['pad_right',2],['center',2],['truncate',2]])],
   ['std/text',   new Map([['upper',1],['lower',1],['fold',1],['graphemes',1],['utf8',1],['from_utf8',1]])],
   ['std/bits',   bitsRules.FUNCTIONS],
+  ['std/mem',    new Map([['available',0],['reserve',0],['used',0],['total',0]])],
   // Everything but `now` takes an optional trailing zone, so everything but
   // `now` is variadic.
   ['std/time',   new Map([['now',0],['today',-1],['parts',-1],['of',-1],['format',-1],['add',-1],['diff',-1]])],
@@ -9097,6 +9111,21 @@ export function buildStdlibModule(name, vfs = null) {
   // std/bits — the bits of an integer and words of several bytes (D-28;
   // mirrors stdlib/bits.rs). The rules and the messages are bits.js; a message
   // carries no kind, so its words choose the family, as in both Rust engines.
+  // std/mem — the memory a program has (D-35, MEMORY_LIMITS.md M-5). A page
+  // cannot read the system's memory (`performance.memory` is Chrome's only, and
+  // deprecated), so every function is a soft `##IO` that says so; the Rust
+  // engines answer in bytes.
+  if (name === 'std/mem') {
+    const exports = new Map();
+    for (const fname of ['available', 'reserve', 'used', 'total']) {
+      exports.set(fname, { type: 'func', name: fname, native: true, call: () => ({
+        type: 'error', errType: '##IO',
+        v: `mem::${fname}: the browser does not let a page read the memory of the system`,
+      })});
+    }
+    return { type: 'module', exports };
+  }
+
   if (name === 'std/bits') {
     const exports = new Map();
     const held = v => !v ? undefined
@@ -10096,6 +10125,9 @@ export class Interpreter {
       result = await this.execBlock(stmt.tryBody, new Env(env));
     } catch (err) {
       if (err instanceof ZyErrorPropagate) throw err; // $!! propagates through try/catch
+      // The engine's own limit on a text or a collection: a `##Memory` (D-35).
+      const memory = engineMemoryRefusal(err);
+      if (memory) err = new ZyRuntimeError(memory, '##Memory');
       // An error raised with a kind keeps it; one that carries only a message
       // is read by the words, as the Rust engines read it.
       const errType = (err.errType && (err.errType !== '##_' || err.kindDeclared))

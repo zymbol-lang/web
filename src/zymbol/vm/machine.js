@@ -41,8 +41,18 @@ export class VmErr {
 }
 export class NotYet extends Error {}
 
+// The JavaScript engine's own refusal to make a text or a collection that
+// large: `##Memory` (D-35). zymbol.js's `engineMemoryRefusal`, kept here so the
+// machine depends on nothing of zymbol.js.
+function engineMemoryRefusal(err) {
+  const m = String(err?.message ?? '');
+  if (!/invalid (string|array|typed array) length|array buffer allocation failed|out of memory/i.test(m)) return null;
+  return `out of memory: the browser's engine refused it (${m})`;
+}
+
 function errorKindOfMessage(message) {
   const m = message.toLowerCase();
+  if (m.startsWith('out of memory')) return 'Memory';
   if (m.startsWith('call depth exceeded')) return 'Depth';
   if (m.includes('overflow') || m.includes('out of range')) return 'Range';
   if (m.includes('no key')) return 'Key';
@@ -2244,6 +2254,12 @@ export class Machine {
             throw new NotYet(`instruction ${ins.op} is not implemented yet`);
         }
       } catch (e) {
+        // The engine's own limit on a text or a collection is a `##Memory`
+        // that `!?` catches (D-35), not a crash of the whole run.
+        if (e instanceof RangeError) {
+          const memory = engineMemoryRefusal(e);
+          if (memory) e = new VmErr('Memory', memory);
+        }
         if (!(e instanceof VmErr)) throw e;
         if (e.at === undefined) e.at = [ip - 1, ci];
         if (e.abort) throw e;   // Rust returns these from `run`, past every `!?`
