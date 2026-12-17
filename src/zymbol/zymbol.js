@@ -8505,7 +8505,7 @@ export const STDLIB_ARITIES = new Map([
   ])],
   ['std/random', new Map([['entero',2],['rango',1],['peso_f64',0],['semilla',1]])],
   ['std/json',   new Map([['decode',1],['decode_map',2],['encode',1]])],
-  ['std/io',     new Map([['read',1],['write',2],['append',2],['exists',1],['delete',1],['list',1],['mkdir',1],['read_bytes',1],['write_bytes',2]])],
+  ['std/io',     new Map([['read',1],['write',2],['append',2],['exists',1],['delete',1],['list',1],['mkdir',1],['read_bytes',1],['write_bytes',2],['read_lines',3],['read_bytes_at',3]])],
   ['std/net',    new Map([['get',-1],['post',-1],['post_json',-1],['head',-1],['timeout',1]])],
   ['std/term',   new Map([['width',1],['pad_left',2],['pad_right',2],['center',2],['truncate',2]])],
   ['std/text',   new Map([['upper',1],['lower',1],['fold',1],['graphemes',1],['utf8',1],['from_utf8',1]])],
@@ -9009,6 +9009,50 @@ export function buildStdlibModule(name, vfs = null) {
         dirs.add(acc);
       }
       return mkUnit();
+    }});
+    // A file by parts, from a byte position the program keeps (D-36): the
+    // rules of zymbol_common::filepart, over the virtual file's bytes. Each
+    // call answers with the part and where the next one starts, -1 at the end.
+    const partArgs = (args, fn, unit) => {
+      if (args[0]?.type !== 'str' || args[1]?.type !== 'int' || args[2]?.type !== 'int')
+        throw new ZyError(`io::${fn}: expected (String, Int, Int)`);
+      const from = args[1].v, count = args[2].v;
+      // "out of range" makes both a ##Range, as in Rust (errorKindOfMessage).
+      if (from < 0) throw new ZyError(`io::${fn}: position ${from} is out of range: a position counts bytes from the start of the file, from 0`);
+      if (count < 1) throw new ZyError(`io::${fn}: count ${count} is out of range: read 1 ${unit} or more`);
+      return [norm(args[0].v), from, count];
+    };
+    // Each line without its \n or \r\n; a last line with no \n is a line, and
+    // a final \n leaves no empty line after it. A line that is not UTF-8 is
+    // the soft ##IO of io::read.
+    exports.set('read_lines', { type: 'func', name: 'read_lines', native: true, call: args => {
+      const [p, from, count] = partArgs(args, 'read_lines', 'line');
+      if (!files.has(p)) return ioErr(NOENT);
+      const b = asBytes(files.get(p));
+      const lines = [];
+      let pos = from;
+      while (lines.length < count && pos < b.length) {
+        const nl = b.indexOf(10, pos);
+        const next = nl < 0 ? b.length : nl + 1;
+        let end = nl < 0 ? b.length : nl;
+        if (nl >= 0 && end > pos && b[end - 1] === 13) end--;
+        const t = asText(b.subarray(pos, end));
+        if (t === null) return ioErr('stream did not contain valid UTF-8');
+        lines.push(mkStr(t));
+        pos = next;
+      }
+      return mkTuple([mkArr(lines), mkInt(pos >= b.length ? -1 : pos)]);
+    }});
+    // One Char 0x00–0xFF per byte, as read_bytes (D-22).
+    exports.set('read_bytes_at', { type: 'func', name: 'read_bytes_at', native: true, call: args => {
+      const [p, from, count] = partArgs(args, 'read_bytes_at', 'byte');
+      if (!files.has(p)) return ioErr(NOENT);
+      const b = asBytes(files.get(p));
+      if (from >= b.length) return mkTuple([mkStr(''), mkInt(-1)]);
+      const end = Math.min(b.length, from + count);
+      let s = '';
+      for (let i = from; i < end; i += 8192) s += String.fromCharCode(...b.subarray(i, Math.min(i + 8192, end)));
+      return mkTuple([mkStr(s), mkInt(end >= b.length ? -1 : end)]);
     }});
     return { type: 'module', exports };
   }
