@@ -220,6 +220,9 @@ import { baseString, parseBaseText, parsePrefixed, isCharCode } from './bases.js
 import * as bitsRules from './bits.js';
 // The confusable skeleton of UTS #39, for the look-alike names hint (D-21).
 import { skeleton } from './skeleton.js';
+// `#^` written as Rust writes it: an exact tie rounds to even, and `{:.0e}`
+// has no point (BUG-VMJS-001). zymbol_vm.js's port, shared rather than copied.
+import { fmtScientific } from './vm/format.js';
 
 // ─── Unicode digit blocks (mirrors DIGIT_BLOCKS in zymbol-lexer) ─────────────
 const DIGIT_BLOCKS = [
@@ -11056,21 +11059,6 @@ export class Interpreter {
           if (op === 'trunc') throw new ZyRuntimeError(`truncate expressions only work with numbers or numeric strings, got ${typeIdent(v)}`, '##Type', expr.line);
           throw new ZyRuntimeError(`format expressions only work with numbers, got ${typeIdent(v)}`, '##Type', expr.line);
         };
-        const fmtSci = (num, prec, mode) => {
-          if (num === 0) return '0e0';
-          const neg = num < 0;
-          const abs = Math.abs(num);
-          let exp = Math.floor(Math.log10(abs));
-          let mant = abs / Math.pow(10, exp);
-          if (prec !== null) {
-            if (mode === 'round') mant = parseFloat(mant.toFixed(prec));
-            else { const f = Math.pow(10, prec); mant = Math.trunc(mant * f) / f; }
-            if (mant >= 10) { mant /= 10; exp += 1; }
-          }
-          let mantStr = parseFloat(mant.toPrecision(15)).toString().replace(/\.?0+$/, '');
-          if (prec !== null && !mantStr.includes('.')) mantStr += '.0';
-          return (neg ? '-' : '') + mantStr + 'e' + exp;
-        };
         switch (expr.kind) {
           case 'eval': {
             // A character is a number: its code (D-25). `#|'7'|` is 55; the
@@ -11088,7 +11076,12 @@ export class Interpreter {
               const ascii = asciiDigits(s);
               const p = parseFloat(ascii);
               if (!isNaN(p) && /^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$/.test(ascii)) {
-                if (Number.isInteger(p) && !ascii.includes('.') && !ascii.toLowerCase().includes('e')) return mkInt(p);
+                // Text that spells an integer is judged by the integer rules
+                // alone, as `parseNumericInput` does: out of ±(2^53−1) it stays
+                // the text, as in both Rust engines — `mkInt` would have answered
+                // 9007199254740992 for "9007199254740993" (BUG-TET-009).
+                if (Number.isInteger(p) && !ascii.includes('.') && !ascii.toLowerCase().includes('e'))
+                  return inIntRange(p) ? mkInt(p) : val;
                 return mkFloat(p);
               }
             }
@@ -11119,9 +11112,9 @@ export class Interpreter {
             const n = Math.trunc(raw * f) / f;
             return mkStr(mapNumeralNumber(n.toLocaleString('en-US', { minimumFractionDigits: expr.prec, maximumFractionDigits: expr.prec }), this.numeralMode));
           }
-          case 'sci':       return mkStr(mapNumeralNumber(fmtSci(toNum(val), null, null), this.numeralMode));
-          case 'sci_round': return mkStr(mapNumeralNumber(fmtSci(toNum(val), expr.prec, 'round'), this.numeralMode));
-          case 'sci_trunc': return mkStr(mapNumeralNumber(fmtSci(toNum(val), expr.prec, 'trunc'), this.numeralMode));
+          case 'sci':       return mkStr(mapNumeralNumber(fmtScientific(toNum(val), 0, 0), this.numeralMode));
+          case 'sci_round': return mkStr(mapNumeralNumber(fmtScientific(toNum(val), 1, expr.prec), this.numeralMode));
+          case 'sci_trunc': return mkStr(mapNumeralNumber(fmtScientific(toNum(val), 2, expr.prec), this.numeralMode));
           case 'base_conv': {
             // Three doors (D-25): a base gives the text in that base, the bare
             // bars (prec 0) the character. Each takes a Char, an Int, or a

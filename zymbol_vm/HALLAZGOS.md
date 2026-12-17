@@ -71,6 +71,12 @@ cuando se formatea.
 
 **Sugerido para el corpus:** la línea de arriba, con el golden de zytw.
 
+**CORREGIDO (2026-12-17, v0.0.12).** zyjs formatea `#^`, `#^.N` y `#^!N` con la
+misma función que zymbol_vm.js, `fmtScientific` de `src/zymbol/vm/format.js`, en
+lugar de una copia propia: aritmética decimal exacta, empate al par, y `{:.0e}` sin
+punto. En el corpus: `casts/sci_ties_round_to_even.zy`, con la línea de arriba y sus
+bordes (cero, `1e300`, negativos, truncado); con el zyjs anterior, diverge.
+
 ## BUG-VMJS-002
 
 **Quitar de un texto una subcadena más larga que el texto hace caer los dos motores Rust.**
