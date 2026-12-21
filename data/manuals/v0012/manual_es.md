@@ -357,7 +357,7 @@ accion = ?? tecla {
 >> ¶                    // → 2 3 4 5 6
 ```
 
-> Cada extremo de un rango es una suma entera: `@ i:a + 1..b - 1` va de `a + 1` a `b - 1`.
+> Cada extremo de un rango puede ser un cálculo completo: `@ i:a + 1..b - 1` va de `a + 1` a `b - 1`.
 
 ```zymbol
 n = 1

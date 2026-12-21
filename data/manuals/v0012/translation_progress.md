@@ -95,7 +95,7 @@ salida; el de TUI, con `--keys`, en los dos Rust.
 >> ¶                    // → 2 3 4 5 6
 ```
 
-> Each end of a range is a whole sum: `@ i:a + 1..b - 1` runs from `a + 1` to `b - 1`.
+> Each end of a range may be a whole calculation: `@ i:a + 1..b - 1` runs from `a + 1` to `b - 1`.
 
 **3 y 13 · Las tres puertas**
 
@@ -231,10 +231,22 @@ El orden de v0.0.11, por hablantes: `en es` · `zh hi ar fr` · `bn pt ru ur` ·
 `ja te tr vi` · `ta mr ko jv` · `ha fa it th` · `gu kn yo tl` · `my uk ps pl` · `ml ms su ne` ·
 `lo ku ig az` · `zu nl ro si` · `km af el cs qu`.
 
-**Lote 1 (`en`, `es`, 2026-12-21).** ✅ Las dos referencias, a falta de la lectura del autor. Los
+**Lote 1 (`en`, `es`, 2026-12-21).** ✅ Las dos referencias, dadas por buenas por el autor. Los
 seis gates en verde; los 81 bloques con la misma salida en los cuatro motores, los de TUI con
 `--keys` en los dos Rust. La entrada v0.0.12 del registro va **sin fecha** hasta que el autor
 ponga la de salida: v0.0.11 dijo «unreleased» en los 51 idiomas y se quedó falso.
+
+**Lote 2 (`zh`, `hi`, `ar`, `fr`, 2026-12-21).** ✅ Seis gates en verde; los 81 bloques con la misma
+salida en los cuatro motores, los de TUI en los dos Rust. Gate D da dos líneas en cada uno, las dos
+de código (`b::and`, `b::from_be`).
+
+- Desde este lote, la estructura la pone un solo script con anclas comunes y cada idioma aporta
+  sólo sus frases; las etiquetas del registro, las variables de bucle y las cifras se leen del
+  propio manual. Si un ancla no aparece exactamente una vez, ese idioma no se escribe.
+- **Lo que sólo se vio al releer:** «suma entera» se lee también como «suma de enteros» (corregido
+  en `en`, `es` y `fr`); la nota china citaba `tx::` e `io::` y su bloque usa `文` y `档`; en árabe,
+  la palabra elegida para «modificadores» era la de «promedios».
+- Ningún hablante revisó estas lenguas: los gates validan estructura, sintaxis y afirmaciones.
 
 ## Publicarlo
 

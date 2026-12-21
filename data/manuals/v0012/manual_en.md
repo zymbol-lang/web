@@ -355,7 +355,7 @@ action = ?? key {
 >> ¶                    // → 2 3 4 5 6
 ```
 
-> Each end of a range is a whole sum: `@ i:a + 1..b - 1` runs from `a + 1` to `b - 1`.
+> Each end of a range may be a whole calculation: `@ i:a + 1..b - 1` runs from `a + 1` to `b - 1`.
 
 ```zymbol
 n = 1
