@@ -250,6 +250,7 @@ de código (`b::and`, `b::from_be`).
 **Lote 3 (`bn`, `pt`, `ru`, `ur`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
 **Lote 4 (`sw`, `id`, `de`, `pa`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
 **Lote 5 (`ja`, `te`, `tr`, `vi`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
+**Lote 6 (`ta`, `mr`, `ko`, `jv`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
 
 ## Publicarlo
 
