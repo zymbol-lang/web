@@ -255,8 +255,24 @@ de código (`b::and`, `b::from_be`).
 **Lote 8 (`gu`, `kn`, `yo`, `tl`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
 **Lote 9 (`my`, `uk`, `ps`, `pl`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
 **Lote 10 (`ml`, `ms`, `su`, `ne`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
-**Lote 11 (`lo`, `ku`, `ig`, `az`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
+**Lote 11 (`lo`, `ku`, `ig`, `az`, 2026-12-21).** ✅ Seis gates en verde, salvo un falso positivo de E en `ig` (abajo); 81/81 bloques con la misma salida.
 **Lote 12 (`zu`, `nl`, `ro`, `si`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
+
+**Lote 13 (`km`, `af`, `el`, `cs`, `qu`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
+
+**Lo que ningún gate vio en los lotes 3–13**, y salió al releer:
+
+- **El nombre de los tipos es el de cada manual.** En alemán la cadena es «Zeichenkette», no
+  «String»; en panyabí «ਸਤਰ» es la cadena, así que la línea pasa a «ਲਾਈਨ».
+- **El sufijo de una cifra depende de cómo se lee**: en turco y azerí 708 y 747 no llevan el mismo.
+- **Una comilla invertida sin cerrar** rompía una línea en `jv ko mr ta te` (`##"(N)"`) y otra en
+  `si`, desde v0.0.11. Corregido aquí; en `v0011/` sigue. Contar las comillas por línea lo encuentra.
+- **Palabras equivocadas:** en checo «zásobník» es una pila; en zulú, «isiphiwo» es un regalo; en
+  kurdo, v0.0.11 llamaba «ingenieros» a los motores en todo el manual (`ئەندازیار` → `بزوێنەر`).
+- **Gate E, un falso positivo en `ig`** (`m::sqrt`), heredado de v0.0.11: el alias local `m` de un
+  ejemplo coincide con el de `std/math` en otro.
+
+Ningún hablante ha revisado estas lenguas.
 
 ## Publicarlo
 
