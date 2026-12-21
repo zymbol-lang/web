@@ -138,7 +138,7 @@ total = 3
 
 > `¶` lan `\\` iku baris anyar sing padha. `>>` ora tau nambah siji.
 > Penentu tipe sadurunge prompt validasi nalika maca lan takon manèh nganti nilai bener:
-> `##.` Wilangan pecahan · `##.(T,D)` desimal · `###(N)` Wilangan bulat · `##"(N)" teks · `##'` siji Aksara.
+> `##.` Wilangan pecahan · `##.(T,D)` desimal · `###(N)` Wilangan bulat · `##"(N)"` teks · `##'` siji Aksara.
 
 Ing tingkat paling dhuwur file, `<~` iku status metu program:
 

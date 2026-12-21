@@ -1107,7 +1107,7 @@ Tüm envanter bu şekilde çalışmaz ve bunu söylemek, numara yapmaktan daha i
 - **Eklendi** Tek başına `>>~ (satır, sütun)` imleci gösterir
 - **Eklendi** `std/text`, `std/bits`, `std/mem`; `std/io` bayt okur ve yazar, büyük dosyaları parça parça okur
 - **Eklendi** `##Memory` ve `--max-memory` — bir program artık makinesini çökertemez
-- **Motorlar** 753 külliyat dosyasından 747'i dört motorda da uyuşuyor, 0 ayrışıyor
+- **Motorlar** 753 külliyat dosyasından 747'si dört motorda da uyuşuyor, 0 ayrışıyor
 
 ### v0.0.11 — Optimizasyon ve Güvenceler _(Kasım 2026)_
 
