@@ -248,6 +248,7 @@ de código (`b::and`, `b::from_be`).
   la palabra elegida para «modificadores» era la de «promedios».
 - Ningún hablante revisó estas lenguas: los gates validan estructura, sintaxis y afirmaciones.
 **Lote 3 (`bn`, `pt`, `ru`, `ur`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
+**Lote 4 (`sw`, `id`, `de`, `pa`, 2026-12-21).** ✅ Seis gates en verde; 81/81 bloques con la misma salida.
 
 ## Publicarlo
 
