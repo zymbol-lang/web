@@ -294,6 +294,26 @@ function measure() {
        `left=${mkCS.borderLeftWidth} right=${mkCS.borderRightWidth}`);
     ok('the gloss aligns to the reading end, not to the right',
        rWin.getComputedStyle(rDoc.querySelector('.jn .gloss')).textAlign === 'end');
+    // The manual's code is left-to-right too, and a trailing comment comes after its code.
+    // Before `.t-cmt` was isolated, `PI := ٣.١٤١٥٩  // ثابت` drew the comment between `:=`
+    // and the value: an Arabic comment and Arabic-Indic digits are one right-to-left run to
+    // the bidi algorithm. 96 lines of this manual, 273 across the five RTL ones (2026-12-22).
+    const misplaced = [];
+    let trailing = 0;
+    for (const c of rDoc.querySelectorAll('#manual-content pre code .t-cmt')) {
+      const before = [];
+      for (let n = c.previousSibling; n && !(n.nodeType === 3 && n.textContent.includes('\n'));
+           n = n.previousSibling) {
+        if (n.nodeType === 1 && n.textContent.trim()) before.push(n);
+      }
+      if (!before.length) continue;
+      trailing++;
+      const codeEnd = Math.max(...before.map(n => n.getBoundingClientRect().right));
+      if (c.getBoundingClientRect().left < codeEnd - 1) misplaced.push(c.textContent.slice(0, 30));
+    }
+    ok('the RTL manual has code lines with a trailing comment', trailing > 50, `${trailing} found`);
+    ok('a trailing comment is drawn after its code, not inside it', misplaced.length === 0,
+       `${misplaced.length} line(s), e.g. ${misplaced.slice(0, 2).join(' | ')}`);
     // And nothing spills sideways once everything has flipped.
     ok('the RTL page does not scroll horizontally',
        rDoc.documentElement.scrollWidth <= rDoc.documentElement.clientWidth + 1,
