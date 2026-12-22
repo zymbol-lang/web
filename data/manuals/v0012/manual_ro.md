@@ -1095,7 +1095,7 @@ Nu întregul inventar funcționează așa, și să spui asta este mai bine decâ
 
 ## Jurnal Modificări Lansare
 
-### v0.0.12 — Alfa Publică: Terminalul și Textul
+### v0.0.12 — Alfa Publică: Terminalul și Textul _(decembrie 2026)_
 
 - **Ruptură** `##'n` și `##!` pe un Caracter sunt retrase: `|n|` dă caracterul, `#|c|` codul lui
 - **Ruptură** `#|'7'|` este codul caracterului, `55`; cifra este `#|"7"|`

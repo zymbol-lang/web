@@ -1095,7 +1095,7 @@ Nicht das gesamte Inventar funktioniert so, und das zu sagen ist besser als zu t
 
 ## Versionsänderungen
 
-### v0.0.12 — Öffentliche Alpha: Terminal und Text
+### v0.0.12 — Öffentliche Alpha: Terminal und Text _(Dezember 2026)_
 
 - **Breaking** `##'n` und `##!` auf einem Zeichen sind entfernt: `|n|` gibt das Zeichen, `#|c|` seinen Code
 - **Breaking** `#|'7'|` ist der Code des Zeichens, `55`; die Ziffer ist `#|"7"|`

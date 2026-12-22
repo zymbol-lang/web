@@ -1177,7 +1177,7 @@ operators come apart cleanly. Six come apart but mean more than their parts: `!?
 
 ## Release Changelog
 
-### v0.0.12 — Public Alpha: the Terminal and Text
+### v0.0.12 — Public Alpha: the Terminal and Text _(December 2026)_
 
 - **Breaking** `##'n` and `##!` on a Char are withdrawn: `|n|` gives the character, `#|c|` its code
 - **Breaking** `#|'7'|` is the character's code, `55`; the digit is `#|"7"|`

@@ -1095,7 +1095,7 @@ Tidak seluruh inventaris bekerja seperti ini, dan mengatakannya lebih baik darip
 
 ## Log Perubahan Rilis
 
-### v0.0.12 — Alfa Publik: Terminal dan Teks
+### v0.0.12 — Alfa Publik: Terminal dan Teks _(Desember 2026)_
 
 - **Perubahan besar** `##'n` dan `##!` pada Karakter ditarik: `|n|` memberi karakter, `#|c|` kodenya
 - **Perubahan besar** `#|'7'|` adalah kode karakter, `55`; digitnya adalah `#|"7"|`

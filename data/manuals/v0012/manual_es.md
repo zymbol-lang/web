@@ -1187,7 +1187,7 @@ se descomponen en absoluto: `¶` `><` `#1` `#0` `0x` `0b` `0o` `0d` `###` `°`.
 
 ## Registro de Cambios
 
-### v0.0.12 — Alfa Pública: la Terminal y el Texto
+### v0.0.12 — Alfa Pública: la Terminal y el Texto _(diciembre 2026)_
 
 - **Ruptura** `##'n` y `##!` sobre un Carácter se retiran: `|n|` da el carácter y `#|c|` su código
 - **Ruptura** `#|'7'|` es el código del carácter, `55`; el dígito es `#|"7"|`

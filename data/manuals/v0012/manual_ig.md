@@ -1095,7 +1095,7 @@ Ihe bara uru na-esi na ya pụta: **ngwakọta ị na-ahụtụbeghị nwere ihe
 
 ## Ndekọ Mgbanwe Mwepụta
 
-### v0.0.12 — Alpha nke Ọha: Terminal na Ederede
+### v0.0.12 — Alpha nke Ọha: Terminal na Ederede _(Disemba 2026)_
 
 - **Mgbanwe** E wepụrụ `##'n` na `##!` n'elu Akwụkwọ: `|n|` na-enye akwụkwọ, `#|c|` koodu ya
 - **Mgbanwe** `#|'7'|` bụ koodu nke akwụkwọ ahụ, `55`; dijiti ahụ bụ `#|"7"|`

@@ -1095,7 +1095,7 @@ Không phải toàn bộ kho công cụ hoạt động theo cách này và nói 
 
 ## Lịch Sử Thay Đổi Phiên Bản
 
-### v0.0.12 — Alpha công khai: Terminal và Văn bản
+### v0.0.12 — Alpha công khai: Terminal và Văn bản _(tháng 12 năm 2026)_
 
 - **Thay đổi phá vỡ** `##'n` và `##!` trên một Ký tự đã bị bỏ: `|n|` cho ký tự, `#|c|` cho mã của nó
 - **Thay đổi phá vỡ** `#|'7'|` là mã của ký tự, `55`; chữ số là `#|"7"|`

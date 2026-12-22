@@ -1095,7 +1095,7 @@ Nem todo o inventário funciona assim, e dizê-lo é melhor do que fingir. A mai
 
 ## Registro de Alterações
 
-### v0.0.12 — Alfa Pública: o Terminal e o Texto
+### v0.0.12 — Alfa Pública: o Terminal e o Texto _(dezembro de 2026)_
 
 - **Quebra** `##'n` e `##!` sobre um Caractere foram retirados: `|n|` dá o caractere, `#|c|` o seu código
 - **Quebra** `#|'7'|` é o código do caractere, `55`; o dígito é `#|"7"|`

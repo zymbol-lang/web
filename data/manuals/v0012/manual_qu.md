@@ -1135,7 +1135,7 @@ Manam tukuy inventarioqa kay hinallachu ruwakun, hinaspa chayta niyqa aswan alli
 
 ## Lluqsichisqakunap Willaynin
 
-### v0.0.12 — Llapapaq Alfa: Terminal hinaspa Qillqa
+### v0.0.12 — Llapapaq Alfa: Terminal hinaspa Qillqa _(diciembre 2026)_
 
 - **T'ikraq** Qillqapi `##'n` hinaspa `##!` qichusqam: `|n|` qillqata qun, `#|c|` códigonta
 - **T'ikraq** `#|'7'|` qillqap códigonmi, `55`; dígitoqa `#|"7"|`

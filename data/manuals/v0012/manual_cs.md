@@ -1095,7 +1095,7 @@ Ne celý inventář funguje takto a říci to je lepší než předstírat. Vět
 
 ## Protokol Změn Vydání
 
-### v0.0.12 — Veřejná alfa: terminál a text
+### v0.0.12 — Veřejná alfa: terminál a text _(prosinec 2026)_
 
 - **Zlomová** `##'n` a `##!` na Znaku byly zrušeny: `|n|` dává znak, `#|c|` jeho kód
 - **Zlomová** `#|'7'|` je kód znaku, `55`; číslice je `#|"7"|`

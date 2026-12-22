@@ -1095,7 +1095,7 @@ Bütün inventar bu şəkildə işləmir və bunu demək özünü elə göstərm
 
 ## Buraxılış Dəyişiklikləri Jurnalı
 
-### v0.0.12 — Açıq Alfa: Terminal və Mətn
+### v0.0.12 — Açıq Alfa: Terminal və Mətn _(Dekabr 2026)_
 
 - **Qırıcı** Simvol üzərində `##'n` və `##!` ləğv edildi: `|n|` simvolu verir, `#|c|` onun kodunu
 - **Qırıcı** `#|'7'|` simvolun kodudur, `55`; rəqəm `#|"7"|`-dir

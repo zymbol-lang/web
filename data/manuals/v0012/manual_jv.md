@@ -1095,7 +1095,7 @@ Ora kabèh inventaris makarya kaya ngono, lan ngomong iku luwih apik tinimbang p
 
 ## Cathetan Owah-owahan
 
-### v0.0.12 — Alfa Umum: Terminal lan Teks
+### v0.0.12 — Alfa Umum: Terminal lan Teks _(Desember 2026)_
 
 - **Ngrusak** `##'n` lan `##!` tumrap Aksara dicabut: `|n|` mènèhi aksara, `#|c|` kodené
 - **Ngrusak** `#|'7'|` iku kodené aksara, `55`; digité iku `#|"7"|`

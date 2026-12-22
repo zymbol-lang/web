@@ -1095,7 +1095,7 @@ Henteu sadayana inventaris gawéna kitu, sareng nyarioskeunana langkung saé tib
 
 ## Log Parobahan Kaluaran
 
-### v0.0.12 — Alfa Umum: Terminal jeung Téks
+### v0.0.12 — Alfa Umum: Terminal jeung Téks _(Désémber 2026)_
 
 - **Pegat** `##'n` jeung `##!` dina Char dicabut: `|n|` méré karakter, `#|c|` kodeuna
 - **Pegat** `#|'7'|` nyaéta kodeu karakter, `55`; digitna nyaéta `#|"7"|`

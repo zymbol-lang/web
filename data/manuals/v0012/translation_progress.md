@@ -274,6 +274,12 @@ de código (`b::and`, `b::from_be`).
 
 Ningún hablante ha revisado estas lenguas.
 
+## La fecha
+
+**2026-12-22.** El autor fijó la salida el **2026-12-24**. La entrada de v0.0.12 del registro de
+cambios lleva ahora `_(diciembre 2026)_` en los 51, escrita como cada manual escribe la de v0.0.11
+(mismo orden, mismas cifras: `2026年12月`, `ডিসেম্বর ২০২৬`, `2026 ဒီဇင်ဘာ`, `کانوونی یەکەمی 2026`).
+
 ## Publicarlo
 
 **Registrado el 2026-12-21.** `V0012_CODES` en `src/site/manual.js`, con v0.0.11 en el **mismo

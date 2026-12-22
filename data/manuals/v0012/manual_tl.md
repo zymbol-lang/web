@@ -1095,7 +1095,7 @@ Hindi lahat ng imbentaryo ay gumagana nang ganoon, at ang pagsasabi nito ay mas 
 
 ## Talaan ng mga Pagbabago sa Release
 
-### v0.0.12 — Pampublikong Alpha: ang Terminal at ang Teksto
+### v0.0.12 — Pampublikong Alpha: ang Terminal at ang Teksto _(Disyembre 2026)_
 
 - **Breaking** Inalis na ang `##'n` at `##!` sa isang Char: ibinibigay ng `|n|` ang character, ng `#|c|` ang code nito
 - **Breaking** Ang `#|'7'|` ay ang code ng character, `55`; ang digit ay `#|"7"|`

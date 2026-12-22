@@ -1095,7 +1095,7 @@ Kì í ṣe gbogbo àkọsílẹ̀ ni ó ń ṣiṣẹ́ báyìí, ó sì dára 
 
 ## Àkọsílẹ̀ Àwọn Ìyípadà Ẹ̀yà
 
-### v0.0.12 — Alpha fún Gbogbo Ènìyàn: Tẹ́mínà àti Ìwé
+### v0.0.12 — Alpha fún Gbogbo Ènìyàn: Tẹ́mínà àti Ìwé _(Oṣù Ọ̀pẹ 2026)_
 
 - **Ìparí** A ti yọ `##'n` àti `##!` lórí Lẹ́tà kúrò: `|n|` ń fúnni ní lẹ́tà, `#|c|` ní kóòdù rẹ̀
 - **Ìparí** `#|'7'|` jẹ́ kóòdù lẹ́tà náà, `55`; nọ́mbà náà ni `#|"7"|`

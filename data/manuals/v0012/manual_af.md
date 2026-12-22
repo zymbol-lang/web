@@ -1095,7 +1095,7 @@ Nie die hele inventaris werk so nie, en om dit te sê is beter as om voor te gee
 
 ## Vrystellingsveranderingslog
 
-### v0.0.12 — Openbare Alfa: die Terminaal en Teks
+### v0.0.12 — Openbare Alfa: die Terminaal en Teks _(Desember 2026)_
 
 - **Brekend** `##'n` en `##!` op 'n Karakter is onttrek: `|n|` gee die karakter, `#|c|` sy kode
 - **Brekend** `#|'7'|` is die karakter se kode, `55`; die syfer is `#|"7"|`

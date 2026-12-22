@@ -1095,7 +1095,7 @@ Akulona lonke uhlu olusebenza kanjalo, futhi ukusho lokho kungcono kunokwenza se
 
 ## Ijenali Yezinguquko Zokukhishwa
 
-### v0.0.12 — I-Alpha Yomphakathi: Itheminali Nombhalo
+### v0.0.12 — I-Alpha Yomphakathi: Itheminali Nombhalo _(Disemba 2026)_
 
 - **Ukuphula** `##'n` no-`##!` ku-Uhlamvu kususiwe: `|n|` inikeza uhlamvu, `#|c|` ikhodi yalo
 - **Ukuphula** `#|'7'|` iyikhodi yohlamvu, `55`; idijithi ingu-`#|"7"|`

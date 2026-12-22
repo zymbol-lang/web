@@ -1095,7 +1095,7 @@ Orodha nzima haifanyi kazi hivyo, na kusema hivyo ni bora kuliko kujifanya. Vien
 
 ## Historia ya Mabadiliko
 
-### v0.0.12 — Alfa ya Umma: Terminal na Maandishi
+### v0.0.12 — Alfa ya Umma: Terminal na Maandishi _(Desemba 2026)_
 
 - **Uvunjaji** `##'n` na `##!` juu ya Herufi zimeondolewa: `|n|` hutoa herufi, `#|c|` msimbo wake
 - **Uvunjaji** `#|'7'|` ni msimbo wa herufi, `55`; tarakimu ni `#|"7"|`

@@ -1095,7 +1095,7 @@ Niet de hele inventaris werkt zo, en dat zeggen is beter dan doen alsof. De mees
 
 ## Release Changelog
 
-### v0.0.12 — Openbare Alfa: de Terminal en Tekst
+### v0.0.12 — Openbare Alfa: de Terminal en Tekst _(december 2026)_
 
 - **Brekend** `##'n` en `##!` op een Karakter zijn ingetrokken: `|n|` geeft het karakter, `#|c|` zijn code
 - **Brekend** `#|'7'|` is de code van het karakter, `55`; het cijfer is `#|"7"|`

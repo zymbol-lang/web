@@ -1095,7 +1095,7 @@ Toute la liste ne fonctionne pas ainsi, et le dire vaut mieux que de faire sembl
 
 ## Journal des Modifications
 
-### v0.0.12 — Alpha publique : le terminal et le texte
+### v0.0.12 — Alpha publique : le terminal et le texte _(décembre 2026)_
 
 - **Rupture** `##'n` et `##!` sur un Caractère sont retirés : `|n|` donne le caractère, `#|c|` son code
 - **Rupture** `#|'7'|` est le code du caractère, `55` ; le chiffre est `#|"7"|`

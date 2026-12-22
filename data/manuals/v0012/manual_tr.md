@@ -1095,7 +1095,7 @@ Tüm envanter bu şekilde çalışmaz ve bunu söylemek, numara yapmaktan daha i
 
 ## Sürüm Değişiklik Günlüğü
 
-### v0.0.12 — Herkese Açık Alfa: Terminal ve Metin
+### v0.0.12 — Herkese Açık Alfa: Terminal ve Metin _(Aralık 2026)_
 
 - **Kırılan** Karakter üzerinde `##'n` ve `##!` kaldırıldı: `|n|` karakteri, `#|c|` kodunu verir
 - **Kırılan** `#|'7'|` karakterin kodudur, `55`; rakam `#|"7"|` olur

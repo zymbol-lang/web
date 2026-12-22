@@ -1095,7 +1095,7 @@ Tidak semua inventori berfungsi begitu, dan mengatakan demikian lebih baik darip
 
 ## Log Perubahan Keluaran
 
-### v0.0.12 — Alfa Awam: Terminal dan Teks
+### v0.0.12 — Alfa Awam: Terminal dan Teks _(Disember 2026)_
 
 - **Pemecahan** `##'n` dan `##!` pada Char ditarik balik: `|n|` memberi aksara, `#|c|` kodnya
 - **Pemecahan** `#|'7'|` ialah kod aksara, `55`; digitnya ialah `#|"7"|`

@@ -1098,7 +1098,7 @@ Non l'intero inventario funziona in questo modo, e dirlo è meglio che fingere. 
 
 ## Changelog della Release
 
-### v0.0.12 — Alpha Pubblica: il Terminale e il Testo
+### v0.0.12 — Alpha Pubblica: il Terminale e il Testo _(dicembre 2026)_
 
 - **Interruzione** `##'n` e `##!` su un Char sono ritirati: `|n|` dà il carattere, `#|c|` il suo codice
 - **Interruzione** `#|'7'|` è il codice del carattere, `55`; la cifra è `#|"7"|`

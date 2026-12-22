@@ -1095,7 +1095,7 @@ Ba duk kayan aikin ke aiki haka ba, kuma faɗin haka ya fi yin kamar ba haka ba.
 
 ## Tarihin Canje-canjen Saki
 
-### v0.0.12 — Alfa ta Jama'a: Tasha da Rubutu
+### v0.0.12 — Alfa ta Jama'a: Tasha da Rubutu _(Disamba 2026)_
 
 - **Karya** An cire `##'n` da `##!` a kan Harafi: `|n|` yana ba da harafi, `#|c|` lambarsa
 - **Karya** `#|'7'|` shine lambar harafin, `55`; lambobin shine `#|"7"|`

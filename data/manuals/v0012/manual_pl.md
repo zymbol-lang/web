@@ -1095,7 +1095,7 @@ Nie cały inwentarz działa w ten sposób i powiedzenie tego jest lepsze niż ud
 
 ## Dziennik Zmian Wydania
 
-### v0.0.12 — Publiczna alfa: terminal i tekst
+### v0.0.12 — Publiczna alfa: terminal i tekst _(grudzień 2026)_
 
 - **Łamiąca** `##'n` i `##!` na Znaku zostały wycofane: `|n|` daje znak, `#|c|` jego kod
 - **Łamiąca** `#|'7'|` to kod znaku, `55`; cyfra to `#|"7"|`
