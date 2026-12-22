@@ -76,6 +76,12 @@ jobs:
       - name: The v0.0.9 manual (list ↔ directory, in both directions)
         run: node tests/test_manual_v009.mjs
 
+      - name: The v0.0.11 manual (list ↔ directory, in both directions)
+        run: node tests/test_manual_v0011.mjs
+
+      - name: The v0.0.12 manual (list ↔ directory, and which manual a reader gets)
+        run: node tests/test_manual_v0012.mjs
+
       # Needs a browser, because the hover maps pointer positions to source lines by
       # arithmetic over the laid-out line height. GitHub's ubuntu runners ship Chrome;
       # the test says so and passes if one is ever missing.

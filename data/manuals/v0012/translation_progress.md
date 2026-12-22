@@ -276,7 +276,11 @@ Ningún hablante ha revisado estas lenguas.
 
 ## Publicarlo
 
-`v0012/` se sirve igual que `v0011/`: `V0012_CODES` en `src/site/manual.js`, con v0.0.11 en el
-**mismo idioma** detrás, y su `tests/test_manual_v0012.mjs` en `zyquality/web/run.sh`. También
-`llms.txt`, que nombra el directorio. Se fusiona con la web, la última de la release: publicar
-antes documentaría lo que nadie puede instalar.
+**Registrado el 2026-12-21.** `V0012_CODES` en `src/site/manual.js`, con v0.0.11 en el **mismo
+idioma** detrás; `tests/test_manual_v0012.mjs`, en `zyquality/web/run.sh` y en el CI de la web;
+`llms.txt` e `index.md`. Comprobado en Chrome: la portada pide `v0012/` en los 51 idiomas, pinta
+30 secciones y 86 bloques en cada uno, y no enseña nada a quien no tiene manual.
+
+Llega a los lectores cuando `web` se fusione a `main`, la última de la release: publicarlo antes
+documentaría lo que nadie puede instalar. Queda para ese momento el enlace al manual de
+`.well-known/agent-skills/write-zymbol/SKILL.md`, que sube de versión con la skill entera.

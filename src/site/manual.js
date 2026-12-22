@@ -7,7 +7,7 @@
  * copy of the language→file table on the second page is how a language quietly stops having
  * a manual on half a site.
  *
- * THREE GENERATIONS LIVE SIDE BY SIDE, on purpose:
+ * FOUR GENERATIONS LIVE SIDE BY SIDE, on purpose:
  *
  *   data/manuals/manual_<code>.md        110 languages, last revised for v0.0.5. Served by
  *                                        overview.html, which is archived at v0.0.8 and
@@ -18,7 +18,10 @@
  *                                        untranslated residue). Served by the front page.
  *   data/manuals/v0011/manual_<code>.md  the v0.0.11 revision, copied from v009 and brought
  *                                        up to date language by language, through the same
- *                                        gates. Served by the front page where it exists.
+ *                                        gates. Served by the front page where there is no
+ *                                        v0.0.12 one.
+ *   data/manuals/v0012/manual_<code>.md  the v0.0.12 revision, copied from v0011 and brought
+ *                                        up to date the same way. Served by the front page.
  *
  * The directories differ in what they do when the reader's language is missing, and
  * that difference is the point. The old one falls back — Spanish, then English — because
@@ -27,7 +30,7 @@
  * Documentation in Japanese, which reads as "your language is done" and is a lie.
  * Absent is honest; wrong is not.
  *
- * v0011 falls back to v009, and only to v009 IN THE SAME LANGUAGE. That fallback keeps the
+ * v0012 falls back to v0011, and v0011 to v009, always IN THE SAME LANGUAGE. That keeps the
  * promise above: the reader gets their own language, and the manual's first lines say which
  * version it was revised for. What never happens is crossing into another language.
  */
@@ -185,9 +188,17 @@ export const V009_CODES = ['en', 'es', 'it', 'qu', 'zh', 'hi', 'ar', 'fr', 'bn',
  */
 export const V0011_CODES = ['en', 'es', 'zh', 'hi', 'ar', 'fr', 'bn', 'pt', 'ru', 'ur', 'sw', 'id', 'de', 'pa', 'ja', 'te', 'tr', 'vi', 'ta', 'mr', 'ko', 'jv', 'ha', 'fa', 'it', 'th', 'gu', 'kn', 'yo', 'tl', 'my', 'uk', 'ps', 'pl', 'ml', 'ms', 'su', 'ne', 'lo', 'ku', 'ig', 'az', 'zu', 'nl', 'ro', 'si', 'km', 'af', 'el', 'cs', 'qu'];
 
+/**
+ * The languages the v0.0.12 manual is written in, by manual code, in the order they were
+ * brought up to date. Same rule as the two above: a list, not a probe, and
+ * tests/test_manual_v0012.mjs holds it to the directory.
+ */
+export const V0012_CODES = ['en', 'es', 'zh', 'hi', 'ar', 'fr', 'bn', 'pt', 'ru', 'ur', 'sw', 'id', 'de', 'pa', 'ja', 'te', 'tr', 'vi', 'ta', 'mr', 'ko', 'jv', 'ha', 'fa', 'it', 'th', 'gu', 'kn', 'yo', 'tl', 'my', 'uk', 'ps', 'pl', 'ml', 'ms', 'su', 'ne', 'lo', 'ku', 'ig', 'az', 'zu', 'nl', 'ro', 'si', 'km', 'af', 'el', 'cs', 'qu'];
+
 export const MANUAL_DIR_V005 = 'data/manuals';
 export const MANUAL_DIR_V009 = 'data/manuals/v009';
 export const MANUAL_DIR_V0011 = 'data/manuals/v0011';
+export const MANUAL_DIR_V0012 = 'data/manuals/v0012';
 
 /** The manual code for a language id, or null if the site has no manual for it at all. */
 export const manualCode = langId => MANUAL_MAP[langId] ?? null;
@@ -207,12 +218,18 @@ export function manualUrlV0011(langId) {
   return code && V0011_CODES.includes(code) ? `${MANUAL_DIR_V0011}/manual_${code}.md` : null;
 }
 
+/** Where a language's v0.0.12 manual is, or null if it has not been brought up to date yet. */
+export function manualUrlV0012(langId) {
+  const code = manualCode(langId);
+  return code && V0012_CODES.includes(code) ? `${MANUAL_DIR_V0012}/manual_${code}.md` : null;
+}
+
 /**
- * The manual the front page shows: v0.0.11 where it is written, else v0.0.9 in the same
- * language, else null — never another language's.
+ * The manual the front page shows: the newest revision written in the reader's language —
+ * v0.0.12, else v0.0.11, else v0.0.9 — or null. Never another language's.
  */
 export function manualUrl(langId) {
-  return manualUrlV0011(langId) ?? manualUrlV009(langId);
+  return manualUrlV0012(langId) ?? manualUrlV0011(langId) ?? manualUrlV009(langId);
 }
 
 /** Where a language's v0.0.5 manual is. Always a URL: English is the floor. */
