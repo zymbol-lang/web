@@ -6,7 +6,57 @@
 This is the Markdown representation of <https://zymbol-lang.org/changelog.html>.
 Downloads for the current release: [/install.md](install.md).
 
-## v0.0.11 — November 1, 2026 (latest)
+## v0.0.12 — December 24, 2026 (latest)
+
+**Public Alpha: the Terminal and Text**
+
+[Download and install](install.md) ·
+[Release](https://github.com/zymbol-lang/interpreter/releases/tag/v0.0.12).
+The full text is in the interpreter repository:
+<https://github.com/zymbol-lang/interpreter/blob/v0.0.12/CHANGELOG.md>.
+
+### Added
+
+- **`std/text`** — `upper`, `lower` and `fold` by Unicode's rules with no locale; `graphemes(s)`, a text cut into what a reader takes for one letter; `utf8(s)` and `from_utf8(b)`, a text and its bytes, both ways
+- **Keys, cursor and resizing inside `>>|`** — `<<| k, m` reads Shift, Alt and Ctrl; Home, End, Page Up, Page Down, Delete, Shift+Tab and F1–F12 arrive as glyphs (`⇱ ⇲ ⇞ ⇟ ⌦ ⇤`, `①`–`⑫`); `>>~ (row, col)` with nothing to print shows the terminal's cursor there; a resized window wakes `<<|` with `⤢`
+- **Bytes** — a byte is a Char from `0x00` to `0xFF`: `io::read_bytes` and `io::write_bytes`, `std/bits` for bit operations and words of 1 to 6 bytes, and `Char $* n` for a buffer
+- **A file of any size is read by parts** — `io::read_lines(path, from, count)` and `io::read_bytes_at` answer what they read and where the next part starts
+- **Memory is guarded** — a program that grows without end gets a `##Memory` that `!?` catches, before it takes the machine down; `--max-memory`, a system configuration file and `std/mem`
+- **The editor warns about two names that look the same** — the Latin `a` and the Cyrillic `а`
+
+### Changed
+
+- **Three doors, one per result** — `0x/0d/0o/0b|v|` give the text in that base, `|v|` gives the character and `#|v|` the number. **`#|'7'|` is now `55`**, the character's code; the digit's value is `#|"{c}"|`
+- **`0x|…|`, `0o|…|` and `0b|…|` never write fewer digits than a byte** — `0x|'A'|` is `0x41`; the decimal `0d|…|` is not padded
+- **`..` binds looser than arithmetic** — `@ i:r1 + 1..r2 - 1` runs from `r1 + 1` to `r2 - 1`
+- **One set of escapes for a String and a Char, and any other is an error** — `"\s"` used to be `"s"` without a word. **Breaking** for a program with an unknown escape
+- **Inside `>>|`, the screen shows whole frames** — what is drawn appears when the program waits; `@~ 0` shows it at once
+- **Texts and characters sort by code point in every engine**, and `$^+` / `$^-` order characters and refuse elements with no natural order
+- **Names are read in NFC** — a name typed composed and the same name typed decomposed are one name
+- **`zymbol --version` names the release stage** — `zymbol 0.0.12 (alpha)`
+
+### Performance
+
+- **Writing a byte of a buffer is linear** — 16 000 bytes went from 0.6 s and 2.59 GB allocated to tens of milliseconds, and the browser engines are linear too
+- **`$+[i]` and `$-[a..b]` no longer copy the array** when the variable is its only owner
+
+### Fixed
+
+- **Releasing a value nested millions of levels deep no longer overflows the stack**
+- **Inside `>>|`, the VM writes `¶` as a full line break** — `>> … ¶` came out as a staircase in the default engine
+- **A large file under a memory limit is a `##Memory` that `!?` catches**, inside a cgroup and on macOS too
+- **The language server ends when it is told to** — it could stay alive after its client
+- **In the playground** — Tab, Backspace and Ctrl+letter reach `<<|`, and `std/term` measures text as the CLI does
+
+### Removed
+
+- **`##'n` and `##!` on a `Char`** — replaced by `|n|` and `#|c|`; `##!` still truncates a Float
+
+### Known issues
+
+- What is still open at this release is listed in one place, [`ZyDDT/PENDIENTES.md`](https://github.com/zymbol-lang/ZyDDT/blob/v0.0.12/PENDIENTES.md) (in Spanish), each row pointing at the record it comes from
+
+## v0.0.11 — November 1, 2026
 
 **The VM Is the Engine — in the CLI and the Playground — and What Each Thing Costs**
 
