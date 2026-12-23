@@ -1,5 +1,7 @@
-// @ without a break → hits the 50k-step limit
-// The interpreter stops it automatically.
+
+// @ without a break never ends on its own.
+// Press ■ Stop: it ends the program in both engines.
+// (TW also gives up by itself after 100 000 turns; VM has no limit.)
 // @skip-parity: runs away on purpose; the parity runner lifts the step limit
 @ {
     >> "Zymbol-lang " ¶

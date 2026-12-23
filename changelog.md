@@ -23,6 +23,7 @@ The full text is in the interpreter repository:
 - **A file of any size is read by parts** — `io::read_lines(path, from, count)` and `io::read_bytes_at` answer what they read and where the next part starts
 - **Memory is guarded** — a program that grows without end gets a `##Memory` that `!?` catches, before it takes the machine down; `--max-memory`, a system configuration file and `std/mem`
 - **The editor warns about two names that look the same** — the Latin `a` and the Cyrillic `а`
+- **Farero, a new game in the playground** — aim a lighthouse's beam so that ships see the rocks, in Spanish or English; and a guided tour of text and bytes
 
 ### Changed
 
@@ -46,7 +47,7 @@ The full text is in the interpreter repository:
 - **Inside `>>|`, the VM writes `¶` as a full line break** — `>> … ¶` came out as a staircase in the default engine
 - **A large file under a memory limit is a `##Memory` that `!?` catches**, inside a cgroup and on macOS too
 - **The language server ends when it is told to** — it could stay alive after its client
-- **In the playground** — Tab, Backspace and Ctrl+letter reach `<<|`, and `std/term` measures text as the CLI does
+- **In the playground** — Tab, Backspace and Ctrl+letter reach `<<|`, and `std/term` measures text as the CLI does; a full-screen program's letters are drawn whole in scripts that join them, such as Devanagari, and its light colors can be read on the light theme
 
 ### Removed
 

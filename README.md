@@ -585,7 +585,8 @@ Plain Node, no install step. Run from this directory:
 node tests/test_zyp.mjs               # .zyp reader + module resolver — builds its own fixtures
 node tests/test_filestore.mjs         # mounted-vs-open file model + persistence
 node tests/test_limits.mjs            # step/output caps: the TUI exemption and the guard it must not disarm
-node tests/test_catalog.mjs [--check] # catalog.json ↔ examples/ (--check also compiles every .zy)
+node tests/test_catalog.mjs [--check] # catalog.json ↔ examples/ (--check also compiles every .zy, and every .zyp's)
+node tests/test_canvas_text.mjs       # the TUI canvas: cells of a text, readable colors on the light theme
 node tests/test_runner.mjs            # parity: zymbol CLI vs the JS engine
 node tests/test_runner.mjs --dir examples   # …over the example pool
 node tests/test_manual.mjs            # smoke-runs every code block in v0012/manual_en.md
@@ -670,7 +671,7 @@ pool alike (first measured at zero on 2026-08-31, v0.0.9).
 
 ```
 node tests/test_runner.mjs                → 714 files: 695 agree, 0 diverge
-node tests/test_runner.mjs --dir examples → 332 files: 216 agree, 0 diverge
+node tests/test_runner.mjs --dir examples → 337 files: 220 agree, 0 diverge
 ```
 
 The residue is *excused, not divergent*: 19 corpus files and 116 examples that `corpus.toml`

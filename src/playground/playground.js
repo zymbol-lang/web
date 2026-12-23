@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { runZymbol as runZymbolTw, codePointDisplayWidth } from '../zymbol/zymbol.js';
+import { runZymbol as runZymbolTw } from '../zymbol/zymbol.js';
 import { runZymbolVM } from '../zymbol/zymbol_vm.js';
 import { highlightCode } from './highlight.js';
 import { readZyp } from '../zymbol/zyp.js';
 import { makeResolver } from '../zymbol/module-resolver.js';
 import { keyOf, RESIZE } from '../zymbol/keys.js';
+import { cellsOf, inkOnLight } from './canvas-text.js';
 import { createStore, dirOf, baseOf, USER } from './filestore.js';
 import { createSidebar } from './sidebar.js';
 import { loadCatalog, mountEntry, collectPackage, resolveDeepLink, deepLinkOf } from './catalog.js';
@@ -371,21 +372,21 @@ function clearOutput() {
 }
 
 // ─── TUI canvas support ───────────────────────────────────────────────────────
-function ansi256ToRgb(n) {
+function ansi256Rgb(n) {
   const ANSI16 = [
-    '#000','#800000','#008000','#808000','#000080','#800080','#008080','#c0c0c0',
-    '#808080','#ff0000','#00ff00','#ffff00','#0000ff','#ff00ff','#00ffff','#fff',
+    [0,0,0],[128,0,0],[0,128,0],[128,128,0],[0,0,128],[128,0,128],[0,128,128],[192,192,192],
+    [128,128,128],[255,0,0],[0,255,0],[255,255,0],[0,0,255],[255,0,255],[0,255,255],[255,255,255],
   ];
   if (n < 16)  return ANSI16[n];
   if (n < 232) {
     n -= 16;
-    const b = n % 6, g = Math.floor(n / 6) % 6, r = Math.floor(n / 36);
     const c = v => v === 0 ? 0 : v * 40 + 55;
-    return `rgb(${c(r)},${c(g)},${c(b)})`;
+    return [c(Math.floor(n / 36)), c(Math.floor(n / 6) % 6), c(n % 6)];
   }
   const v = (n - 232) * 10 + 8;
-  return `rgb(${v},${v},${v})`;
+  return [v, v, v];
 }
+const ansi256ToRgb = n => `rgb(${ansi256Rgb(n)})`;
 
 // Font stack for canvas text, read from the page's own `--mono` custom property so the TUI
 // draws with exactly the fonts the rest of the playground uses. It used to be hardcoded
@@ -409,9 +410,11 @@ document.fonts?.load(canvasFont())?.catch(() => {});
 
 // Canvas pixels can't reference CSS custom properties, so these mirror --bg/--hi from :root
 // and html.light in playground.css. Only the "no color given" default reacts to the site
-// theme — explicit ANSI colors (ansi256ToRgb) are left alone, since a program that asked for
-// a specific color should keep it regardless of theme.
-function tuiBg() { return document.documentElement.classList.contains('light') ? '#f8f8f8' : '#0c0c0c'; }
+// theme — an explicit ANSI color is kept, since a program that asked for a specific color
+// should have it regardless of theme, unless it cannot be read: on the light background, with
+// no background of its own, `inkOnLight` gives it enough contrast.
+const TUI_BG_LIGHT = '#f8f8f8', TUI_BG_LIGHT_RGB = [248, 248, 248];
+function tuiBg() { return document.documentElement.classList.contains('light') ? TUI_BG_LIGHT : '#0c0c0c'; }
 function tuiFg() { return document.documentElement.classList.contains('light') ? '#111'    : '#ddd'; }
 
 class BrowserTUI {
@@ -867,21 +870,17 @@ class BrowserTUI {
     this.printCol = 1;
   }
 
-  // Returns true for Unicode "wide" characters (emoji, CJK fullwidth) that occupy 2 columns.
-  //
-  // Delegates to the interpreter's own width table rather than approximating: a program
-  // lays its screen out using std/term's widths, so if the renderer disagrees about how
-  // many cells a character occupies, it clips or overdraws. That is exactly what happened
-  // with GO's default stones (⚫ U+26AB / ⚪ U+26AA): the old local test here was
-  // `cp >= 0x1F000 || (cp >= 0xFF01 && cp <= 0xFFE6)`, which misses them, so each stone was
-  // drawn two cells wide by the font and then clipped to one — every stone on the board came
-  // out as a half moon. (GO's 月 theme uses 🌑/🌕 above U+1F000 and was unaffected, which is
-  // why it looked theme-specific.)
-  _isWide(ch) {
-    return codePointDisplayWidth(ch.codePointAt(0)) === 2;
+  // The ink of a cell: the color asked for, readable on the theme's own background.
+  _ink(fg, bg) {
+    if (fg === null || fg === undefined) return this._fg;
+    if (this._bg !== TUI_BG_LIGHT || (bg !== null && bg !== undefined)) return ansi256ToRgb(fg);
+    return `rgb(${inkOnLight(ansi256Rgb(fg), TUI_BG_LIGHT_RGB)})`;
   }
 
-  _drawChar(row, col, ch, bks, fg, bg) {
+  // Draws one grapheme cluster in the `width` cells std/term says it takes (cellsOf). The two
+  // have to agree: a program lays its screen out from std/term, and GO's stones (⚫ U+26AB)
+  // were half moons while the canvas had a width table of its own.
+  _drawChar(row, col, ch, width, bks, fg, bg) {
     if (!this.ctx || row < 1 || row > this.rows || col < 1 || col > this.cols) return;
     this.dirty = true;
     // Snap cell boundaries to integers to avoid sub-pixel accumulation
@@ -891,11 +890,9 @@ class BrowserTUI {
     const y2 = Math.round( row      * this.cellH);
     const cw = x2 - x;
     const ch2 = y2 - y;
-    // Wide chars (emoji) occupy 2 cells — same behaviour as a real terminal
-    const wide  = ch && ch !== ' ' && this._isWide(ch);
-    const clipW = wide ? cw * 2 : cw;
-    // Erase cell(s) + 1px right: clears any bleed the previous char left in the neighbor
-    this.ctx.clearRect(x, y, clipW + 1, ch2);
+    const clipW = width === 1 ? cw : Math.round((col - 1 + width) * this.cellW) - x;
+    // Only its own cells: every glyph is clipped to them, so there is no bleed to clear, and
+    // clearing one pixel more left a line beside a character drawn over a row.
     this.ctx.fillStyle = (bg !== null && bg !== undefined) ? ansi256ToRgb(bg) : this._bg;
     this.ctx.fillRect(x, y, clipW, ch2);
     if (!ch || ch === ' ') return;
@@ -904,26 +901,30 @@ class BrowserTUI {
     if (bks & 2) style += 'italic ';
     this.ctx.font = canvasFont(style);
     this.ctx.textBaseline = 'top';
-    this.ctx.fillStyle = (fg !== null && fg !== undefined) ? ansi256ToRgb(fg) : this._fg;
-    // Clip to cell (or 2 cells for wide): prevents glyph bleed into further neighbors
+    this.ctx.fillStyle = this._ink(fg, bg);
+    // Clip to its cells: prevents glyph bleed into further neighbors
     this.ctx.save();
     this.ctx.beginPath();
     this.ctx.rect(x, y, clipW, ch2);
     this.ctx.clip();
-    this.ctx.fillText(ch, x, y + 1);
+    // A script the monospace font lacks comes from a proportional one: squeezed into its
+    // cells rather than cut by the clip.
+    if (ch.length === 1 && ch < '\x7f') this.ctx.fillText(ch, x, y + 1);
+    else this.ctx.fillText(ch, x, y + 1, clipW);
     this.ctx.restore();
     if (bks & 4) {
-      this.ctx.fillStyle = (fg !== null && fg !== undefined) ? ansi256ToRgb(fg) : this._fg;
-      this.ctx.fillRect(x, y + ch2 - 2, cw, 1);
+      this.ctx.fillStyle = this._ink(fg, bg);
+      this.ctx.fillRect(x, y + ch2 - 2, clipW, 1);
     }
   }
 
   // Positioned output (>>~) — draws at absolute position and updates streaming cursor
   printAt(row, col, text, bks, fg, bg) {
     if (!this.ctx) return;
-    for (const ch of [...text]) {
-      this._drawChar(row, col, ch, bks, fg, bg);
-      col += (ch && this._isWide(ch)) ? 2 : 1;
+    for (const { text: ch, width } of cellsOf(String(text))) {
+      if (width === 0) continue;
+      this._drawChar(row, col, ch, width, bks, fg, bg);
+      col += width;
     }
     this.printRow = row;
     this.printCol = col;
@@ -931,11 +932,11 @@ class BrowserTUI {
 
   // Streaming output (>>) — renders at current cursor position, continues after >>~ output
   print(text) {
-    for (const ch of text) {
+    for (const { text: ch, width } of cellsOf(String(text))) {
       if (ch === '\n') { this.printRow++; this.printCol = 1; }
-      else {
-        this._drawChar(this.printRow, this.printCol, ch, 0, null, null);
-        this.printCol += (this._isWide(ch)) ? 2 : 1;
+      else if (width > 0) {
+        this._drawChar(this.printRow, this.printCol, ch, width, 0, null, null);
+        this.printCol += width;
       }
     }
   }

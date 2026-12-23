@@ -11,7 +11,7 @@ is an English word and identifiers can be written in any script — Spanish,
 Japanese, Arabic, Klingon pIqaD, emoji. `?` is if, `@` is loop, `<~` is return,
 `#1` is true, `¶` is newline.
 
-Version v0.0.11. Canonical reference: `GUIDE.md` in
+Version v0.0.12. Canonical reference: `GUIDE.md` in
 <https://github.com/zymbol-lang/interpreter>. Every code block below is executed
 by this project's CI, so it runs as written.
 
@@ -65,6 +65,35 @@ greeting = "Hello " $++ name "!"   // $++ builds a string
 ```
 
 Comments are `//`. A `¶` on its own (`>> ¶`) emits a blank line.
+
+A String and a Char take the same escapes — `\n \t \r \0 \\ \' \" \{ \}` — and any other is
+an error: a backslash meant for grep or the shell is written `\\`. There is no `\u{…}`;
+type the character itself.
+
+## Characters, codes and bytes
+
+Three conversions, one per result:
+
+```zymbol
+>> 0x|'A'| " " 0b|'A'| " " 0d|'A'| ¶   // text in that base: 0x41 0b01000001 0d65
+>> |65| " " |"0x41"| ¶                 // the character: A A
+>> #|'A'| " " #|"42"| ¶                // the number: 65 42
+c = '7'
+>> #|c| " " #|"{c}"| ¶                 // 55 7 — a Char is its code; its digit is the text's
+```
+
+A byte is a Char from `0x00` to `0xFF`; there is no bytes type. `$#` counts code
+points, not letters and not columns:
+
+```zymbol
+<# std/text => tx
+<# std/term => tm
+
+b = tx::utf8("é")
+>> b$# " " 0x|b[1]| " " tx::from_utf8(b) ¶      // 2 0xC3 é
+>> tx::graphemes("नमस्ते")$# " " tm::width("日本") ¶   // 3 4 — letters; display columns
+>> tx::upper("straße") " " (tx::fold("É") == tx::fold("é")) ¶
+```
 
 ## Control flow
 
@@ -269,7 +298,7 @@ are not executed here because each needs its own file.
 
 An import path is relative (`./math`, `../lib/math`) or a stdlib name
 (`std/math`, `std/json`, `std/io`, `std/net`, `std/random`, `std/term`,
-`std/time`, `std/text`, `std/db`). A re-export layer is how a module is translated: export
+`std/time`, `std/text`, `std/bits`, `std/mem`, `std/db`). A re-export layer is how a module is translated: export
 `m::add => sumar` and the caller writes `sumar`.
 
 Dates come from `std/time`, never from the shell. An instant is milliseconds
@@ -309,14 +338,16 @@ Running a program you did not write — or one you just generated — ask first 
 it can reach, then let it run only with what it needs and only for so long:
 
 ```bash
-zymbol check --effects file.zy          # every io, net, db, time, random, shell, sub,
-                                        #   stdin, argv it can reach, with file:line
+zymbol check --effects file.zy          # every io, net, db, time, random, mem, shell,
+                                        #   sub, stdin, argv it can reach, with file:line
 zymbol run --deny net,shell file.zy     # refused before anything runs if it can reach one
 zymbol run --timeout 10 file.zy         # stopped after 10 s of wall clock, exit status 124
+zymbol run --max-memory 2GiB file.zy    # past it, a `##Memory` error that `!?` catches
 ```
 
 `--deny` reads every module the program imports and every file it runs before
-running any of it. Neither flag can be caught or undone by the program.
+running any of it. The program can neither catch nor undo `--deny` or `--timeout`;
+the `##Memory` of `--max-memory` it can catch, and go on.
 
 Install: <https://zymbol-lang.org/install.md>. No install needed to try code —
 <https://zymbol-lang.org/playground.html> runs the register VM, ported to
@@ -326,7 +357,7 @@ shell, no script inclusion).
 ## Where to look next
 
 - Site map for agents: <https://zymbol-lang.org/llms.txt>
-- Manual, v0.0.11, 51 languages: `https://zymbol-lang.org/data/manuals/v0011/manual_<code>.md`
+- Manual, v0.0.12, 51 languages: `https://zymbol-lang.org/data/manuals/v0012/manual_<code>.md`
 - Full symbol table and limitations: `REFERENCE.md` in the interpreter repository
 - Runnable examples by topic: <https://zymbol-lang.org/examples/catalog.json>
 

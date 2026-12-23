@@ -1,0 +1,93 @@
+// Farero — las reglas: rocas, barcos, haz y aceite. Aquí no se dibuja ni se lee una tecla.
+// EN: Farero (The Lighthouse Keeper) — the rules: rocks, ships, beam and oil. Nothing here
+// draws or reads a key, so the same seed and the same moves always give the same night.
+# reglas {
+    <# std/random => azar
+
+    #> {
+        FILAS, COLUMNAS, VIDAS, ACEITE
+        NAVEGA, A_SALVO, HUNDIDO
+        sembrar, rocas_de, barcos_de, ritmo, niebla
+        limitar, iluminada, hay_roca, zarpar, avanzar
+    }
+
+    FILAS    := 9
+    COLUMNAS := 40
+    VIDAS    := 3
+    ACEITE   := 60
+
+    NAVEGA  := 1
+    A_SALVO := 2
+    HUNDIDO := 3
+
+    // semilla 0: una al azar. Cualquier otra repite la partida.
+    // EN: seed 0 draws one; any other number repeats the game.
+    sembrar(semilla) {
+        s = semilla
+        ? s == 0 { s = azar::entero(1, 999999) }
+        azar::semilla(s)
+        <~ s
+    }
+
+    // Cuántos barcos trae la noche, y cada cuántos cuadros se mueven.
+    // EN: how many ships a night brings, and how many frames each move takes.
+    barcos_de(noche) { <~ 6 + 2 * noche }
+    ritmo(noche) {
+        r = 9 - noche
+        ? r < 3 { r = 3 }
+        <~ r
+    }
+
+    // Desde la tercera noche hay niebla: una roca sólo se ve si el haz la toca.
+    // EN: from the third night on there is fog: a rock shows only under the beam.
+    niebla(noche) { <~ noche >= 3 }
+
+    limitar(n, mínimo, máximo) {
+        ? n < mínimo { <~ mínimo }
+        ? n > máximo { <~ máximo }
+        <~ n
+    }
+
+    iluminada(fila, foco, ancho) { <~ fila >= foco - ancho && fila <= foco + ancho }
+
+    hay_roca(rocas, fila, columna) { <~ rocas$? (fila, columna) }
+
+    // Dos rocas nunca se tocan, ni en diagonal: siempre queda un paso para rodear una.
+    // EN: two rocks never touch, not even diagonally, so there is always a way around one.
+    _cabe(rocas, fila, columna) {
+        @ r:rocas {
+            (f, c) = r
+            ? f >= fila - 1 && f <= fila + 1 && c >= columna - 1 && c <= columna + 1 { <~ #0 }
+        }
+        <~ #1
+    }
+
+    rocas_de(noche) {
+        cuántas = limitar(6 + 3 * noche, 0, 24)
+        rocas = []
+        @ 300 {
+            ? rocas$# < cuántas {
+                fila = azar::entero(1, FILAS)
+                columna = azar::entero(5, COLUMNAS - 7)
+                ? _cabe(rocas, fila, columna) { rocas$+ (fila, columna) }
+            }
+        }
+        <~ rocas
+    }
+
+    zarpar() { <~ (azar::entero(1, FILAS), COLUMNAS) }
+
+    // Un paso de un barco hacia el puerto. A oscuras sigue recto; con luz ve la roca y la
+    // rodea por el lado que tenga mar.
+    // EN: one step towards the harbour. In the dark a ship holds its course; in the light it
+    // sees the rock and goes around it, on whichever side has water.
+    avanzar(barco, rocas, foco, ancho) {
+        (fila, columna) = barco
+        columna = columna - 1
+        ? columna < 1 { <~ ((fila, 1), A_SALVO) }
+        ? !hay_roca(rocas, fila, columna) { <~ ((fila, columna), NAVEGA) }
+        ? !iluminada(fila, foco, ancho) { <~ ((fila, columna), HUNDIDO) }
+        ? fila < FILAS { fila = fila + 1 } _ { fila = fila - 1 }
+        <~ ((fila, columna), NAVEGA)
+    }
+}

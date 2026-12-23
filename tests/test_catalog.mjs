@@ -16,7 +16,8 @@
 //
 // Self-contained: plain Node, no npm dependency (web/ has no package.json — see CLAUDE.md).
 
-import { readFileSync, readdirSync, statSync, existsSync } from 'fs';
+import { readFileSync, readdirSync, statSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 import { join, dirname, relative } from 'path';
 import { fileURLToPath } from 'url';
 import { execFileSync } from 'child_process';
@@ -25,6 +26,9 @@ import { resolveDeepLink, deepLinkOf, mountRoot } from '../src/playground/catalo
 
 const WEB_DIR      = dirname(dirname(fileURLToPath(import.meta.url)));
 const EXAMPLES_DIR = join(WEB_DIR, 'examples');
+// ZYMBOL_BIN, or the build tree's, or the one on PATH — as test_casemap finds it.
+const BUILT        = join(WEB_DIR, '..', 'interpreter', 'target', 'release', 'zymbol');
+const ZYMBOL       = process.env.ZYMBOL_BIN ?? (existsSync(BUILT) ? BUILT : 'zymbol');
 const RUN_CHECK    = process.argv.includes('--check');
 
 const KNOWN_NEEDS = ['tui', 'input', 'args', 'shell', 'net'];
@@ -228,7 +232,7 @@ if (RUN_CHECK) {
   for (const rel of onDisk) {
     if (!rel.endsWith('.zy')) continue;
     try {
-      execFileSync('zymbol', ['check', join(EXAMPLES_DIR, rel)], { stdio: 'pipe' });
+      execFileSync(ZYMBOL, ['check', join(EXAMPLES_DIR, rel)], { stdio: 'pipe' });
       checked++;
     } catch (err) {
       if (err.code === 'ENOENT') { skipped = onDisk.length; break; }
@@ -237,8 +241,32 @@ if (RUN_CHECK) {
             msg.replace(/\x1b\[[0-9;]*m/g, '').split('\n').find(l => l.includes('error:')) ?? '');
     }
   }
+  // The archives too. They are copies of programs that live in other repositories, so a
+  // change of the language that those follow leaves the copy behind: on 2026-12-23 the
+  // published zytetris.zyp did not start, and nothing here had opened it.
+  let packed = 0;
+  for (const rel of skipped ? [] : onDisk.filter(f => f.endsWith('.zyp'))) {
+    const buf = readFileSync(join(EXAMPLES_DIR, rel));
+    const pkg = await readZyp(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+    const dir = mkdtempSync(join(tmpdir(), 'zyp-check-'));
+    try {
+      for (const [name, source] of pkg.files) {
+        mkdirSync(dirname(join(dir, name)), { recursive: true });
+        writeFileSync(join(dir, name), source);
+      }
+      for (const name of pkg.files.keys()) {
+        if (!name.endsWith('.zy')) continue;
+        try { execFileSync(ZYMBOL, ['check', join(dir, name)], { stdio: 'pipe' }); packed++; }
+        catch (err) {
+          const msg = String(err.stdout ?? '') + String(err.stderr ?? '');
+          check(`examples/${rel} › ${name} passes zymbol check`, false,
+                msg.replace(/\x1b\[[0-9;]*m/g, '').split('\n').find(l => l.includes('error')) ?? '');
+        }
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
   if (skipped) console.log('  ⬜ zymbol binary not on PATH — skipped');
-  else console.log(`  ${checked} file(s) compiled`);
+  else console.log(`  ${checked} file(s) compiled, and ${packed} inside the packages`);
 }
 
 // ─── summary ─────────────────────────────────────────────────────────────────
