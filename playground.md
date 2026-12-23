@@ -5,7 +5,7 @@
 > this Markdown twin documents what it is and what it can do, because the
 > playground is an application, not a document.
 
-The playground (v0.0.11) has two engines, chosen in the picker beside ▶ Run.
+The playground (v0.0.12) has two engines, chosen in the picker beside ▶ Run.
 **VM**, the default as in the native CLI since v0.0.11, is `zymbol_vm.js`: the
 program is compiled to the register VM's bytecode — the bytecode the Rust compiler
 builds for it — and run by a JavaScript port of the VM. **TW** is `zymbol.js`, the

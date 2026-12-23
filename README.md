@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="version v0.0.11" src="https://img.shields.io/badge/version-v0.0.11-informational?style=flat-square"/>
+  <img alt="version v0.0.12" src="https://img.shields.io/badge/version-v0.0.12-informational?style=flat-square"/>
   <img alt="build: none by design" src="https://img.shields.io/badge/build-none%20by%20design-success?style=flat-square"/>
   <img alt="code: AGPL-3.0-only" src="https://img.shields.io/badge/code-AGPL--3.0--only-blue?style=flat-square"/>
   <img alt="docs: CC-BY-SA-4.0" src="https://img.shields.io/badge/docs-CC--BY--SA--4.0-blue?style=flat-square"/>
