@@ -1,0 +1,143 @@
+// Farero — la pantalla. Cada cuadro se dibuja entero: desde la v0.0.12 el terminal lo
+// muestra de una vez, cuando el programa espera, y no hay parpadeo que evitar.
+// EN: the screen. Every frame is drawn whole: since v0.0.12 the terminal shows it at once,
+// when the program waits, so there is no flicker to work around.
+# dibujo {
+    <# std/term => t
+    <# ./reglas => r
+    <# ./textos => x
+
+    #> { ANCHO, ALTO, esquina, mar, aviso, portada }
+
+    ANCHO := 46
+    ALTO  := 14
+
+    // Todo color lleva su fondo, así se lee igual con el tema claro y con el oscuro.
+    // EN: every color brings its background, so it reads the same on a light or dark theme.
+    NOCHE  := 17
+    LUZ    := 229
+    PIEDRA := 235
+
+    // Dónde va la esquina para que quede centrado; (0, 0) si no cabe.
+    // EN: where the corner goes to center it; (0, 0) when it does not fit.
+    esquina() {
+        (altura, anchura) = >>?
+        ? altura < ALTO || anchura < ANCHO { <~ (0, 0) }
+        <~ ((altura - ALTO) / 2 + 1, (anchura - ANCHO) / 2 + 1)
+    }
+
+    _pequeña() {
+        >>!
+        >>~ (1, 1) > x::decir("pequeña")
+    }
+
+    _línea(arriba, izquierda, n, texto, tinta) {
+        >>~ (arriba + n, izquierda, 0, tinta, PIEDRA) > t::center(texto, ANCHO)
+    }
+
+    _barra(aceite) {
+        llenas = aceite / 6
+        <~ ("█" $* llenas) $++ ("░" $* (10 - llenas))
+    }
+
+    // Una fila de mar: olas que se corren con el tiempo.
+    // EN: a row of sea: waves that drift with time.
+    _olas(fila, reloj) {
+        fila_texto = ""
+        c = 0
+        @ r.COLUMNAS {
+            c = c + 1
+            ? (c + reloj / 6 + fila * 5) % 13 == 0 { fila_texto = fila_texto "~" } _ { fila_texto = fila_texto " " }
+        }
+        <~ fila_texto
+    }
+
+    mar(estado, rocas, barcos, restos) {
+        (arriba, izquierda) = esquina()
+        ? arriba == 0 { _pequeña() } _ {
+            >>!
+            foco = estado.foco
+            ancho = estado.ancho
+            cabecera = x::decir("noche") $++ " " estado.noche
+            ? r::niebla(estado.noche) { cabecera = cabecera $++ " · " x::decir("niebla") }
+            _línea(arriba, izquierda, 0, x::decir("título") $++ "   " cabecera, 230)
+            _línea(
+                arriba,
+                izquierda,
+                1,
+                x::decir("puntos") $++ " " estado.puntos "   " x::decir("faros") " " estado.vidas "   " x::decir("aceite") " " _barra(estado.aceite),
+                250
+            )
+            fila = 0
+            @ r.FILAS {
+                fila = fila + 1
+                y = arriba + fila + 1
+                luz = r::iluminada(fila, foco, ancho)
+                fondo = NOCHE
+                tinta = 25
+                ? luz {
+                    fondo = LUZ
+                    tinta = 179
+                }
+                torre = "  ██  "
+                ? luz { torre = "  ██▐█" }
+                ? fila == 1 { torre = "  ▟▙  " }
+                ? fila == 1 && luz { torre = "  ▟▙▐█" }
+                >>~ (y, izquierda, 0, 252, PIEDRA) > torre
+                >>~ (y, izquierda + 6, 0, tinta, fondo) > _olas(fila, estado.reloj)
+            }
+            @ roca:rocas {
+                (fila, columna) = roca
+                luz = r::iluminada(fila, foco, ancho)
+                ? luz { >>~ (arriba + fila + 1, izquierda + 5 + columna, 1, 52, LUZ) > "▲" }
+                ? !luz && !r::niebla(estado.noche) { >>~ (arriba + fila + 1, izquierda + 5 + columna, 0, 103, NOCHE) > "▲" }
+            }
+            @ barco:barcos {
+                (fila, columna) = barco
+                ? r::iluminada(fila, foco, ancho) {
+                    >>~ (arriba + fila + 1, izquierda + 5 + columna, 1, 18, LUZ) > "◄"
+                } _ {
+                    >>~ (arriba + fila + 1, izquierda + 5 + columna, 1, 221, NOCHE) > "◄"
+                }
+            }
+            @ resto:restos {
+                (fila, columna) = resto
+                >>~ (arriba + fila + 1, izquierda + 5 + columna, 1, 231, 160) > "✖"
+            }
+            _línea(arriba, izquierda, 11, x::decir("mover"), 250)
+            _línea(arriba, izquierda, 12, x::decir("saltar"), 250)
+            _línea(arriba, izquierda, 13, x::decir("otras"), 250)
+        }
+    }
+
+    // Un cartel sobre el mar, de una o dos líneas.
+    // EN: a sign over the sea, one or two lines long.
+    aviso(primera, segunda) {
+        (arriba, izquierda) = esquina()
+        ? arriba > 0 {
+            >>~ (arriba + 5, izquierda + 3, 1, 230, 88) > t::center("", ANCHO - 6)
+            >>~ (arriba + 6, izquierda + 3, 1, 230, 88) > t::center(primera, ANCHO - 6)
+            >>~ (arriba + 7, izquierda + 3, 0, 230, 88) > t::center(segunda, ANCHO - 6)
+            >>~ (arriba + 8, izquierda + 3, 1, 230, 88) > t::center("", ANCHO - 6)
+        }
+    }
+
+    portada() {
+        (arriba, izquierda) = esquina()
+        ? arriba == 0 { _pequeña() } _ {
+            >>!
+            n = 0
+            @ ALTO {
+                _línea(arriba, izquierda, n, "", 250)
+                n = n + 1
+            }
+            _línea(arriba, izquierda, 1, x::decir("título"), 229)
+            _línea(arriba, izquierda, 3, "▟▙▐█████████   ◄   ▲", 221)
+            _línea(arriba, izquierda, 5, x::decir("lema"), 252)
+            _línea(arriba, izquierda, 7, x::decir("mover"), 250)
+            _línea(arriba, izquierda, 8, x::decir("saltar"), 250)
+            _línea(arriba, izquierda, 9, x::decir("otras"), 250)
+            _línea(arriba, izquierda, 12, x::decir("empezar"), 229)
+        }
+    }
+}

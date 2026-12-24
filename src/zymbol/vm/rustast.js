@@ -18,7 +18,7 @@ const BIN = {
   '&&': 'And', '||': 'Or', '|>': 'Pipe',
 };
 const UN = { '-': 'Neg', '!': 'Not', '+': 'Pos' };
-const CAST = { '##.': 'ToFloat', '###': 'ToIntRound', '##!': 'ToIntTrunc', "##'": 'ToChar' };
+const CAST = { '##.': 'ToFloat', '###': 'ToIntRound', '##!': 'ToIntTrunc' };
 
 class Unknown extends Error {}
 const fail = (what, node) => { throw new Unknown(`adapter: ${what} ${JSON.stringify(node)?.slice(0, 200)}`); };
@@ -237,7 +237,8 @@ function collectionOp(n) {
   return fail('collection op', n);
 }
 
-const BASE = { 2: 'Binary', 8: 'Octal', 10: 'Decimal', 16: 'Hex' };
+// 0 is the bare bars `|…|`, the character (D-25), as `BasePrefix::Char`.
+const BASE = { 0: 'Char', 2: 'Binary', 8: 'Octal', 10: 'Decimal', 16: 'Hex' };
 function precisionOf(n) {
   return n.precExpr ? { k: 'Dynamic', _: [expr(n.precExpr)] } : { k: 'Literal', _: [n.prec] };
 }
@@ -395,9 +396,9 @@ function stmt(s, preHot = false) {
     case 'CliArgs': return { k: 'CliArgsCapture', variable_name: s.variable, span };
     case 'SetNumeralMode': return { k: 'SetNumeralMode', base: s.base, span };
     case 'Sleep': return { k: 'Sleep', duration: expr(s.duration), span };
-    case 'KeyInput': return { k: 'KeyInput', variable: s.variable, blocking: !!s.blocking, span };
+    case 'KeyInput': return { k: 'KeyInput', variable: s.variable, modifiers: s.modifiers ?? null, blocking: !!s.blocking, span };
     case 'ClearScreen': return { k: 'ClearScreen', span };
-    case 'OutputPos': return { k: 'OutputPos', slots: s.slots.map(x => (x ? expr(x) : null)), items: s.items.map(expr), parenthesized: !!s.parenthesized, span };
+    case 'OutputPos': return { k: 'OutputPos', slots: s.slots.map(x => (x ? expr(x) : null)), items: s.items.map(expr), parenthesized: !!s.parenthesized, caret: !!s.caret, span };
     case 'TuiBlock': return { k: 'TuiBlock', body: block(s.body), span };
   }
   return fail('statement', s);

@@ -1,0 +1,140 @@
+// @skip-parity: a TUI game: it needs a real TTY under the CLI, and a canvas in the browser
+//
+// Farero — mueve el haz del faro para que los barcos vean las rocas y las rodeen.
+//   zymbol run farero.zy            una partida al azar
+//   zymbol run farero.zy -- 42      siempre la misma partida
+//
+// EN: The Lighthouse Keeper — move the beam so that ships see the rocks and go around them.
+// Press L for English. What it shows of v0.0.12: the modifiers of a key (`<<|? k, m`), Home
+// and End as '⇱' and '⇲', the resized window as '⤢', and a screen that appears whole.
+<# ./reglas => r
+<# ./dibujo => d
+<# ./textos => x
+
+// Espera Enter (#1) o Q (#0). Repinta la portada al cambiar de idioma o de tamaño.
+// EN: waits for Enter (#1) or Q (#0), repainting when the language or the size changes.
+portada() {
+    @ {
+        d::portada()
+        <<| k
+        ? k == '\n' { <~ #1 }
+        ? k == 'q' || k == 'Q' { <~ #0 }
+        ? k == 'l' || k == 'L' { x::girar() }
+    }
+}
+
+// Adónde va el haz con una tecla. Shift (1) o Ctrl (4) lo mueven de tres en tres.
+// EN: where a key takes the beam. Shift (1) or Ctrl (4) move it three rows at a time.
+apuntar(foco, k, m) {
+    salto = 1
+    ? m > 0 { salto = 3 }
+    nuevo = ?? k {
+        '↑' => foco - salto
+        '↓' => foco + salto
+        '⇱' => 1
+        '⇲' => r.FILAS
+        _ => foco
+    }
+    <~ r::limitar(nuevo, 1, r.FILAS)
+}
+
+// Una partida. Devuelve los puntos, o -1 si se abandona.
+// EN: one game. Returns the score, or -1 when the player quits.
+partida() {
+    estado = #(noche: 1, puntos: 0, vidas: r.VIDAS, aceite: r.ACEITE, foco: 5, ancho: 0, reloj: 0)
+    @ {
+        noche = estado.noche
+        rocas = r::rocas_de(noche)
+        barcos = []
+        restos = []
+        por_zarpar = r::barcos_de(noche)
+        salvados = 0
+        paso = 0
+        pausa = #0
+
+        @ por_zarpar > 0 || barcos$# > 0 {
+            // Todas las teclas que llegaron desde el cuadro anterior.
+            // EN: every key pressed since the last frame.
+            @ {
+                <<|? k, m
+                ? k == '\0' { @! }
+                ? k == 'q' || k == 'Q' { <~ -1 }
+                ? k == 'p' || k == 'P' { pausa = !pausa }
+                ? k == 'l' || k == 'L' { x::girar() }
+                ? k == ' ' && estado.aceite > 0 { estado["ancho"]$~ (1 - estado.ancho) }
+                estado["foco"]$~ apuntar(estado.foco, k, m)
+            }
+
+            ? !pausa {
+                estado["reloj"]$~ (estado.reloj + 1)
+                ? estado.reloj % r::ritmo(noche) == 0 {
+                    paso = paso + 1
+                    restos = []
+                    ? estado.ancho == 1 {
+                        estado["aceite"]$~ (estado.aceite - 1)
+                        ? estado.aceite <= 0 { estado["ancho"]$~ 0 }
+                    }
+                    siguen = []
+                    @ barco:barcos {
+                        (nuevo, suerte) = r::avanzar(barco, rocas, estado.foco, estado.ancho)
+                        ? suerte == r.NAVEGA { siguen$+ nuevo }
+                        ? suerte == r.A_SALVO {
+                            salvados = salvados + 1
+                            estado["puntos"]$~ (estado.puntos + 10 * noche)
+                            estado["aceite"]$~ r::limitar(estado.aceite + 6, 0, r.ACEITE)
+                        }
+                        ? suerte == r.HUNDIDO {
+                            restos$+ nuevo
+                            estado["vidas"]$~ (estado.vidas - 1)
+                        }
+                    }
+                    barcos = siguen
+                    ? por_zarpar > 0 && paso % 7 == 1 {
+                        barcos$+ r::zarpar()
+                        por_zarpar = por_zarpar - 1
+                    }
+                }
+            }
+
+            d::mar(estado, rocas, barcos, restos)
+            ? pausa { d::aviso(x::decir("pausa"), "") }
+            ? estado.vidas <= 0 { <~ estado.puntos }
+            @~ 40
+        }
+
+        d::aviso(x::decir("amanece") $++ " " salvados, x::decir("empezar"))
+        @:amanecer {
+            <<| k
+            ? k == 'q' || k == 'Q' { <~ -1 }
+            ? k == '\n' { @:amanecer! }
+        }
+        estado["noche"]$~ (noche + 1)
+    }
+}
+
+><args
+semilla = 0
+? args$# > 0 {
+    // Lo que no es un número deja la partida al azar.
+    // EN: anything that is not a number leaves the game random.
+    !? { semilla = ###(#|args[1]|) } :! { semilla = 0 }
+}
+r::sembrar(semilla)
+
+>>| {
+    sigue = portada()
+    @ sigue {
+        puntos = partida()
+        ? puntos < 0 { sigue = #0 } _ {
+            d::aviso(x::decir("fin") $++ " " puntos, x::decir("otra"))
+            @:final {
+                <<| k
+                ? k == 'q' || k == 'Q' {
+                    sigue = #0
+                    @:final!
+                }
+                ? k == '\n' { @:final! }
+            }
+        }
+    }
+}

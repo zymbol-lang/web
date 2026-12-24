@@ -524,7 +524,11 @@
     }
 
     /* syntax tokens */
-    .t-cmt   { color: var(--cmt); font-style: italic; }
+    /* A trailing comment is isolated from the code before it. Without that, an Arabic comment
+       after a number written in Arabic-Indic digits (`PI := ٣.١٤١٥٩  // ثابت`) joins the
+       number in one right-to-left run, and the browser draws the comment between `:=` and
+       the value — 273 lines of the five right-to-left manuals, measured 2026-12-22. */
+    .t-cmt   { color: var(--cmt); font-style: italic; unicode-bidi: isolate; }
     .t-kw    { color: var(--green); font-weight: 600; }
     .t-str   { color: var(--str); }
     .t-num   { color: var(--num); }

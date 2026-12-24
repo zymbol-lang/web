@@ -201,6 +201,29 @@
  * correction applied, is interpreter/IMPL_V008.md § E.3.
  */
 
+// The cursor inside `>>|` (D-16): one rule for both browser engines.
+import { caretOf, CARET_RANGE, CARET_SHAPE, CARET_OUTSIDE } from './screen.js';
+// std/text (D-18): Unicode's case tables, generated from the version Rust uses.
+import * as casemap from './casemap.js';
+// Extended grapheme clusters (D-19): UAX #29 from the Unicode version of the
+// Rust engines' `unicode-segmentation`, for `std/text` and `std/term` alike.
+import { graphemes as segmentGraphemes } from './graphemes.js';
+// Display columns (ZYJS-075): the `unicode-width` crate's rule over its own tables.
+import { strWidth, charWidth } from './width.js';
+// std/text's utf8 and from_utf8 (C-2): a text's bytes and back, as Rust has them.
+import { utf8Of, fromUtf8, notAByte, notUtf8 } from './utf8.js';
+// The NFC every name is read in (D-20), from the crate's Unicode version.
+import { nfc } from './normalize.js';
+// The three doors between a value and its spellings (D-25).
+import { baseString, parseBaseText, parsePrefixed, isCharCode } from './bases.js';
+// std/bits (D-28): the bits of an integer and words of bytes, as Rust has them.
+import * as bitsRules from './bits.js';
+// The confusable skeleton of UTS #39, for the look-alike names hint (D-21).
+import { skeleton } from './skeleton.js';
+// `#^` written as Rust writes it: an exact tie rounds to even, and `{:.0e}`
+// has no point (BUG-VMJS-001). zymbol_vm.js's port, shared rather than copied.
+import { fmtScientific } from './vm/format.js';
+
 // ─── Unicode digit blocks (mirrors DIGIT_BLOCKS in zymbol-lexer) ─────────────
 const DIGIT_BLOCKS = [
   [0x0030,'ASCII'],[0x0660,'Arabic-Indic'],[0x06F0,'Ext. Arabic-Indic'],
@@ -491,11 +514,28 @@ export class ZyError extends Error {
 // of its own — replaces the one that made it in the Rust engines, and is not
 // counted here either. This engine's calls live on the heap and would go on
 // far past it; the number is what makes a deep program answer the same.
+// The way to read a text as a number, appended on a line of its own to the
+// refusal of `###`, `##.` or `##!` of a String and of `+` between a text and a
+// number (GAP-ZYE-008, D-34): `TEXT_AS_NUMBER_HELP` in zymbol-common.
+const TEXT_AS_NUMBER_HELP = '\nhelp: to read a text as a number, write #|text|';
 const MAX_ACTIVE_CALLS = 10000;
 const DEPTH_EXCEEDED = `call depth exceeded: more than ${MAX_ACTIVE_CALLS} calls active at once`;
 
+// A refusal of the JavaScript engine itself to make a text or a collection that
+// large is the browser's `##Memory` (D-35, MEMORY_LIMITS.md M-5): the Rust
+// engines raise one before the system is left without its reserve; here the
+// engine's own limit is the wall, and the tab is what the browser protects.
+// `null` for any other exception.
+export function engineMemoryRefusal(err) {
+  if (!(err instanceof RangeError)) return null;
+  const m = String(err.message ?? '');
+  if (!/invalid (string|array|typed array) length|array buffer allocation failed|out of memory/i.test(m)) return null;
+  return `out of memory: the browser's engine refused it (${m})`;
+}
+
 function errorKindOfMessage(message) {
   const m = String(message ?? '').toLowerCase();
+  if (m.startsWith('out of memory')) return '##Memory';
   if (m.startsWith('call depth exceeded')) return '##Depth';
   if (m.includes('overflow') || m.includes('out of range')) return '##Range';
   if (m.includes('no key')) return '##Key';
@@ -514,6 +554,14 @@ export class ZyRuntimeError extends ZyError {
     this.kindDeclared = errType !== undefined;
   }
 }
+// The one set of escapes of a String and a Char (D-30), as Rust's lexer has it
+// (zymbol-lexer/src/literals.rs): an escape is for what cannot stand in the
+// literal as it is, never a way to write a character.
+const ESCAPES = new Map([['n', '\n'], ['t', '\t'], ['r', '\r'], ['0', '\0'], ['\\', '\\'],
+                         ["'", "'"], ['"', '"'], ['{', '{'], ['}', '}']]);
+const invalidEscape = (e, at) => new ZyStaticError(`invalid escape sequence: '\\${e}'`, at,
+  "the escapes are \\n \\t \\r \\0 \\\\ \\' \\\" \\{ \\} — a backslash is written \\\\, and any other character as it is");
+
 export class ZyStaticError extends Error {
   // The line goes in `zyLine`, which is where `checkSource` reads it from —
   // exactly as `ZyError` does. It used to be dropped: the constructor took one
@@ -732,6 +780,8 @@ export class Lexer {
           while (isIdentContinue(this.ch()) && this.ch() !== '°') { name += this.ch(); this.consume(); }
           // `##Kind(` written together builds an error value (GAP-GOL-003).
           // Decided here, where a blank is still visible.
+          // A kind is a name, in NFC like every other (D-20).
+          name = nfc(name);
           if (name.length > 2 && this.ch() === '(') { tok('ERRCON', name); continue; }
           tok('IDENT', name); continue;
         }
@@ -768,7 +818,7 @@ export class Lexer {
             let d = '', i = start;
             if (!isIdentStart(this.ch(i))) return { d, i };
             while (isIdentContinue(this.ch(i)) && this.ch(i) !== '°') { d += this.ch(i); i++; }
-            return { d, i };
+            return { d: nfc(d), i };
           };
           if (c1 === '|') {
             kind = 'eval'; advance = 2;
@@ -992,6 +1042,7 @@ export class Lexer {
           this.consume();
           let label = '';
           while (isIdentContinue(this.ch()) && this.ch() !== '°') label += this.consume();
+          label = nfc(label);   // a label is a name (D-20)
           if (this.ch() === '!') { this.consume(); tok('AT_BREAK', label); }
           else if (this.ch() === '>') { this.consume(); tok('AT_CONT',  label); }
           else tok('AT_LABEL', label);
@@ -999,7 +1050,7 @@ export class Lexer {
           // @label (legacy: label without colon)
           let label = '';
           while (isIdentContinue(this.ch()) && this.ch() !== '°') label += this.consume();
-          tok('AT_LABEL', label);
+          tok('AT_LABEL', nfc(label));
         } else {
           tok('AT', '@');
         }
@@ -1265,9 +1316,12 @@ export class Lexer {
       if (this.ch() === '\\') {
         this.consume();
         const e = this.consume();
-        // \{ and \} produce literal braces (not interpolation delimiters).
-        // `\r` is a carriage return, as in Rust's lexer (BUG-ZYE-013).
-        cur += e === 'n' ? '\n' : e === 't' ? '\t' : e === 'r' ? '\r' : e;
+        // One set of escapes for a String and a Char (D-30), and anything
+        // else an error: it used to be kept without its backslash, so
+        // `"\s"` reached grep as `s`. \{ and \} produce literal braces (not
+        // interpolation delimiters); `\r` is a carriage return (BUG-ZYE-013).
+        if (!ESCAPES.has(e)) throw invalidEscape(e, this.at());
+        cur += ESCAPES.get(e);
       } else if (this.ch() === '{') {
         if (cur) { parts.push({ t: 'lit', v: cur }); cur = ''; }
         this.consume();
@@ -1328,7 +1382,9 @@ export class Lexer {
             startLine,
             'interpolation must be {identifier} — use \\{ for a literal brace');
         }
-        parts.push({ t: 'expr', v: inner });
+        // The name read, in NFC like every other (D-20); the text around it
+        // is data and stays as written.
+        parts.push({ t: 'expr', v: nfc(inner) });
       } else if (this.ch() === '}') {
         // A `}` that closes nothing. The escape is symmetric: `\{` and `\}` are
         // the literal braces, and a bare one is an error on either side.
@@ -1380,21 +1436,16 @@ export class Lexer {
       this.consume();
       if (this.pos >= this.src.length) throw new ZyStaticError('unterminated char literal', this.at());
       const e = this.consume();
-      if (!['n', 't', 'r', "'", '\\', '0'].includes(e)) {
-        // The Rust table and nothing else: `'\q'` used to be the letter q.
-        throw new ZyStaticError(`invalid escape sequence: '\\${e}'`, this.at());
-      }
+      // The Rust table and nothing else: `'\q'` used to be the letter q. The
+      // same set as a String's since D-30.
+      if (!ESCAPES.has(e)) throw invalidEscape(e, this.at());
       // Escape table mirrors Lexer::lex_char in zymbol-lexer/src/literals.rs. This used to
       // take the character after the backslash verbatim, so '\n' lexed as the letter "n" —
       // a pattern like `'\n' => …` then silently never matched a real newline (and did match
       // the letter n). That is why Enter did nothing in TUI programs under the web
       // interpreter while working under the CLI: every arrow key is a literal glyph ('↑')
       // and was unaffected, but Enter is delivered as '\n' and fell through to the wildcard.
-      ch = e === 'n' ? '\n'
-         : e === 't' ? '\t'
-         : e === 'r' ? '\r'
-         : e === '0' ? '\0'
-         : e;                 // \' \\ and anything else: the character itself
+      ch = ESCAPES.get(e);
     } else {
       ch = this.consume();
     }
@@ -1465,7 +1516,13 @@ export class Lexer {
           prev, `write '${s}°' for a private value that lives through every iteration of the loop`);
       }
     }
-    toks.push({ type: 'IDENT', value: s, hot, line: this.tokLine, col: this.tokCol });
+    // The name in NFC (D-20): `й` typed as U+0439 and as U+0438 U+0306 is one
+    // name. The spelling is kept when it differs, for a module path — a path
+    // names a file, and a file is found by its bytes. Both as in Rust.
+    const name = nfc(s);
+    const t = { type: 'IDENT', value: name, hot, line: this.tokLine, col: this.tokCol };
+    if (name !== s) t.written = s;
+    toks.push(t);
   }
 }
 
@@ -1677,23 +1734,26 @@ export class Parser {
     const line = this.peek().line;
     this.adv(); // consume <#
     // Parse path: ./name, ../name, ./dir/name, or string literal
+    // A path names a file, found by its bytes: the spelling written, not the
+    // name's NFC (D-20), as in Rust.
+    const seg = t => t.written ?? t.value;
     let path = '';
     if (this.check('DOT')) {
       this.adv(); this.eat('DIV'); // consume . and /
-      path = './' + this.eat('IDENT').value;
-      while (this.check('DIV')) { this.adv(); path += '/' + this.eat('IDENT').value; }
+      path = './' + seg(this.eat('IDENT'));
+      while (this.check('DIV')) { this.adv(); path += '/' + seg(this.eat('IDENT')); }
     } else if (this.check('RANGE')) {
       this.adv(); this.eat('DIV'); // consume .. and /
       let ups = 1;
       while (this.check('RANGE')) { this.adv(); this.eat('DIV'); ups++; }
-      path = '../'.repeat(ups) + this.eat('IDENT').value;
-      while (this.check('DIV')) { this.adv(); path += '/' + this.eat('IDENT').value; }
+      path = '../'.repeat(ups) + seg(this.eat('IDENT'));
+      while (this.check('DIV')) { this.adv(); path += '/' + seg(this.eat('IDENT')); }
     } else if (this.check('STR')) {
       path = this.adv().value;
     } else {
-      path = this.eat('IDENT').value;
+      path = seg(this.eat('IDENT'));
       // Allow multi-segment bare paths: std/math, std/random, etc.
-      while (this.check('DIV')) { this.adv(); path += '/' + this.eat('IDENT').value; }
+      while (this.check('DIV')) { this.adv(); path += '/' + seg(this.eat('IDENT')); }
     }
     // The words of `parse_import_statement`. They used to be this engine's own
     // token names — `Expected FAT_ARROW, got 'mat'` — which no reader can act on.
@@ -3103,7 +3163,11 @@ export class Parser {
     const first = this.parseExpr();
     const juxtStart = new Set(['STR', 'IDENT', 'NUM', 'FLOAT', 'CHAR', 'BOOL']);
     const items = [first];
-    while (this.peek().line === this.prevEndLine() && juxtStart.has(this.peek().type)) {
+    // A `|` opens the bare bars `|n|` (D-25) unless it closes the bars it is
+    // in, as in parseRHS: `f("ab" |0x41|)` and `["x" |0x41|]` were refused
+    // here while both Rust engines ran them (found writing C-2's probes).
+    while (this.peek().line === this.prevEndLine()
+           && (juxtStart.has(this.peek().type) || (this.check('VBAR') && !this.barDepth))) {
       items.push(this.parseExpr());
     }
     if (items.length === 1) return first;
@@ -3120,7 +3184,9 @@ export class Parser {
     // Implicit string concatenation: collect multiple expressions on the same line
     const implicitExprStart = new Set(['STR','IDENT','NUM','FLOAT','CHAR','BOOL','LPAREN','LBRACKET','MINUS','NOT','CAST_FLOAT','CAST_INT_ROUND','CAST_INT_TRUNC','CAST_CHAR','DATA_OP','MATCH','ELSE']);
     const items = [first];
-    while (this.peek().line === this.prevEndLine() && implicitExprStart.has(this.peek().type)) {
+    // A `|` opens the bare bars `|n|` (D-25) unless it closes the bars it is in.
+    while (this.peek().line === this.prevEndLine()
+           && (implicitExprStart.has(this.peek().type) || (this.check('VBAR') && !this.barDepth))) {
       items.push(this.parseExpr());
     }
     if (items.length === 1) return first;
@@ -3216,7 +3282,18 @@ export class Parser {
     if (this.inMatchBody) return left;
     const cmp = { EQ:'==', NEQ:'<>', LT:'<', GT:'>', LTE:'<=', GTE:'>=' };
     const op  = cmp[this.peek().type];
-    if (op) { this.adv(); left = { type:'BinOp', op, left, right: this.parseAdditive(), line }; }
+    if (op) {
+      this.adv();
+      left = { type:'BinOp', op, left, right: this.parseAdditive(), line };
+      // D-31: `..` binds tighter than a comparison, so `a < b..c` compares
+      // with a range, and a range is not a value (D4). The Rust engines refuse
+      // it with this sentence; without this, the `..` was left for the
+      // statement and `? 1 < 2..3 { … }` said "expected '{' to start block".
+      if (this.check('RANGE')) {
+        throw new ZyStaticError('ranges can only be used in for-each loops',
+          this.peek(), "write '@ name:a..b { … }'; a range is not a value");
+      }
+    }
     return left;
   }
   parseAdditive()       { return this.parseBinLeft(['PLUS','MINUS'], () => this.parseMultiplicative()); }
@@ -3818,7 +3895,8 @@ export class Parser {
         const canStart = () => {
           const t = this.peek().type;
           return ['NUM','FLOAT','BOOL','CHAR','STR','IDENT','LPAREN','ELSE',
-                  'CAST_FLOAT','CAST_INT_ROUND','CAST_INT_TRUNC','CAST_CHAR'].includes(t);
+                  'CAST_FLOAT','CAST_INT_ROUND','CAST_INT_TRUNC','CAST_CHAR'].includes(t)
+            || (t === 'VBAR' && !this.barDepth);
         };
         while (this.peek().line === opLine && !this.check('PILCROW') &&
                !this.check('RBRACE') && !this.check('EOF') && canStart()) {
@@ -3833,10 +3911,18 @@ export class Parser {
     }
   }
 
+  // `<<| k` and `<<| k, m` — `m` receives the modifiers held, as an Int (D-14).
   parseKeyInput(blocking) {
     this.adv(); // consume <<| or <<|?
-    const v = this.eat('IDENT', 'expected variable name after key input operator', 'syntax: <<| var');
-    return { type: 'KeyInput', variable: v.value, blocking };
+    const syntax = blocking ? 'syntax: <<| var  or  <<| var, mods' : 'syntax: <<|? var  or  <<|? var, mods';
+    const v = this.eat('IDENT', 'expected variable name after key input operator', syntax);
+    if (!this.check('COMMA')) return { type: 'KeyInput', variable: v.value, modifiers: null, blocking };
+    this.adv(); // consume ,
+    const m = this.eat('IDENT', "expected the modifiers' variable name after ','", syntax);
+    if (m.value === v.value) {
+      throw new ZyStaticError(`'${v.value}' cannot receive both the key and its modifiers`, m, syntax);
+    }
+    return { type: 'KeyInput', variable: v.value, modifiers: m.value, blocking };
   }
 
   parseTuiBlock() {
@@ -3849,7 +3935,8 @@ export class Parser {
   }
 
   parseOutputPos() {
-    const opLine = this.adv().line; // consume >>~
+    const opTok = this.adv(); // consume >>~
+    const opLine = opTok.line;
     let slots, opParen = false;
     if (this.check('LPAREN')) {
       opParen = true;
@@ -3870,7 +3957,16 @@ export class Parser {
       const name = this.eat('IDENT', "expected '(' or variable after >>~", 'syntax: >>~ (fila, col [, BKS [, fg [, bg]]]) > items').value;
       slots = [{ type: 'Ident', name, hot: false }]; // sentinel: variable mode
     }
-    this.eat('GT'); // consume >
+    // Nothing to print: `>>~ (row, col)` shows the terminal's cursor there, and
+    // `>>~ (0, 0)` hides it (D-16, DIS-ZYE-004) — the Rust parser's words.
+    if (!this.check('GT')) {
+      if (opParen && (slots.length !== 2 || slots.some(s => s === null))) {
+        throw new ZyStaticError('a cursor is placed by a row and a column only: >>~ (row, col)', opTok,
+          "to print, add '>' and what to print: >>~ (fila, col [, BKS [, fg [, bg]]]) > items");
+      }
+      return { type: 'OutputPos', slots, items: [], parenthesized: opParen, caret: true };
+    }
+    this.adv(); // consume >
     const items = [];
     while (!this.check('PILCROW') && !this.check('RBRACE') &&
            !this.check('EOF') && this.peek().line === opLine) {
@@ -4022,12 +4118,19 @@ export class Parser {
     if (t.type === 'MATCH') { return this.parseMatchExpr(); }
 
     // Cast operators: ##. ### ##!
-    if (t.type === 'CAST_FLOAT')     { this.adv(); return { type: 'CastOp', op: '##.', operand: this.parseUnary() }; }
-    if (t.type === 'CAST_INT_ROUND') { this.adv(); return { type: 'CastOp', op: '###', operand: this.parseUnary() }; }
-    if (t.type === 'CAST_INT_TRUNC') { this.adv(); return { type: 'CastOp', op: '##!', operand: this.parseUnary() }; }
-    // `##'` — an Int code point to its Char, the pair of `##!` on a Char
-    // (GLB-109). `<< ##' "msg" c` reads it as a typespec before any expression.
-    if (t.type === 'CAST_CHAR')      { this.adv(); return { type: 'CastOp', op: "##'", operand: this.parseUnary() }; }
+    if (t.type === 'CAST_FLOAT')     { this.adv(); return { type: 'CastOp', op: '##.', line: t.line, operand: this.parseUnary() }; }
+    if (t.type === 'CAST_INT_ROUND') { this.adv(); return { type: 'CastOp', op: '###', line: t.line, operand: this.parseUnary() }; }
+    if (t.type === 'CAST_INT_TRUNC') { this.adv(); return { type: 'CastOp', op: '##!', line: t.line, operand: this.parseUnary() }; }
+    // `##'expr` was the cast from a code to its character (GLB-109) and was
+    // removed in v0.0.12 (D-24): `|n|` and `#|c|` are the doors (D-25), as in
+    // the Rust parser. `<< ##' "msg" c` reads it as a typespec before any
+    // expression, so it never reaches here.
+    if (t.type === 'CAST_CHAR') {
+      throw new ZyError(
+        "the cast '##'' does not exist: it was removed in v0.0.12\n" +
+        '= help: a code becomes its character with |n|, and a character its code with #|c|',
+        t.line);
+    }
 
     // `#[…]` — an array whose mix of element types is DECLARED (decision 15).
     // Same collection and same type as `[…]`: `#?` answers `##]` for both. What
@@ -4150,9 +4253,22 @@ export class Parser {
       return firstVal;
     }
 
+    // The bare bars: `|expr|` is the character (D-25). A base conversion with
+    // no base, as the Rust AST has it (`BasePrefix::Char`).
+    if (t.type === 'VBAR') {
+      this.adv();
+      this.barDepth = (this.barDepth ?? 0) + 1;
+      let arg;
+      try { arg = this.parseExpr(); } finally { this.barDepth--; }
+      this.eat('VBAR', "expected '|' to close character conversion", 'character conversion syntax: |expr|');
+      return { type: 'DataOp', kind: 'base_conv', prec: 0, precExpr: null, arg, line: t.line };
+    }
+
     if (t.type === 'DATA_OP') {
       this.adv();
-      const arg = this.parseExpr();
+      this.barDepth = (this.barDepth ?? 0) + 1;
+      let arg;
+      try { arg = this.parseExpr(); } finally { this.barDepth--; }
       // The operator as written, as the Rust parser fills its templates.
       const fmtPrefix = '#,';
       const baseOpPrefix = '0' + ({ 16: 'x', 2: 'b', 8: 'o', 10: 'd' }[t.value.prec] ?? 'x');
@@ -5215,7 +5331,19 @@ export class Checker {
       // answers it in Rust. Not knowing it here left every reassignment through
       // a cast without the type-change warning the CLI gives (GLB-109).
       case 'CastOp':
-        return { '##.': 'Float', '###': 'Int', '##!': 'Int', "##'": 'Char' }[e.op];
+        return { '##.': 'Float', '###': 'Int', '##!': 'Int' }[e.op];
+      // Three doors (D-25): a base gives its text, the bare bars (prec 0) the
+      // character, and `#|…|` of a Char or an Int the number — as `infer_expr`
+      // answers it in Rust.
+      case 'DataOp': {
+        if (e.kind === 'eval') {
+          const t = this.inferType(e.arg, locals);
+          return t === 'Char' || t === 'Int' ? 'Int' : null;
+        }
+        if (e.kind !== 'base_conv') return null;
+        this.inferType(e.arg, locals);
+        return e.prec ? 'String' : 'Char';
+      }
       case 'NavIndex': {
         // A navigation path is Any in Rust; only a single step is typed.
         if (e.spec?.kind !== 'simple') return null;
@@ -6961,6 +7089,7 @@ export class Checker {
 
       case 'KeyInput': {
         if (stmt.varName ?? stmt.variable) this.define(stmt.varName ?? stmt.variable, stmt, false);
+        if (stmt.modifiers) this.define(stmt.modifiers, stmt, false);
         return;
       }
 
@@ -7292,7 +7421,20 @@ export class Checker {
       }
 
       case 'CastOp': {
-        this.checkExpr(expr.operand ?? expr.value ?? expr.obj);
+        const operand = expr.operand ?? expr.value ?? expr.obj;
+        this.checkExpr(operand);
+        // `##!` took a Char until v0.0.11; its code is `#|c|` since D-25.
+        if (expr.op === '##!' && this.inferType(operand) === 'Char') {
+          this.error('E021', "'##!' does not take a Char since v0.0.12: it truncates a Float",
+            expr.line ?? operand?.line, null,
+            'a character becomes its code with #|c|, and a code its character with |n|');
+        }
+        // A String is refused by all three casts when it runs, every time; the
+        // form that reads one as a number is `#|text|` (GAP-ZYE-008).
+        if (this.inferType(operand) === 'String') {
+          this.error('E022', `'${expr.op}' requires a numeric value, got String`,
+            expr.line ?? operand?.line, { op: expr.op }, 'to read a text as a number, write #|text|');
+        }
         return;
       }
 
@@ -7728,6 +7870,17 @@ const mkStr   = v => ({ type: 'str',   v: String(v) });
 // corrected 2026-10-21). Safe because a text value is never changed in place:
 // every edit builds a new one with `mkStr`, which starts without `cps`.
 const strChars = s => s.cps ?? (s.cps = [...s.v]);
+// A text its variable owns and is writing into, position by position (ZYJS-076,
+// with ZYJS-014's mark): the characters are the truth and the string is built
+// from them when someone reads it whole. `b[i]$~ v` changes one element of
+// `cps`, where it is, and forgets the string — a loop writing n bytes copied
+// the text n times. Only an owned text is written into: `Env.get` takes the
+// mark away the moment the text is handed to anyone, and from then on the
+// object is never changed again, which is what `strChars` relies on.
+class OwnedText {
+  constructor(cps) { this.type = 'str'; this.cps = cps; this._v = null; this.own = true; }
+  get v() { if (this._v === null) this._v = this.cps.join(''); return this._v; }
+}
 const mkChar  = v => ({ type: 'char',  v: String(v) });
 // A navigation path yields ONE value, unless one of its steps is a range — then
 // it yields one per position walked, and an extraction takes them all. Whether a
@@ -7849,11 +8002,59 @@ function orderValues(l, r) {
   if (l.type === 'str' && r.type === 'str') {
     const a = strNum(l), b = strNum(r);
     if (a !== null && b !== null) return cmp(a, b);
-    return cmp(l.v, r.v);
+    return cmpCodePoint(l.v, r.v);
   }
   if (l.type === 'str' && isNumV(r)) { const a = strNum(l); return a === null ? null : cmp(a, r.v); }
   if (isNumV(l) && r.type === 'str') { const b = strNum(r); return b === null ? null : cmp(l.v, b); }
-  if (l.type === r.type && (l.type === 'char' || l.type === 'bool')) return cmp(l.v, r.v);
+  if (l.type === 'char' && r.type === 'char') return cmpCodePoint(l.v, r.v);
+  if (l.type === 'bool' && r.type === 'bool') return cmp(l.v, r.v);
+  return null;
+}
+
+// Two texts by code point, as Rust compares `str` (D-05, v0.0.12). JavaScript's
+// own `<` compares UTF-16 code units, and a character outside the BMP is a
+// surrogate pair whose first unit (U+D800–U+DBFF) is below U+E000–U+FFFF: so
+// `"😀" < "～"` was `#1` here and `#0` in the other three engines. The same
+// remapping as `cmpStr` in `vm/values.js`.
+function cmpCodePoint(a, b) {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    let x = a.charCodeAt(i), y = b.charCodeAt(i);
+    if (x === y) continue;
+    if (x >= 0xD800) x += x >= 0xE000 ? -0x800 : 0x2000;
+    if (y >= 0xD800) y += y >= 0xE000 ? -0x800 : 0x2000;
+    return x < y ? -1 : 1;
+  }
+  return a.length === b.length ? 0 : (a.length < b.length ? -1 : 1);
+}
+
+// The kinds `$^+`/`$^-` order among themselves — numbers, texts, characters,
+// booleans — and the order: the Rust engines' `natural_kind` and `natural_cmp`.
+// Never the numeric reading of `<` ("10" > "9"), which is not a total order
+// mixed with texts that are not numbers (D-07, v0.0.12).
+function naturalKind(v) {
+  switch (v.type) {
+    case 'int': case 'float': return 0;
+    case 'str': return 1;
+    case 'char': return 2;
+    case 'bool': return 3;
+    default: return null;
+  }
+}
+function naturalCmp(a, b) {
+  if (a.type === 'str' || a.type === 'char') return cmpCodePoint(a.v, b.v);
+  const x = Number(a.v), y = Number(b.v);   // a Bool is #0 < #1
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+// The first pair with no natural order between them — the first element and the
+// first one not of its kind, or the first two when the kind has none — the pair
+// the Rust engines name (D-08, v0.0.12). `$^+` used to sort such pairs as equal,
+// and return the array untouched, with no error.
+function naturalUnordered(items) {
+  if (items.length === 0) return null;
+  const kind = naturalKind(items[0]);
+  for (let i = 1; i < items.length; i++)
+    if (kind === null || naturalKind(items[i]) !== kind) return [items[0], items[i]];
   return null;
 }
 
@@ -7983,51 +8184,14 @@ function deepUpdateValue(col, indices, newVal, inPlace = false) {
   throw new ZyRuntimeError(`$~ writes into a collection, and this is ${typeLabel(col)}\nhelp: use a[1]$~ v on an array or tuple, d["key"]$~ v on a #(…)`, '##Type');
 }
 
-// ─── Terminal display width (mirrors unicode-width crate, backs std/term) ────
+// ─── Terminal display width (backs std/term) ────────────────────────────────
 // Width answers a screen question, not a content question: CJK ideographs,
-// kana, hangul and most emoji take two columns; combining marks and control
-// characters take zero. This is a practical subset of the East Asian Width /
-// zero-width tables, not the full Unicode database.
-const TERM_WIDE_RANGES = [
-  [0x1100,0x115F],[0x231A,0x231B],[0x2329,0x232A],[0x23E9,0x23EC],[0x23F0,0x23F0],
-  [0x23F3,0x23F3],[0x25FD,0x25FE],[0x2614,0x2615],[0x2648,0x2653],[0x267F,0x267F],
-  [0x2693,0x2693],[0x26A1,0x26A1],[0x26AA,0x26AB],[0x26BD,0x26BE],[0x26C4,0x26C5],
-  [0x26CE,0x26CE],[0x26D4,0x26D4],[0x26EA,0x26EA],[0x26F2,0x26F3],[0x26F5,0x26F5],
-  [0x26FA,0x26FA],[0x26FD,0x26FD],[0x2705,0x2705],[0x270A,0x270B],[0x2728,0x2728],
-  [0x274C,0x274C],[0x274E,0x274E],[0x2753,0x2755],[0x2757,0x2757],[0x2795,0x2797],
-  [0x27B0,0x27B0],[0x27BF,0x27BF],[0x2B1B,0x2B1C],[0x2B50,0x2B50],[0x2B55,0x2B55],
-  [0x2E80,0x303E],[0x3041,0x33FF],[0x3400,0x4DBF],[0x4E00,0x9FFF],
-  [0xA000,0xA4CF],[0xA960,0xA97F],[0xAC00,0xD7A3],[0xF900,0xFAFF],
-  [0xFE30,0xFE4F],[0xFF00,0xFF60],[0xFFE0,0xFFE6],
-  [0x16FE0,0x16FE4],[0x16FF0,0x16FF1],[0x17000,0x18D08],[0x1AFF0,0x1B16F],
-  [0x1B170,0x1B2FB],[0x1F004,0x1F004],[0x1F0CF,0x1F0CF],[0x1F18E,0x1F18E],
-  [0x1F191,0x1F19A],[0x1F200,0x1F320],[0x1F32D,0x1F335],[0x1F337,0x1F37C],
-  [0x1F37E,0x1F393],[0x1F3A0,0x1F3CA],[0x1F3CF,0x1F3D3],[0x1F3E0,0x1F3F0],
-  [0x1F3F4,0x1F3F4],[0x1F3F8,0x1F43E],[0x1F440,0x1F440],[0x1F442,0x1F4FC],
-  [0x1F4FF,0x1F53D],[0x1F54B,0x1F54E],[0x1F550,0x1F567],[0x1F57A,0x1F57A],
-  [0x1F595,0x1F596],[0x1F5A4,0x1F5A4],[0x1F5FB,0x1F64F],[0x1F680,0x1F6C5],
-  [0x1F6CC,0x1F6CC],[0x1F6D0,0x1F6D2],[0x1F6D5,0x1F6D7],[0x1F6DD,0x1F6DF],
-  [0x1F6EB,0x1F6EC],[0x1F6F4,0x1F6FC],[0x1F7E0,0x1F7EB],[0x1F7F0,0x1F7F0],
-  [0x1F90C,0x1F93A],[0x1F93C,0x1F945],[0x1F947,0x1F9FF],[0x1FA70,0x1FAFF],
-  [0x20000,0x2FFFD],[0x30000,0x3FFFD],
-];
-const TERM_ZERO_WIDTH_RANGES = [
-  [0x0300,0x036F],[0x0483,0x0489],[0x0591,0x05BD],[0x05BF,0x05BF],[0x05C1,0x05C2],
-  [0x05C4,0x05C5],[0x05C7,0x05C7],[0x0610,0x061A],[0x064B,0x065F],[0x0670,0x0670],
-  [0x06D6,0x06DC],[0x06DF,0x06E4],[0x06E7,0x06E8],[0x06EA,0x06ED],[0x0711,0x0711],
-  [0x0730,0x074A],[0x07A6,0x07B0],[0x07EB,0x07F3],[0x0816,0x0819],[0x081B,0x0823],
-  [0x0825,0x0827],[0x0829,0x082D],[0x0859,0x085B],[0x08E3,0x0902],[0x093A,0x093A],
-  [0x093C,0x093C],[0x0941,0x0948],[0x094D,0x094D],[0x0951,0x0957],[0x0962,0x0963],
-  [0x0981,0x0981],[0x09BC,0x09BC],[0x09C1,0x09C4],[0x09CD,0x09CD],[0x09E2,0x09E3],
-  [0x200B,0x200F],[0x202A,0x202E],[0x2060,0x2064],[0x2066,0x206F],
-  [0xFE00,0xFE0F],[0xFE20,0xFE2F],[0x1AB0,0x1AFF],[0x1DC0,0x1DFF],[0x20D0,0x20FF],
-  [0xE0100,0xE01EF],
-];
-
-function _inTermRanges(cp, ranges) {
-  for (const [lo, hi] of ranges) if (cp >= lo && cp <= hi) return true;
-  return false;
-}
+// kana, hangul and most emoji take two columns; combining marks take zero. The
+// rule is the `unicode-width` crate's, as the Rust engines have it: width.js
+// ports it over the crate's own tables (ZYJS-075). Until 2026-12-07 this was a
+// hand-made subset of ranges summed code point by code point, so a family
+// joined by ZWJ measured 6 instead of 2, a control character inside a text 0
+// instead of 1, and a soft hyphen 1 instead of 0.
 
 // Exported so the playground's canvas renderer measures characters with exactly the table
 // the layout engine (std/term, and therefore every program's own column arithmetic) uses.
@@ -8036,35 +8200,19 @@ function _inTermRanges(cp, ranges) {
 // font then drew each stone two cells wide and the renderer clipped it to one, so every
 // stone on a GO board came out sliced in half. One rule, one place.
 export function codePointDisplayWidth(cp) {
-  if (cp === 0) return 0;
-  if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 0; // control characters
-  if (_inTermRanges(cp, TERM_ZERO_WIDTH_RANGES)) return 0;
-  if (_inTermRanges(cp, TERM_WIDE_RANGES)) return 2;
-  return 1;
+  return charWidth(cp);
 }
 
 // Grapheme clusters, used only where a cut must not split one (truncate).
-// Width itself sums per-code-point, mirroring UnicodeWidthStr::width(&str).
+// They were Intl.Segmenter's until D-19, whose clusters are those of the ICU
+// the browser shipped with, and the code points themselves without it; now they
+// are graphemes.js's, the Rust engines' Unicode version.
 function graphemeClusters(s) {
-  if (typeof Intl !== 'undefined' && Intl.Segmenter) {
-    try {
-      return [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(s)].map(x => x.segment);
-    } catch (_) { /* fall through to code-point split */ }
-  }
-  return [...s];
+  return segmentGraphemes(s);
 }
 
-function displayWidth(s) {
-  let w = 0;
-  for (const ch of s) w += codePointDisplayWidth(ch.codePointAt(0));
-  return w;
-}
-
-function clusterDisplayWidth(g) {
-  let w = 0;
-  for (const ch of g) w += codePointDisplayWidth(ch.codePointAt(0));
-  return w;
-}
+// `UnicodeWidthStr::width`: of the whole text, never the sum of its characters.
+const displayWidth = strWidth;
 
 function termPad(s, cols, onLeft) {
   const deficit = cols - displayWidth(s);
@@ -8084,7 +8232,7 @@ function termTruncate(s, cols) {
   if (displayWidth(s) <= cols) return s;
   let used = 0, out = '';
   for (const g of graphemeClusters(s)) {
-    const w = clusterDisplayWidth(g);
+    const w = strWidth(g);
     if (used + w > cols) break;
     out += g;
     used += w;
@@ -8357,9 +8505,12 @@ export const STDLIB_ARITIES = new Map([
   ])],
   ['std/random', new Map([['entero',2],['rango',1],['peso_f64',0],['semilla',1]])],
   ['std/json',   new Map([['decode',1],['decode_map',2],['encode',1]])],
-  ['std/io',     new Map([['read',1],['write',2],['append',2],['exists',1],['delete',1],['list',1],['mkdir',1]])],
+  ['std/io',     new Map([['read',1],['write',2],['append',2],['exists',1],['delete',1],['list',1],['mkdir',1],['read_bytes',1],['write_bytes',2],['read_lines',3],['read_bytes_at',3]])],
   ['std/net',    new Map([['get',-1],['post',-1],['post_json',-1],['head',-1],['timeout',1]])],
   ['std/term',   new Map([['width',1],['pad_left',2],['pad_right',2],['center',2],['truncate',2]])],
+  ['std/text',   new Map([['upper',1],['lower',1],['fold',1],['graphemes',1],['utf8',1],['from_utf8',1]])],
+  ['std/bits',   bitsRules.FUNCTIONS],
+  ['std/mem',    new Map([['available',0],['reserve',0],['used',0],['total',0]])],
   // Everything but `now` takes an optional trailing zone, so everything but
   // `now` is variadic.
   ['std/time',   new Map([['now',0],['today',-1],['parts',-1],['of',-1],['format',-1],['add',-1],['diff',-1]])],
@@ -8765,9 +8916,43 @@ export function buildStdlibModule(name, vfs = null) {
       if (a?.type !== 'str') throw new ZyError(msg);
       return norm(a.v);
     };
+    // A file holds a text, or — once io::write_bytes wrote it — its bytes, a
+    // Uint8Array (D-22). Reading bytes that are not UTF-8 as text fails as
+    // Rust's read_to_string does; a BOM stays, as it does there.
+    const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    const asText = v => {
+      if (typeof v === 'string') return v;
+      try { return utf8.decode(v); } catch { return null; }
+    };
+    const asBytes = v => (typeof v === 'string' ? new TextEncoder().encode(v) : v);
     exports.set('read', { type: 'func', name: 'read', native: true, call: args => {
       const p = strArg(args[0], 'io::read: expected String path');
-      return files.has(p) ? mkStr(files.get(p)) : ioErr(NOENT);
+      if (!files.has(p)) return ioErr(NOENT);
+      const t = asText(files.get(p));
+      return t === null ? ioErr('stream did not contain valid UTF-8') : mkStr(t);
+    }});
+    // One Char 0x00–0xFF per byte: a byte is the character of its code, as
+    // `0x01` and `##'n` already write one (D-22).
+    exports.set('read_bytes', { type: 'func', name: 'read_bytes', native: true, call: args => {
+      const p = strArg(args[0], 'io::read_bytes: expected String path');
+      if (!files.has(p)) return ioErr(NOENT);
+      const b = asBytes(files.get(p));
+      let s = '';
+      for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192));
+      return mkStr(s);
+    }});
+    exports.set('write_bytes', { type: 'func', name: 'write_bytes', native: true, call: args => {
+      if (args[0]?.type !== 'str' || args[1]?.type !== 'str')
+        throw new ZyError('io::write_bytes: expected (String, String)');
+      const out = [];
+      for (const c of args[1].v) {
+        const cp = c.codePointAt(0);
+        // "out of range" makes it a ##Range, as in Rust (errorKindOfMessage).
+        if (cp > 0xFF) throw new ZyError(`io::write_bytes: '${c}' is U+${cp.toString(16).toUpperCase().padStart(4, '0')}, out of range for a byte: a byte is a Char from 0x00 to 0xFF`);
+        out.push(cp);
+      }
+      files.set(norm(args[0].v), Uint8Array.from(out));
+      return mkUnit();
     }});
     exports.set('write', { type: 'func', name: 'write', native: true, call: args => {
       if (args[0]?.type !== 'str' || args[1]?.type !== 'str')
@@ -8779,7 +8964,14 @@ export function buildStdlibModule(name, vfs = null) {
       if (args[0]?.type !== 'str' || args[1]?.type !== 'str')
         throw new ZyError('io::append: expected (String, String)');
       const p = norm(args[0].v);
-      files.set(p, (files.get(p) ?? '') + args[1].v);
+      const was = files.get(p) ?? '';
+      if (typeof was === 'string') files.set(p, was + args[1].v);
+      else {
+        const add = new TextEncoder().encode(args[1].v);
+        const both = new Uint8Array(was.length + add.length);
+        both.set(was); both.set(add, was.length);
+        files.set(p, both);
+      }
       return mkUnit();
     }});
     exports.set('exists', { type: 'func', name: 'exists', native: true, call: args => {
@@ -8817,6 +9009,50 @@ export function buildStdlibModule(name, vfs = null) {
         dirs.add(acc);
       }
       return mkUnit();
+    }});
+    // A file by parts, from a byte position the program keeps (D-36): the
+    // rules of zymbol_common::filepart, over the virtual file's bytes. Each
+    // call answers with the part and where the next one starts, -1 at the end.
+    const partArgs = (args, fn, unit) => {
+      if (args[0]?.type !== 'str' || args[1]?.type !== 'int' || args[2]?.type !== 'int')
+        throw new ZyError(`io::${fn}: expected (String, Int, Int)`);
+      const from = args[1].v, count = args[2].v;
+      // "out of range" makes both a ##Range, as in Rust (errorKindOfMessage).
+      if (from < 0) throw new ZyError(`io::${fn}: position ${from} is out of range: a position counts bytes from the start of the file, from 0`);
+      if (count < 1) throw new ZyError(`io::${fn}: count ${count} is out of range: read 1 ${unit} or more`);
+      return [norm(args[0].v), from, count];
+    };
+    // Each line without its \n or \r\n; a last line with no \n is a line, and
+    // a final \n leaves no empty line after it. A line that is not UTF-8 is
+    // the soft ##IO of io::read.
+    exports.set('read_lines', { type: 'func', name: 'read_lines', native: true, call: args => {
+      const [p, from, count] = partArgs(args, 'read_lines', 'line');
+      if (!files.has(p)) return ioErr(NOENT);
+      const b = asBytes(files.get(p));
+      const lines = [];
+      let pos = from;
+      while (lines.length < count && pos < b.length) {
+        const nl = b.indexOf(10, pos);
+        const next = nl < 0 ? b.length : nl + 1;
+        let end = nl < 0 ? b.length : nl;
+        if (nl >= 0 && end > pos && b[end - 1] === 13) end--;
+        const t = asText(b.subarray(pos, end));
+        if (t === null) return ioErr('stream did not contain valid UTF-8');
+        lines.push(mkStr(t));
+        pos = next;
+      }
+      return mkTuple([mkArr(lines), mkInt(pos >= b.length ? -1 : pos)]);
+    }});
+    // One Char 0x00–0xFF per byte, as read_bytes (D-22).
+    exports.set('read_bytes_at', { type: 'func', name: 'read_bytes_at', native: true, call: args => {
+      const [p, from, count] = partArgs(args, 'read_bytes_at', 'byte');
+      if (!files.has(p)) return ioErr(NOENT);
+      const b = asBytes(files.get(p));
+      if (from >= b.length) return mkTuple([mkStr(''), mkInt(-1)]);
+      const end = Math.min(b.length, from + count);
+      let s = '';
+      for (let i = from; i < end; i += 8192) s += String.fromCharCode(...b.subarray(i, Math.min(i + 8192, end)));
+      return mkTuple([mkStr(s), mkInt(end >= b.length ? -1 : end)]);
     }});
     return { type: 'module', exports };
   }
@@ -8919,11 +9155,99 @@ export function buildStdlibModule(name, vfs = null) {
     return { type: 'module', exports };
   }
 
+  // std/bits — the bits of an integer and words of several bytes (D-28;
+  // mirrors stdlib/bits.rs). The rules and the messages are bits.js; a message
+  // carries no kind, so its words choose the family, as in both Rust engines.
+  // std/mem — the memory a program has (D-35, MEMORY_LIMITS.md M-5). A page
+  // cannot read the system's memory (`performance.memory` is Chrome's only, and
+  // deprecated), so every function is a soft `##IO` that says so; the Rust
+  // engines answer in bytes.
+  if (name === 'std/mem') {
+    const exports = new Map();
+    for (const fname of ['available', 'reserve', 'used', 'total']) {
+      exports.set(fname, { type: 'func', name: fname, native: true, call: () => ({
+        type: 'error', errType: '##IO',
+        v: `mem::${fname}: the browser does not let a page read the memory of the system`,
+      })});
+    }
+    return { type: 'module', exports };
+  }
+
+  if (name === 'std/bits') {
+    const exports = new Map();
+    const held = v => !v ? undefined
+      : { kind: v.type === 'int' ? 'int' : v.type === 'char' ? 'char' : v.type === 'str' ? 'text' : 'other',
+          v: v.v, label: typeLabel(v) };
+    for (const fname of bitsRules.FUNCTIONS.keys()) {
+      exports.set(fname, { type: 'func', name: fname, native: true, call: args => {
+        let r;
+        try { r = bitsRules.call(fname, args.map(held)); }
+        catch (e) { if (e && typeof e.message === 'string' && !(e instanceof Error)) throw new ZyError(e.message); throw e; }
+        return 'int' in r ? mkInt(r.int) : mkStr(r.bytes);
+      }});
+    }
+    return { type: 'module', exports };
+  }
+
+  // std/text — upper case, lower case and case folding (D-18; mirrors
+  // stdlib/text.rs). The tables are casemap.js, never the browser's own
+  // toUpperCase: that one follows whatever Unicode the browser shipped with.
+  if (name === 'std/text') {
+    const exports = new Map();
+    const wrong = (fname, v) => new ZyError(`text::${fname}: argument type must be String or Char, got ${v ? typeLabel(v) : 'nothing'}`);
+    exports.set('upper', { type: 'func', name: 'upper', native: true, call: args => {
+      const v = args[0];
+      if (v?.type === 'str') return mkStr(casemap.upper(v.v));
+      if (v?.type === 'char') return mkStr(casemap.upperChar(v.v));
+      throw wrong('upper', v);
+    }});
+    exports.set('lower', { type: 'func', name: 'lower', native: true, call: args => {
+      const v = args[0];
+      if (v?.type === 'str') return mkStr(casemap.lower(v.v));
+      if (v?.type === 'char') return mkStr(casemap.lowerChar(v.v));
+      throw wrong('lower', v);
+    }});
+    // An Array of Strings, one extended grapheme cluster each (D-19).
+    exports.set('graphemes', { type: 'func', name: 'graphemes', native: true, call: args => {
+      const v = args[0];
+      if (v?.type === 'str') return mkArr(segmentGraphemes(v.v).map(mkStr));
+      if (v?.type === 'char') return mkArr([mkStr(v.v)]);
+      throw wrong('graphemes', v);
+    }});
+    // A Char folds to a Char: one code point for one.
+    exports.set('fold', { type: 'func', name: 'fold', native: true, call: args => {
+      const v = args[0];
+      if (v?.type === 'str') return mkStr(casemap.fold(v.v));
+      if (v?.type === 'char') return mkChar(casemap.foldChar(v.v));
+      throw wrong('fold', v);
+    }});
+    // A text's bytes in UTF-8, one Char 0x00–0xFF each, and back (C-2).
+    exports.set('utf8', { type: 'func', name: 'utf8', native: true, call: args => {
+      const v = args[0];
+      if (v?.type === 'str' || v?.type === 'char') return mkStr(utf8Of(v.v));
+      throw wrong('utf8', v);
+    }});
+    // Bytes that are not UTF-8 are data from outside: a soft ##IO, as
+    // io::read gives for the same file. A Char past 0xFF is no byte: ##Range.
+    exports.set('from_utf8', { type: 'func', name: 'from_utf8', native: true, call: args => {
+      const v = args[0];
+      if (v?.type !== 'str' && v?.type !== 'char') throw wrong('from_utf8', v);
+      const r = fromUtf8(v.v);
+      if ('notAByte' in r) throw new ZyError(notAByte(r.notAByte));
+      if ('valid' in r) return { type: 'error', errType: '##IO', v: notUtf8(r.valid) };
+      return mkStr(r.text);
+    }});
+    return { type: 'module', exports };
+  }
+
   if (name === 'std/term') {
     const exports = new Map();
     exports.set('width', { type: 'func', name: 'width', native: true, call: args => {
       const v = args[0];
-      if (v?.type === 'str' || v?.type === 'char') return mkInt(displayWidth(v.v));
+      // A Char is `UnicodeWidthChar::width`, 0 for a control character, which
+      // inside a text counts 1: the two Rust engines measure it so.
+      if (v?.type === 'str') return mkInt(strWidth(v.v));
+      if (v?.type === 'char') return mkInt(charWidth(v.v.codePointAt(0)));
       // The type it got, as both Rust engines say it (ZYJS-019).
       throw new ZyError(`term::width: expected a String or Char, got ${v ? typeLabel(v) : 'nothing'}`);
     }});
@@ -9389,6 +9713,34 @@ export class Interpreter {
     }
   }
 
+  // `>>~ (row, col)` with nothing to print: the terminal's cursor is shown
+  // there, and `>>~ (0, 0)` hides it (D-16). In the order and the words of
+  // io.rs's `execute_caret`: the slots, the place's range, then `>>|`.
+  async execCaret(stmt, env) {
+    const place = [];
+    const lone = stmt.slots.length === 1;
+    for (const s of stmt.slots) {
+      if (!s) continue;
+      const v = await this.eval(s, env);
+      if (!lone) {
+        if (v?.type !== 'int') throw new ZyRuntimeError(`>>~ slot expects Int, got ${typeIdent(v)}`, '##Type', stmt.line);
+        place.push(v.v);
+      } else if (v?.type === 'tuple' && v.v.length === 2) {
+        for (const it of v.v) {
+          if (it?.type !== 'int') throw new ZyRuntimeError(`>>~ slot expects Int, got ${typeIdent(it)}`, '##Type', stmt.line);
+          place.push(it.v);
+        }
+      } else {
+        throw new ZyRuntimeError(`${CARET_SHAPE}, got ${typeIdent(v)}`, '##Type', stmt.line);
+      }
+    }
+    const caret = caretOf(Number(place[0]), Number(place[1]));
+    if (caret === undefined) throw new ZyRuntimeError(CARET_RANGE, '##Range', stmt.line);
+    if (!this.tui || !(this.tuiDepth > 0)) throw new ZyError(CARET_OUTSIDE, stmt.line);
+    this.caret = caret;
+    this.tui.setCaret?.(caret);
+  }
+
   async exec(stmt, env) {
     try {
       return await this._exec(stmt, env);
@@ -9549,6 +9901,8 @@ export class Interpreter {
         if (dur.type !== 'int') throw new ZyRuntimeError(`@~ requires integer milliseconds, got ${typeLabel(dur)}`, '##Type', stmt.line);
         if (dur.v < 0) throw new ZyError(`@~ requires non-negative duration, got ${dur.v}`, stmt.line);
         const ms = dur.v;
+        // A wait: the screen gets the frame — `@~ 0` is "show it now" (GAP-ZYE-015, D-09).
+        this.tui?.show?.();
         await new Promise(r => {
           const id = setTimeout(r, Math.max(0, Math.trunc(ms)));
           if (this.tui) this.tui._sleepCancel = () => { clearTimeout(id); r(); };
@@ -9567,10 +9921,16 @@ export class Interpreter {
           : (this.tui ? this.tui.pollKey() : '\0');
         const cur = { type: 'char', v: ch };
         if (!env.set(stmt.variable, cur)) env.def(stmt.variable, cur);
+        if (stmt.modifiers) {
+          // The modifiers of the key just read (Shift 1, Alt 2, Ctrl 4; D-14).
+          const mods = mkInt(this.tui?.lastMods ?? 0);
+          if (!env.set(stmt.modifiers, mods)) env.def(stmt.modifiers, mods);
+        }
         return;
       }
 
       case 'OutputPos': {
+        if (stmt.caret) return await this.execCaret(stmt, env);
         const { slots, items } = stmt;
         let row = null, col = null, bks = 0, fg = null, bg = null;
         const lone = slots.length === 1 && slots[0]?.type === 'Ident' ? await this.eval(slots[0], env) : null;
@@ -9639,10 +9999,17 @@ export class Interpreter {
           }
           throw new ZyError(`failed to enable raw mode: ${e?.message ?? e}`, stmt.line);
         }
+        // A `>>|` begins with the cursor hidden; an outer one gets its own back (D-16).
+        const outerCaret = this.caret ?? null;
+        this.caret = null;
+        this.tuiDepth = (this.tuiDepth ?? 0) + 1;
         try {
           await this.execBlock(stmt.body, new Env(env));
         } finally {
           this.tui.leave();
+          this.tuiDepth--;
+          this.caret = outerCaret;
+          if (this.tuiDepth > 0) this.tui.setCaret?.(outerCaret);
           this.maxSteps        = savedMax;
           this.maxBytes        = savedByte;
           this.maxInfiniteIter = savedIter;
@@ -9805,6 +10172,9 @@ export class Interpreter {
       result = await this.execBlock(stmt.tryBody, new Env(env));
     } catch (err) {
       if (err instanceof ZyErrorPropagate) throw err; // $!! propagates through try/catch
+      // The engine's own limit on a text or a collection: a `##Memory` (D-35).
+      const memory = engineMemoryRefusal(err);
+      if (memory) err = new ZyRuntimeError(memory, '##Memory');
       // An error raised with a kind keeps it; one that carries only a message
       // is read by the words, as the Rust engines read it.
       const errType = (err.errType && (err.errType !== '##_' || err.kindDeclared))
@@ -10209,16 +10579,25 @@ export class Interpreter {
           if (rest.length === 1) return await this.eval(inner, env);
           const parts = [];
           for (const item of rest) parts.push(await this.eval(item, env));
-          return mkStr(parts.map(v => this.displayOutput(v)).join(''));
+          let out = '';
+          for (const v of parts) out += this.displayOutput(v);   // `+`, not `join`: see below
+          return mkStr(out);
         }
         const vals = [];
         for (const item of items) vals.push(await this.eval(item, env));
         // displayOutput: implicit concatenation is display text -> numeral mode applies.
-        return mkStr(vals.map(v => this.displayOutput(v)).join(''));
+        // Joined with `+`, which V8 makes without copying either side: `join`
+        // copied the whole text, so `s = s x` in a loop was quadratic — 200 000
+        // appends took 9.3 s (found with ZYJS-076's cost case).
+        let out = '';
+        for (const v of vals) out += this.displayOutput(v);
+        return mkStr(out);
       }
       case 'CommaJoin': {
         const vals = await this.evalInOrder(expr.items, env);
-        return mkStr(vals.map(v => this.displayOutput(v)).join(''));
+        let out = '';
+        for (const v of vals) out += this.displayOutput(v);   // `+`, not `join`: see ImplicitConcat
+        return mkStr(out);
       }
 
       case 'BinOp': {
@@ -10321,7 +10700,7 @@ export class Interpreter {
         let obj = (expr.obj?.type === 'Ident' && !expr.obj.hot
                    && spec?.kind === 'simple' && plainOperand(spec.index))
           ? env.peek(expr.obj.name) : null;
-        if (obj?.type !== 'arr') obj = await this.eval(expr.obj, env);
+        if (obj?.type !== 'arr' && obj?.type !== 'str') obj = await this.eval(expr.obj, env);
 
         if (spec.kind === 'simple') {
           const iVal = await this.eval(spec.index, env);
@@ -10521,7 +10900,7 @@ export class Interpreter {
         let arr = (own && expr.obj?.type === 'Ident' && !expr.obj.hot
                    && plainOperand(expr.index) && plainOperand(expr.value))
           ? env.peek(expr.obj.name) : null;
-        if (arr?.type !== 'arr' && !isDict(arr)) arr = await this.eval(expr.obj, env);
+        if (arr?.type !== 'arr' && arr?.type !== 'str' && !isDict(arr)) arr = await this.eval(expr.obj, env);
         // `d.k$~ v` carries its key directly; `d[e]$~ v` evaluates one.
         const iVal = expr.key !== undefined ? mkStr(expr.key) : await this.eval(expr.index, env);
         const val  = await this.eval(expr.value, env);
@@ -10598,7 +10977,19 @@ export class Interpreter {
           if (val?.type !== 'char' && val?.type !== 'str')
             throw new ZyRuntimeError(
               `$~ on string requires char or string value, got ${typeLabel(val)}`, '##Type');
-          const r = [...arr.v]; r[idx] = this.display(val); return mkStr(r.join(''));
+          const piece = this.display(val);
+          const chars = strChars(arr);
+          // One character for one: written where the text is when the variable
+          // owns it, or into a copy it will own from now on (ZYJS-076).
+          const one = piece.length === 1 || (piece.length === 2 && piece.codePointAt(0) > 0xFFFF);
+          if (one && own && arr.own && arr instanceof OwnedText) {
+            chars[idx] = piece;
+            arr._v = null;
+            return arr;
+          }
+          const r = [...chars]; r[idx] = piece;
+          if (one && own) return new OwnedText(r);
+          return mkStr(r.join(''));
         }
         if (arr.type === 'tuple') { const r = [...arr.v]; r[idx] = val; return { type:'tuple', v:r, keys:arr.keys }; }
         throw new ZyRuntimeError(`$~ writes into a collection, and this is ${typeLabel(arr)}\nhelp: use a[1]$~ v on an array or tuple, d["key"]$~ v on a #(…)`, '##Type');
@@ -10712,33 +11103,16 @@ export class Interpreter {
           if (op === 'trunc') throw new ZyRuntimeError(`truncate expressions only work with numbers or numeric strings, got ${typeIdent(v)}`, '##Type', expr.line);
           throw new ZyRuntimeError(`format expressions only work with numbers, got ${typeIdent(v)}`, '##Type', expr.line);
         };
-        const fmtSci = (num, prec, mode) => {
-          if (num === 0) return '0e0';
-          const neg = num < 0;
-          const abs = Math.abs(num);
-          let exp = Math.floor(Math.log10(abs));
-          let mant = abs / Math.pow(10, exp);
-          if (prec !== null) {
-            if (mode === 'round') mant = parseFloat(mant.toFixed(prec));
-            else { const f = Math.pow(10, prec); mant = Math.trunc(mant * f) / f; }
-            if (mant >= 10) { mant /= 10; exp += 1; }
-          }
-          let mantStr = parseFloat(mant.toPrecision(15)).toString().replace(/\.?0+$/, '');
-          if (prec !== null && !mantStr.includes('.')) mantStr += '.0';
-          return (neg ? '-' : '') + mantStr + 'e' + exp;
-        };
         switch (expr.kind) {
           case 'eval': {
-            // GAP-ZYB-012: a Char reads like the one-character string it is.
-            // `#|"७"|` gave 7 and `#|'७'|` gave back the glyph — the same
-            // operator, the same character, two answers depending on how it had
-            // been written. A Char that is not a digit comes back untouched,
-            // which is what "safe conversion" already meant for a string.
-            if (val.type === 'char') {
-              const a = asciiDigits(val.v);
-              const p = parseFloat(a);
-              if (!isNaN(p) && /^[0-9]+$/.test(a)) return mkInt(p);
-              return val;
+            // A character is a number: its code (D-25). `#|'7'|` is 55; the
+            // digit's value is the text's reading, `#|"{c}"|`. Until v0.0.12 a
+            // Char read like the one-character text (GAP-ZYB-012).
+            if (val.type === 'char') return mkInt(val.v.codePointAt(0));
+            // A text that names its base reads in it: `#|"0x41"|` is 65.
+            if (val.type === 'str') {
+              const pn = parsePrefixed(val.v);
+              if (pn !== null) return mkInt(pn);
             }
             if (val.type === 'str') {
               const s = val.v.trim();
@@ -10746,7 +11120,12 @@ export class Interpreter {
               const ascii = asciiDigits(s);
               const p = parseFloat(ascii);
               if (!isNaN(p) && /^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$/.test(ascii)) {
-                if (Number.isInteger(p) && !ascii.includes('.') && !ascii.toLowerCase().includes('e')) return mkInt(p);
+                // Text that spells an integer is judged by the integer rules
+                // alone, as `parseNumericInput` does: out of ±(2^53−1) it stays
+                // the text, as in both Rust engines — `mkInt` would have answered
+                // 9007199254740992 for "9007199254740993" (BUG-TET-009).
+                if (Number.isInteger(p) && !ascii.includes('.') && !ascii.toLowerCase().includes('e'))
+                  return inIntRange(p) ? mkInt(p) : val;
                 return mkFloat(p);
               }
             }
@@ -10777,48 +11156,30 @@ export class Interpreter {
             const n = Math.trunc(raw * f) / f;
             return mkStr(mapNumeralNumber(n.toLocaleString('en-US', { minimumFractionDigits: expr.prec, maximumFractionDigits: expr.prec }), this.numeralMode));
           }
-          case 'sci':       return mkStr(mapNumeralNumber(fmtSci(toNum(val), null, null), this.numeralMode));
-          case 'sci_round': return mkStr(mapNumeralNumber(fmtSci(toNum(val), expr.prec, 'round'), this.numeralMode));
-          case 'sci_trunc': return mkStr(mapNumeralNumber(fmtSci(toNum(val), expr.prec, 'trunc'), this.numeralMode));
+          case 'sci':       return mkStr(mapNumeralNumber(fmtScientific(toNum(val), 0, 0), this.numeralMode));
+          case 'sci_round': return mkStr(mapNumeralNumber(fmtScientific(toNum(val), 1, expr.prec), this.numeralMode));
+          case 'sci_trunc': return mkStr(mapNumeralNumber(fmtScientific(toNum(val), 2, expr.prec), this.numeralMode));
           case 'base_conv': {
+            // Three doors (D-25): a base gives the text in that base, the bare
+            // bars (prec 0) the character. Each takes a Char, an Int, or a
+            // text in any base, read by the rule `bases.js` shares with the VM.
             const base = expr.prec;
-            // A string is a code written in the operator's base and gives the
-            // character, as data_ops.rs reads it: `0x|"41"|` is 'A'. This
-            // engine read the string as a DECIMAL number and printed its hex
-            // (`0x0029`), and turned anything unreadable into 0 (GLB-013 A).
-            if (val.type === 'str') {
-              let digits = val.v;
-              for (const pre of ['0b', '0o', '0d', '0x', '0B', '0O', '0D', '0X']) {
-                while (digits.startsWith(pre)) digits = digits.slice(2);
-              }
-              const baseName = { 2: 'binary', 8: 'octal', 10: 'decimal', 16: 'hexadecimal' }[base];
-              const shape = { 2: /^\+?[01]+$/, 8: /^\+?[0-7]+$/, 10: /^\+?[0-9]+$/, 16: /^\+?[0-9a-fA-F]+$/ }[base];
-              const code = shape.test(digits) ? parseInt(digits, base) : NaN;
-              if (!Number.isFinite(code) || code > 0xFFFFFFFF) {
-                // `##Parse`, declared: the words of the text chose it (GLB-097).
-                throw new ZyRuntimeError(`failed to parse '${digits}' as ${baseName} number`, '##Parse', expr.line);
-              }
-              // A code with no character — past 0x10FFFF, or a surrogate — is
-              // `##Range`, as `##'` raises it, without the value (GLB-113).
-              if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
-                const pfx = { 2: '0b', 8: '0o', 10: '0d', 16: '0x' }[base];
-                throw new ZyRuntimeError(`character out of range: ${pfx}|…| cannot represent this code`, '##Range', expr.line);
-              }
-              return mkChar(String.fromCodePoint(code));
+            let n;
+            if (val.type === 'char') n = val.v.codePointAt(0);
+            else if (val.type === 'int') n = val.v;
+            else if (val.type === 'str') {
+              const r = parseBaseText(val.v, base || 10);
+              if (!('n' in r)) throw new ZyRuntimeError(r.message, '##' + r.family, expr.line);
+              n = r.n;
+            } else {
+              throw new ZyRuntimeError(base
+                ? `base conversion expressions work with char, int, or string, got ${typeIdent(val)}`
+                : `|…| works with char, int, or string, got ${typeIdent(val)}`, '##Type', expr.line);
             }
-            if (val.type !== 'char' && val.type !== 'int') {
-              throw new ZyRuntimeError(`base conversion expressions work with char, int, or string, got ${typeIdent(val)}`, '##Type', expr.line);
-            }
-            const n = val.type === 'char' ? val.v.codePointAt(0) : val.v;
-            // A negative one carries its sign in front, and the digits are those
-            // of its absolute value: `-0x00FF` (GLB-136). It was put inside the
-            // padding, `0x0-FF`.
-            const sg = n < 0 ? '-' : '', m = Math.abs(n);
-            if (base === 16) return mkStr(sg + '0x' + m.toString(16).toUpperCase().padStart(4, '0'));
-            if (base === 2)  return mkStr(sg + '0b' + m.toString(2));
-            if (base === 8)  return mkStr(sg + '0o' + m.toString(8));
-            if (base === 10) return mkStr(sg + '0d' + m.toString(10).padStart(4, '0'));
-            return val;
+            if (base) return mkStr(baseString(n, base));
+            // A code with no character is `##Range`, without the value (GLB-113).
+            if (!isCharCode(n)) throw new ZyRuntimeError('character out of range: |…| cannot represent this code', '##Range', expr.line);
+            return mkChar(String.fromCodePoint(n));
           }
         }
         return val;
@@ -10826,30 +11187,18 @@ export class Interpreter {
 
       case 'CastOp': {
         const val = await this.eval(expr.operand, env);
-        // `##'` (GLB-109): only an Int is a code — a whole Float is not one,
-        // `##'###f` writes the rounding — and a code with no character (past
-        // 0x10FFFF, or a surrogate) is `##Range`, as in data_ops.rs.
-        if (expr.op === "##'") {
-          if (val.type === 'char') return val;
-          if (val.type !== 'int') {
-            const _names = { str:'String', float:'Float', bool:'Bool', arr:'Array', tuple:'Tuple', unit:'Unit' };
-            const typeName = _names[val.type] ?? (val.type.charAt(0).toUpperCase() + val.type.slice(1));
-            throw new ZyRuntimeError(`##' requires an Int or Char, got ${typeName}`, '##Type');
-          }
-          const code = val.v;
-          if (!Number.isInteger(code) || code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
-            throw new ZyRuntimeError("character out of range: ##' cannot represent this Int", '##Range');
-          }
-          return mkChar(String.fromCodePoint(code));
+        // `##!` does not take a Char: its code is `#|c|` (D-25). `##!` answered
+        // it from v0.0.8 to v0.0.11.
+        if (expr.op === '##!' && val.type === 'char') {
+          throw new ZyRuntimeError("##! requires a numeric value, got Char: a character's code is #|c|", '##Type');
         }
-        // ##! also accepts a Char, casting it to its Unicode code point —
-        // the only direct Char→Int route (mirrors data_ops.rs CastKind::ToIntTrunc).
-        if (expr.op === '##!' && val.type === 'char') return mkInt(val.v.codePointAt(0));
         if (val.type !== 'int' && val.type !== 'float') {
           const _typeNames = { str:'String', int:'Integer', float:'Float', bool:'Bool', char:'Char', arr:'Array', tuple:'Tuple', unit:'Unit' };
           const typeName = _typeNames[val.type] ?? (val.type.charAt(0).toUpperCase() + val.type.slice(1));
-          const reqSuffix = expr.op === '##!' ? ' or Char' : '';
-          throw new ZyRuntimeError(`${expr.op} requires a numeric value${reqSuffix}, got ${typeName}`, '##Type');
+          // A String gets the way to read it as a number, `#|text|`, which the
+          // casts' error never named (GAP-ZYE-008).
+          const help = typeName === 'String' ? TEXT_AS_NUMBER_HELP : '';
+          throw new ZyRuntimeError(`${expr.op} requires a numeric value, got ${typeName}${help}`, '##Type');
         }
         if (expr.op === '##.') return mkFloat(val.v);
         // A float with no integer form in range is a ##Range error, not the
@@ -11133,9 +11482,13 @@ export class Interpreter {
         || (expr.op === '$?' && plainOperand(expr.arg))
         || (own && expr.op === '$+' && plainOperand(expr.arg))
         || (own && expr.op === '$-[i]' && plainOperand(expr.index))
+        // BUG-ZYE-014: inserting and removing a run, too.
+        || (own && expr.op === '$+[i]' && plainOperand(expr.index) && plainOperand(expr.arg))
+        || (own && expr.op === '$-[i:n]' && plainOperand(expr.start) && plainOperand(expr.count))
+        || (own && expr.op === '$-[i..j]' && plainOperand(expr.range?.from) && plainOperand(expr.range?.to))
         || (own && expr.op === '$++' && (expr.items ?? []).every(plainOperand)));
       col = keepsNothing ? env.peek(expr.obj.name) : null;
-      if (col?.type !== 'arr') col = await this.eval(expr.obj, env);
+      if (col?.type !== 'arr' && col?.type !== 'str') col = await this.eval(expr.obj, env);
     }
     const arg = () => this.eval(expr.arg, env);
 
@@ -11220,7 +11573,7 @@ export class Interpreter {
       '$^-':     L => `sort requires an array, got ${L}`,
       '$~~':     L => `$~~ requires a string, got ${L}`,
       '$/':      L => `$/ requires a string on the left, got ${L}`,
-      '$*':      L => `$* requires a string, got ${L}`,
+      '$*':      L => `$* requires a string or char, got ${L}`,
       '$++':     L => `$++ requires a string or array as base, got ${L}`,
     };
     const notSupported = op => {
@@ -11301,7 +11654,13 @@ export class Interpreter {
           throw new ZyRuntimeError(`$+[${nRaw}] index out of bounds for tuple of length ${L}`, '##Index');
         }
         const v = await arg();
-        if (col.type === 'arr') { const r=[...col.v]; r.splice(i,0,v); return mkArr(r); }
+        if (col.type === 'arr') {
+          // In place when the variable is the only holder, as `$+` (BUG-ZYE-014).
+          if (own && col.own) { col.v.splice(i, 0, v); return col; }
+          const r = mkArr([...col.v]); r.v.splice(i, 0, v);
+          if (own) r.own = true;
+          return r;
+        }
         if (col.type === 'str') {
           needCharStr(v, `$+[i] on string requires char or string element, got ${typeLabel(v)}`);
           const r=[...col.v]; r.splice(i,0,this.display(v)); return mkStr(r.join(''));
@@ -11400,7 +11759,12 @@ export class Interpreter {
           throw new ZyRuntimeError(
             `$-[${sv}:${nv}] out of bounds for collection of length ${len}`, '##Index');
         const si = resolveIdx(sv, len);
-        if (col.type === 'arr')   { const r=[...col.v]; r.splice(si, nv); return mkArr(r); }
+        if (col.type === 'arr') {
+          if (own && col.own) { col.v.splice(si, nv); return col; }
+          const r = mkArr([...col.v]); r.v.splice(si, nv);
+          if (own) r.own = true;
+          return r;
+        }
         if (col.type === 'str')   { const r=[...col.v]; r.splice(si, nv); return mkStr(r.join('')); }
         if (col.type === 'tuple') { const r=[...col.v]; r.splice(si, nv); return { type:'tuple', v:r, keys:col.keys?[...col.keys].filter((_,i)=>i<si||i>=si+nv):null }; }
         notSupported('$-[i:n]');
@@ -11416,7 +11780,13 @@ export class Interpreter {
         const [fi, tiEx] = rangeBounds(fv, tv, len, 'remove');
         const ti = tiEx - 1;
         const count = ti - fi + 1;
-        if (col.type === 'arr')   { const r=[...col.v]; r.splice(fi,count); return mkArr(r); }
+        if (col.type === 'arr') {
+          // In place when the variable is the only holder (BUG-ZYE-014).
+          if (own && col.own) { col.v.splice(fi, count); return col; }
+          const r = mkArr([...col.v]); r.v.splice(fi, count);
+          if (own) r.own = true;
+          return r;
+        }
         if (col.type === 'str')   { const r=[...col.v]; r.splice(fi,count); return mkStr(r.join('')); }
         if (isDict(col))
           throw new ZyRuntimeError(Interpreter.notPositionalMsg('d$-[a..b]', col.keys), '##Type');
@@ -11517,13 +11887,21 @@ export class Interpreter {
         notSupported('$[i:n]');
       }
 
-      case '$^+': {
-        if (col.type !== 'arr') notSupported('$^+');
-        return mkArr([...col.v].sort((a,b)=> a.type==='str' ? a.v.localeCompare(b.v) : a.v-b.v));
-      }
-      case '$^-': {
-        if (col.type !== 'arr') notSupported('$^-');
-        return mkArr([...col.v].sort((a,b)=> a.type==='str' ? b.v.localeCompare(a.v) : b.v-a.v));
+      // Natural order, as the Rust engines sort: ascending, then reversed for
+      // `$^-` — so equal elements come out in the same places too. Texts by
+      // code point (D-05, v0.0.12): `localeCompare` sorted by the browser's
+      // language, so `["b","A","a","B"]` gave `[a, A, b, B]` here and
+      // `[A, B, a, b]` everywhere else (BUG-TET-001).
+      case '$^+': case '$^-': {
+        if (col.type !== 'arr') notSupported(expr.op);
+        const unordered = naturalUnordered(col.v);
+        if (unordered)
+          throw new ZyRuntimeError(
+            `${expr.op} cannot order ${typeIdent(unordered[0])} and ${typeIdent(unordered[1])}\n` +
+            `help: give the order with a comparator: $^ (a, b -> …)`, '##Type');
+        const items = [...col.v].sort(naturalCmp);
+        if (expr.op === '$^-') items.reverse();
+        return mkArr(items);
       }
       case '$^': {
         if (col.type !== 'arr') notSupported('$^');
@@ -11651,13 +12029,15 @@ export class Interpreter {
         // The count is a whole number that is not negative, as both Rust
         // engines require: a Float used to be truncated and a negative one
         // answered the empty string (ZYJS-028, decided 2026-09-18).
+        // A Char repeats as the one-character text it is (D-27): `0x00 $* n`
+        // is a buffer of n bytes, as the other three engines already built it.
         const nVal = await arg();
-        if (col.type !== 'str') notSupported('$*');
+        if (col.type !== 'str' && col.type !== 'char') notSupported('$*');
         if (nVal.type !== 'int')
           throw new ZyRuntimeError(`$* repetition count must be an integer, got ${typeLabel(nVal)}`, '##Type');
         if (nVal.v < 0)
           throw new ZyRuntimeError(`$* repetition count must be non-negative, got ${nVal.v}`, '##Index');
-        return mkStr(col.v.repeat(nVal.v));
+        return mkStr(String(col.v).repeat(nVal.v));
       }
 
       case '$++': {
@@ -12079,8 +12459,11 @@ export class Interpreter {
         // text on either side; with no text in sight `+` names the types like
         // the rest of the family (GLB-059, decided 2026-10-05).
         const text = l.type === 'str' || r.type === 'str';
+        // Text beside a number may also have meant reading the text as one —
+        // `"12" + 1` — and that way is named too (GAP-ZYE-008).
+        const num = v => v.type === 'int' || v.type === 'float';
         if (op === '+' && text)
-          throw new ZyRuntimeError(`+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"`, '##Type');
+          throw new ZyRuntimeError(`+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"${num(l) || num(r) ? TEXT_AS_NUMBER_HELP : ''}`, '##Type');
         // The same for `/` and its guidance about `$/` (GLB-090).
         if (op === '/' && text)
           throw new ZyRuntimeError(`/ requires numeric operands — use $/ to split strings`, '##Type');
@@ -12461,7 +12844,9 @@ export function moduleDeclErrorsFor(modParts, modSrc) {
   const parts = modParts.filter(Boolean);
   const stem  = (parts[parts.length - 1] ?? '').replace(/\.zy$/, '');
   const dir   = parts.length > 1 ? parts[parts.length - 2] : '';
-  const expected = block.name.startsWith('.') ? `${dir}_${stem}` : stem;
+  // The declared name is in NFC like every name (D-20), so the file's is
+  // compared in the same form, as `validate_module_name` does in Rust.
+  const expected = nfc(block.name.startsWith('.') ? `${dir}_${stem}` : stem);
   const declared = block.name.replace(/^\./, '');
   if (declared !== expected) {
     out.push({
@@ -12678,7 +13063,9 @@ export function confusableHints(src) {
   const out = [];
   for (const t of tokens) {
     if (t.type !== 'IDENT' || !t.value) continue;
-    const chars = [...t.value];
+    // The characters as typed: the value is in NFC (D-20), and a column counted
+    // in it misses the place of a name typed decomposed.
+    const chars = [...(t.written ?? t.value)];
     chars.forEach((c, i) => {
       const want = CONFUSABLES.get(c);
       if (!want) return;
@@ -12693,6 +13080,47 @@ export function confusableHints(src) {
         params: { char: c, code: hex4(c), want, wantCode: hex4(want), meant },
         help: null,
       });
+    });
+  }
+  return out.concat(lookAlikeNames(tokens));
+}
+
+// Two whole names of one file that look the same and are not (D-21, decided
+// 2026-11-24): `a` and `а` — Latin and Cyrillic — are two valid names and two
+// variables. When two names have the same confusable skeleton (UTS #39) and are
+// not the same name, the later one is named with the earlier, in the editor
+// only, as `look_alike_names` in crates/zymbol-analyzer/src/confusables.rs does.
+// A name after `::` or `.` is left out: it names something of another module or
+// a field, like the `mat.E` a Greek layer re-exports as `Ε` on purpose. An error
+// kind is a name too; this lexer spells it with its `##`, Rust's does not.
+function lookAlikeNames(tokens) {
+  const first = [];
+  const seen = new Set();
+  let afterMember = false;
+  for (const t of tokens) {
+    if (t.type === 'IDENT' || t.type === 'ERRCON') {
+      const name = t.value.startsWith('##') ? t.value.slice(2) : t.value;
+      if (name && !afterMember && !seen.has(name)) { seen.add(name); first.push({ name, t }); }
+    }
+    afterMember = t.type === 'SCOPE' || t.type === 'DOT';
+  }
+  const bySkeleton = new Map();
+  const out = [];
+  for (const { name, t } of first) {
+    const k = skeleton(name);
+    const earlier = bySkeleton.get(k);
+    if (!earlier) { bySkeleton.set(k, { name, line: t.line }); continue; }
+    const a = [...name], b = [...earlier.name];
+    let i = 0;
+    while (i < Math.max(a.length, b.length) && a[i] === b[i]) i++;
+    const shown = c => (c === undefined ? 'nothing' : hex4(c));
+    out.push({
+      severity: 'warning', code: 'W_CONFUSABLE_NAME',
+      message: `'${name}' looks like '${earlier.name}' (line ${earlier.line}), a different name: ` +
+        `it has ${shown(a[i])} where '${earlier.name}' has ${shown(b[i])}`,
+      line: t.line, col: t.col ?? null,
+      params: { name, earlier: earlier.name, line: earlier.line },
+      help: null,
     });
   }
   return out;
@@ -12841,7 +13269,8 @@ function destroyedReads(ast) {
         case 'VarAssign': case 'Increment': case 'CompoundAssign': acc.add(s.name); break;
         case 'TupleDestruct': case 'ArrayDestruct': case 'NamedDestruct': destructNames(s).forEach(n => acc.add(n)); break;
         case 'Input': acc.add(s.varName); break;
-        case 'KeyInput': case 'CliArgs': acc.add(s.variable); break;
+        case 'KeyInput': acc.add(s.variable); if (s.modifiers) acc.add(s.modifiers); break;
+        case 'CliArgs': acc.add(s.variable); break;
         case 'If': assignedIn(s.then, acc); (s.elseifs ?? []).forEach(b => assignedIn(b.body, acc)); if (Array.isArray(s.else)) assignedIn(s.else, acc); break;
         case 'Loop': assignedIn(s.body, acc); if (s.var) acc.add(s.var); break;
         case 'TryCatch': assignedIn(s.tryBody, acc); (s.catches ?? []).forEach(c => assignedIn(c.body, acc)); if (s.finallyBody) assignedIn(s.finallyBody, acc); break;
@@ -12889,7 +13318,8 @@ function destroyedReads(ast) {
         expr(s.value, st); st.delete(s.name); return st;
       case 'TupleDestruct': case 'ArrayDestruct': case 'NamedDestruct': expr(s.value, st); destructNames(s).forEach(n => st.delete(n)); return st;
       case 'Input': st.delete(s.varName); return st;
-      case 'KeyInput': case 'CliArgs': st.delete(s.variable); return st;
+      case 'KeyInput': st.delete(s.variable); if (s.modifiers) st.delete(s.modifiers); return st;
+      case 'CliArgs': st.delete(s.variable); return st;
       case 'Return': expr(s.value, st); return null;
       case 'Break': case 'Continue': return null;
       case 'FuncDecl': block(s.body, new Map()); return st;
@@ -13313,6 +13743,7 @@ export function buildSymbolIndex(src) {
         return;
       case 'KeyInput':
         add(stmt.varName ?? stmt.variable, 'var', stmt.line);
+        if (stmt.modifiers) add(stmt.modifiers, 'var', stmt.line);
         return;
       case 'Input':
         add(stmt.name ?? stmt.variable, 'var', stmt.line);

@@ -5,7 +5,7 @@
 > this Markdown twin documents what it is and what it can do, because the
 > playground is an application, not a document.
 
-The playground (v0.0.11) has two engines, chosen in the picker beside ▶ Run.
+The playground (v0.0.12) has two engines, chosen in the picker beside ▶ Run.
 **VM**, the default as in the native CLI since v0.0.11, is `zymbol_vm.js`: the
 program is compiled to the register VM's bytecode — the bytecode the Rust compiler
 builds for it — and run by a JavaScript port of the VM. **TW** is `zymbol.js`, the
@@ -38,7 +38,7 @@ the full language there is the [native interpreter](install.md).
 
 ## Fully supported
 
-- `std/math`, `std/random`, `std/json`, `std/term`.
+- `std/math`, `std/random`, `std/json`, `std/term`, `std/text`.
 - Line numbers down the left of the editor. Every diagnostic names a line — the
   problems strip says "line 6", a failed run prints `Line 6:` into the output — and
   the numbers a message points at are tinted red for an error and amber for a

@@ -178,12 +178,16 @@ export async function runZymbolVM(src, inputFn, onOutput, moduleResolver = null,
       if (pendingKey === null) return undefined;
       const k = pendingKey; pendingKey = null; return k;
     },
+    // The modifiers of the key `readKey` last handed back (D-14).
+    mods: () => tui.lastMods ?? 0,
     printAt: (at, style, text) => tui.printAt(at ? at[0] : null, at ? at[1] : null, text,
       (style.bold ? 1 : 0) | (style.italic ? 2 : 0) | (style.underline ? 4 : 0), style.fg, style.bg),
     enterTui() {
       try { tui.enter(); return true; }
       catch (e) { return `failed to enable raw mode: ${e?.message ?? e}`; }
     },
+    // `>>~ (row, col)` with nothing to print (D-16): `[row, col]`, or `null` to hide it.
+    setCaret: caret => tui.setCaret?.(caret),
     exitTui: () => tui.leave(),
     write: text => tui.print(text),
     release: () => { if (tui.active) tui.leave(); },
@@ -195,7 +199,9 @@ export async function runZymbolVM(src, inputFn, onOutput, moduleResolver = null,
     waitLine: async () => { const v = await inputFn(); return v == null ? '' : `${v}\n`; },
     inputHint: hint => host.write(`  (${hint})\n`),
     sleep: () => false,
+    // A wait: the screen gets the frame — `@~ 0` is "show it now" (GAP-ZYE-015, D-09).
     waitSleep: ms => new Promise(r => {
+      tui?.show?.();
       const id = setTimeout(r, ms);
       if (tui) tui._sleepCancel = () => { clearTimeout(id); r(); };
     }),

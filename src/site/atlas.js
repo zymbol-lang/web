@@ -405,8 +405,9 @@ const langBar = createLangBar(data, {
 
 // ─── the manual, when the reader's language has one ──────────────────────────
 //
-// Four languages have a v0.0.9 manual so far. For the other 107 the section and its nav
-// item stay hidden — no heading, no empty box, no English text under a Japanese title.
+// 51 manuals are written, and manualUrl picks the newest revision of the reader's. For every
+// other language the section and its nav item stay hidden — no heading, no empty box, no
+// English text under a translated title.
 // See the note at the top of manual.js for why this does not fall back the way
 // overview.html does.
 //

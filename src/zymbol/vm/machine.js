@@ -21,11 +21,13 @@ import {
   retain, release, cloneItems, cloneMap, charLen, codePoints,
   ASCII_BASE, ZY_INT_MAX, repr, displayIn, numeralInt, numeralFloat, numeralBool, floatText,
   typeName, typeWord, typeLabel, typeSymbolOwned, refinedTypeSymbol, typeCount, errorMessageLen,
-  cmpDirect, cmpOrder, equals, naturalCmp, parseNum, parseF64, display, mapNumeralNumber,
+  cmpDirect, cmpOrder, equals, naturalCmp, naturalUnordered, parseNum, parseF64, display, mapNumeralNumber,
 } from './values.js';
 import { asciiDigits, asciiNumber } from './digits.js';
+import { baseString, parseBaseText, parsePrefixed, isCharCode } from '../bases.js';
 import { powi, roundHalfAway, fmtThousands, fmtScientific } from './format.js';
 import { makeStdlib, BRIDGED } from './stdlib.js';
+import { caretOf, CARET_RANGE, CARET_SHAPE, CARET_OUTSIDE } from '../screen.js';
 
 const NONE = 4294967295;               // u32::MAX: no handler armed
 export const MAX_ACTIVE_CALLS = 10000;   // zymbol_common::depth
@@ -39,8 +41,18 @@ export class VmErr {
 }
 export class NotYet extends Error {}
 
+// The JavaScript engine's own refusal to make a text or a collection that
+// large: `##Memory` (D-35). zymbol.js's `engineMemoryRefusal`, kept here so the
+// machine depends on nothing of zymbol.js.
+function engineMemoryRefusal(err) {
+  const m = String(err?.message ?? '');
+  if (!/invalid (string|array|typed array) length|array buffer allocation failed|out of memory/i.test(m)) return null;
+  return `out of memory: the browser's engine refused it (${m})`;
+}
+
 function errorKindOfMessage(message) {
   const m = message.toLowerCase();
+  if (m.startsWith('out of memory')) return 'Memory';
   if (m.startsWith('call depth exceeded')) return 'Depth';
   if (m.includes('overflow') || m.includes('out of range')) return 'Range';
   if (m.includes('no key')) return 'Key';
@@ -63,15 +75,24 @@ const divZero = () => new VmErr('Div', 'division by zero');
 const modZero = () => new VmErr('Div', 'modulo by zero');
 const intOverflow = (a, op, b) => new VmErr('Range', `integer overflow: ${a} ${op} ${b}`);
 const castOverflow = op => new VmErr('Range', `integer overflow: ${op} cannot represent this float`);
-const charOutOfRange = () => new VmErr('Range', "character out of range: ##' cannot represent this Int");
 const indexOutOfBounds = (index, length, container) =>
   new VmErr('Index', `${container} index out of bounds: index ${index} for ${container} of length ${length}`);
 const indexZero = () => new VmErr('Index', 'index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)');
 const undefinedFunction = i => new VmErr('_', `undefined function index ${i}`);
 
+// The way to read a text as a number, named where a program reaches for a cast
+// or for `+` instead (GAP-ZYE-008).
+const TEXT_AS_NUMBER_HELP = '\nhelp: to read a text as a number, write #|text|';
+const castRefusal = (op, x) =>
+  `${op} requires a numeric value, got ${typeName(x)}${typeName(x) === 'String' ? TEXT_AS_NUMBER_HELP : ''}`;
+
 function arithTypeError(op, a, b) {
   const text = typeof a === 'string' || typeof b === 'string';
-  if (op === '+' && text) return '+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"';
+  // Text beside a number may also have meant reading the text as one —
+  // `"12" + 1` — and that way is named too (GAP-ZYE-008).
+  const num = v => typeof v === 'number' || isFloat(v);
+  if (op === '+' && text)
+    return `+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"${num(a) || num(b) ? TEXT_AS_NUMBER_HELP : ''}`;
   if (op === '/' && text) return '/ requires numeric operands — use $/ to split strings';
   if (op === '^') return `power operator requires numeric operands: ${typeName(a)}, ${typeName(b)}`;
   return `arithmetic requires numeric operands: ${typeName(a)}, ${typeName(b)}`;
@@ -161,7 +182,10 @@ function indexGet(coll, index) {
   switch (tc) {
     case T_ARRAY: return coll.items[resolve(index, coll.items.length, 'array')];
     case T_TUPLE: return coll.items[resolve(index, coll.items.length, 'tuple')];
-    case T_STR: { const n = charLen(coll); return charAt(coll, resolve(index, n, 'string')); }
+    case T_STR: {
+      const e = textInfo(coll);
+      return mkChar(textCodePoint(e, resolve(index, e.n, 'string')));
+    }
   }
   throw typeMsg(`cannot index into ${typeLabel(coll)} — expected array, tuple, or string`);
 }
@@ -272,6 +296,124 @@ function cpOffset(s, n) {
   }
   return Math.min(i, s.length);
 }
+/**
+ * What is known about a text addressed by position (ZYJS-076). A string is a
+ * primitive in this engine, so nothing can be kept ON it, as the Rust engines
+ * keep a count and crumbs on theirs: the texts last addressed keep it here,
+ * and the same string — the same pointer, which `===` answers without reading
+ * it — finds it again. `wide` is whether a code point takes two UTF-16 units;
+ * without one, the n-th code point is the n-th unit. With one, `crumbs` holds
+ * the unit where every CRUMB-th code point starts, as GLB-139's do in Rust.
+ */
+const CRUMB = 64;
+const TEXT_SEEN = [];
+const TEXT_SEEN_MAX = 4;
+const TEXT_SEEN_MIN = 64;   // a short text is cheaper to walk than to remember
+function textInfo(s) {
+  for (let k = 0; k < TEXT_SEEN.length; k++) {
+    const e = TEXT_SEEN[k];
+    if (e.s.length === s.length && e.s === s) {
+      if (k > 0) { TEXT_SEEN.splice(k, 1); TEXT_SEEN.unshift(e); }
+      return e;
+    }
+  }
+  let wide = false;
+  for (let j = 0; j < s.length; j++) {
+    const c = s.charCodeAt(j);
+    if (c >= 0xD800 && c <= 0xDBFF) { wide = true; break; }
+  }
+  const e = { s, n: wide ? charLen(s) : s.length, wide, crumbs: null, tree: null };
+  if (s.length >= TEXT_SEEN_MIN) {
+    TEXT_SEEN.unshift(e);
+    if (TEXT_SEEN.length > TEXT_SEEN_MAX) TEXT_SEEN.pop();
+  }
+  return e;
+}
+/** The UTF-16 offset of code point i (0-based, i < e.n) of the text e knows. */
+function textOffset(e, i) {
+  if (!e.wide) return i;
+  if (!e.crumbs) {
+    const crumbs = [];
+    let k = 0;
+    for (let j = 0; j < e.s.length; j++) {
+      if (k % CRUMB === 0) crumbs.push(j);
+      const c = e.s.charCodeAt(j);
+      if (c >= 0xD800 && c <= 0xDBFF) j++;
+      k++;
+    }
+    e.crumbs = crumbs;
+  }
+  let j = e.crumbs[Math.floor(i / CRUMB)];
+  for (let k = i % CRUMB; k > 0; k--) {
+    const c = e.s.charCodeAt(j);
+    j += c >= 0xD800 && c <= 0xDBFF ? 2 : 1;
+  }
+  return j;
+}
+/**
+ * A text written into position by position is kept as a tree of pieces of
+ * CRUMB code points (ZYJS-076). A JavaScript string cannot be written into,
+ * and the register has to hold one, so a write cut the whole text and joined
+ * it again: n bytes written one by one copied n² units. Here a write rebuilds
+ * its piece — CRUMB code points — and the log n joins above it, each a `+`
+ * that V8 makes without copying (a cons string). The root IS the text, and is
+ * what the register holds; a read goes to its piece and never flattens it.
+ * The tree moves with the text it built: an old string that someone else
+ * still holds is never found with a tree that has changed since.
+ */
+function textTree(e) {
+  const leaves = [];
+  for (let k = 0; k < e.n; k += CRUMB) {
+    const a = textOffset(e, k);
+    const b = k + CRUMB < e.n ? textOffset(e, k + CRUMB) : e.s.length;
+    leaves.push(e.s.slice(a, b));
+  }
+  let size = 1;
+  while (size < leaves.length) size *= 2;
+  const nodes = new Array(2 * size).fill('');
+  for (let k = 0; k < leaves.length; k++) nodes[size + k] = leaves[k];
+  for (let j = size - 1; j >= 1; j--) nodes[j] = nodes[2 * j] + nodes[2 * j + 1];
+  return { size, nodes };
+}
+/** The unit, inside its piece, where code point i (0-based) starts. */
+function leafOffset(e, leaf, i) {
+  const r = i % CRUMB;
+  if (!e.wide) return r;
+  let j = 0;
+  for (let k = r; k > 0; k--) {
+    const c = leaf.charCodeAt(j);
+    j += c >= 0xD800 && c <= 0xDBFF ? 2 : 1;
+  }
+  return j;
+}
+/** Code point i of the text e knows, without reading the rest of it. */
+function textCodePoint(e, i) {
+  if (!e.tree) return e.s.codePointAt(textOffset(e, i));
+  const leaf = e.tree.nodes[e.tree.size + Math.floor(i / CRUMB)];
+  return leaf.codePointAt(leafOffset(e, leaf, i));
+}
+/**
+ * Code point i becomes `piece`, which has as many units as the old one, in the
+ * tree of e — built on the first write. The new text is known as e was.
+ */
+function textWrite(e, i, piece, width) {
+  if (!e.tree) e.tree = textTree(e);
+  const { size, nodes } = e.tree;
+  let j = size + Math.floor(i / CRUMB);
+  const leaf = nodes[j];
+  const o = leafOffset(e, leaf, i);
+  nodes[j] = leaf.slice(0, o) + piece + leaf.slice(o + width);
+  for (j >>= 1; j >= 1; j >>= 1) nodes[j] = nodes[2 * j] + nodes[2 * j + 1];
+  const out = nodes[1];
+  const k = TEXT_SEEN.indexOf(e);
+  if (k >= 0) TEXT_SEEN.splice(k, 1);
+  const next = { s: out, n: e.n, wide: e.wide, crumbs: null, tree: e.tree };
+  e.tree = null;
+  TEXT_SEEN.unshift(next);
+  if (TEXT_SEEN.length > TEXT_SEEN_MAX) TEXT_SEEN.pop();
+  return out;
+}
+
 function fromCps(cps) {
   let out = '';
   for (let i = 0; i < cps.length; i += 8192) out += String.fromCodePoint(...cps.slice(i, i + 8192));
@@ -313,38 +455,32 @@ function strSlice(s, lo, hi) {
   return fromCps(codePoints(s.slice(cpOffset(s, sp.b - 1), cpOffset(s, sp.a))).reverse());
 }
 
-/** `vm_char_as_number`: `#|'७'|` is 7; a Char that is no number comes back as it is. */
-function charAsNumber(c) {
-  const s = String.fromCodePoint(c.cp);
-  let n = parseNum(s);
-  if (n === null) { const a = asciiNumber(s); if (a !== null) n = parseNum(a); }
-  if (n === null) return c;
-  return 'int' in n ? n.int : new ZFloat(n.float);
-}
-
-/** `0x|…|` and its siblings (BaseConvert). */
+/**
+ * `0x|…|` and its siblings, and the bare bars at radix 0 (BaseConvert, D-25):
+ * a base gives the text in that base, the bare bars the character. Each takes
+ * a Char, an Int, or a text in any base, read by the rule `bases.js` shares
+ * with zymbol.js.
+ */
 function baseConvert(v, radix) {
-  const prefix = radix === 2 ? '0b' : radix === 8 ? '0o' : radix === 10 ? '0d' : '0x';
-  const digits = n => (radix === 2 ? n.toString(2) : radix === 8 ? n.toString(8)
-    : radix === 10 ? String(n).padStart(4, '0') : n.toString(16).toUpperCase().padStart(4, '0'));
+  let n;
   switch (tagOf(v)) {
-    case T_CHAR: return prefix + digits(v.cp);
-    case T_INT: return (v < 0 ? '-' : '') + prefix + digits(Math.abs(v));
+    case T_CHAR: n = v.cp; break;
+    case T_INT: n = v; break;
     case T_STR: {
-      let s = v;
-      for (const p of ['0b', '0B', '0o', '0O', '0d', '0D', '0x', '0X']) while (s.startsWith(p)) s = s.slice(2);
-      const re = radix === 2 ? /^\+?[01]+$/ : radix === 8 ? /^\+?[0-7]+$/ : radix === 10 ? /^\+?[0-9]+$/ : /^\+?[0-9a-fA-F]+$/;
-      const code = re.test(s) ? parseInt(s.replace(/^\+/, ''), radix) : NaN;
-      if (!Number.isNaN(code) && code <= 0xFFFFFFFF) {
-        if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
-          throw new VmErr('Range', `character out of range: ${prefix}|…| cannot represent this code`);
-        return mkChar(code);
-      }
-      const name = radix === 2 ? 'binary' : radix === 8 ? 'octal' : radix === 16 ? 'hexadecimal' : 'decimal';
-      throw parseMsg(`failed to parse '${s}' as ${name} number`);
+      const r = parseBaseText(v, radix || 10);
+      if (!('n' in r)) throw r.family === 'Range' ? new VmErr('Range', r.message) : parseMsg(r.message);
+      n = r.n;
+      break;
     }
+    default:
+      throw typeMsg(radix
+        ? `base conversion expressions work with char, int, or string, got ${typeLabel(v)}`
+        : `|…| works with char, int, or string, got ${typeLabel(v)}`);
   }
-  throw typeMsg(`base conversion expressions work with char, int, or string, got ${typeLabel(v)}`);
+  if (radix) return baseString(n, radix);
+  // A code with no character is `##Range`, without the value (GLB-113).
+  if (!isCharCode(n)) throw new VmErr('Range', 'character out of range: |…| cannot represent this code');
+  return mkChar(n);
 }
 
 function intStepOf(step, single, container) {
@@ -409,13 +545,14 @@ function pipeTerminal(host) {
     clear() { host.write('\x1b[2J\x1b[1;1H'); },
     size() { return [80, 24]; },
     readKey(blocking) {
-      if (!blocking) return 0;
+      if (!blocking) return 0;   // and no modifiers: `mods` is absent
       const e = generic('No such device or address (os error 6)');
       e.abort = true;
       return e;
     },
     printAt(at, style, text) { host.write(ansiPrintAt(at, style, text)); },
     enterTui() { return 'failed to enable raw mode: not a terminal'; },
+    setCaret() {},
     exitTui() {},
     release() {},
   };
@@ -957,32 +1094,27 @@ export class Machine {
             const x = R[base + ins.b];
             if (typeof x === 'number') put(R, base + ins.a, new ZFloat(x));
             else if (isFloat(x)) put(R, base + ins.a, new ZFloat(x.v));
-            else throw typeMsg(`##. requires a numeric value, got ${typeName(x)}`);
+            else throw typeMsg(castRefusal('##.', x));
             break;
           }
           case 34: { // FloatToIntRound
             const x = R[base + ins.b];
             if (isFloat(x)) { const n = fromF64(roundHalfAway(x.v)); if (n === null) throw castOverflow('###'); put(R, base + ins.a, n); }
             else if (typeof x === 'number') put(R, base + ins.a, x);
-            else throw typeMsg(`### requires a numeric value, got ${typeName(x)}`);
+            else throw typeMsg(castRefusal('###', x));
             break;
           }
           case 35: { // FloatToIntTrunc
             const x = R[base + ins.b];
             if (isFloat(x)) { const n = fromF64(Math.trunc(x.v)); if (n === null) throw castOverflow('##!'); put(R, base + ins.a, n); }
             else if (typeof x === 'number') put(R, base + ins.a, x);
-            else if (tagOf(x) === T_CHAR) put(R, base + ins.a, x.cp);
-            else throw typeMsg(`##! requires a numeric value or Char, got ${typeName(x)}`);
+            // `##!` does not take a Char: its code is `#|c|` (D-25).
+            else if (tagOf(x) === T_CHAR) throw typeMsg("##! requires a numeric value, got Char: a character's code is #|c|");
+            else throw typeMsg(castRefusal('##!', x));
             break;
           }
-          case 36: { // IntToChar
-            const x = R[base + ins.b];
-            if (tagOf(x) === T_CHAR) put(R, base + ins.a, x);
-            else if (typeof x === 'number') {
-              if (x < 0 || x > 0x10FFFF || (x >= 0xD800 && x <= 0xDFFF)) throw charOutOfRange();
-              put(R, base + ins.a, mkChar(x));
-            } else throw typeMsg(`##' requires an Int or Char, got ${typeName(x)}`);
-            break;
+          case 36: { // IntToChar — retired with `##'` (D-24), never emitted
+            throw typeMsg('IntToChar is retired: a code becomes its character with |n|');
           }
 
           // ── Strings ─────────────────────────────────────────────────────
@@ -1024,7 +1156,7 @@ export class Machine {
             let s;
             if (typeof sv === 'string') s = sv;
             else if (tagOf(sv) === T_CHAR) s = String.fromCodePoint(sv.cp);
-            else throw typeMsg(`$* requires a string, got ${typeLabel(sv)}`);
+            else throw typeMsg(`$* requires a string or char, got ${typeLabel(sv)}`);
             if (typeof nv !== 'number') throw typeMsg(`$* repetition count must be an integer, got ${typeLabel(nv)}`);
             if (nv < 0) throw indexMsg(`$* repetition count must be non-negative, got ${nv}`);
             put(R, base + ins.a, s.repeat(nv)); break;
@@ -1337,6 +1469,11 @@ export class Machine {
             if (tagOf(src) !== T_ARRAY) throw typeMsg(`sort requires an array, got ${typeLabel(src)}`);
             let items = cloneItems(src.items);
             if (ins.d === 65535) {
+              const unordered = naturalUnordered(items);
+              if (unordered) {
+                for (const v of items) release(v);
+                throw typeMsg(`${ins.c ? '$^+' : '$^-'} cannot order ${typeName(unordered[0])} and ${typeName(unordered[1])}\nhelp: give the order with a comparator: $^ (a, b -> …)`);
+              }
               items.sort(naturalCmp);   // stable, as Rust's sort_by is
               if (!ins.c) items.reverse();
             } else {
@@ -1585,9 +1722,8 @@ export class Machine {
               case T_ARRAY: case T_TUPLE: {
                 const what = coll.t === T_ARRAY ? 'array' : 'tuple';
                 if (iv - 1 > coll.items.length) throw indexMsg(`$+[${iv}] index out of bounds for ${what} of length ${coll.items.length}`);
-                const items = cloneItems(coll.items);
-                items.splice(iv - 1, 0, retain(val));
-                put(R, base + ins.a, coll.t === T_ARRAY ? new ZArray(items) : new ZTuple(items)); break;
+                // In place when the register is the only owner, as `$-[i]` (BUG-ZYE-014).
+                this.mutAt(R, base + ins.a).items.splice(iv - 1, 0, retain(val)); break;
               }
               case T_STR: {
                 const cps = codePoints(coll);
@@ -1622,9 +1758,9 @@ export class Machine {
             }
             switch (t) {
               case T_ARRAY: case T_TUPLE: {
-                const items = cloneItems(coll.items);
-                if (a <= b && b <= items.length) for (const v of items.splice(a, b - a)) release(v);
-                put(R, base + ins.a, t === T_ARRAY ? new ZArray(items) : new ZTuple(items)); break;
+                // In place when the register is the only owner (BUG-ZYE-014).
+                if (a < b && b <= coll.items.length) for (const v of this.mutAt(R, base + ins.a).items.splice(a, b - a)) release(v);
+                break;
               }
               case T_DICT: throw typeMsg(dictNotPositional('d$-[a..b]', firstKey(coll)));
               case T_STR: { const cps = codePoints(coll); if (a <= b && b <= cps.length) cps.splice(a, b - a); R[base + ins.a] = fromCps(cps); break; }
@@ -1725,13 +1861,15 @@ export class Machine {
           case 125: { // NumericEval
             const v = R[base + ins.b];
             let r;
-            if (typeof v === 'string') {
+            if (typeof v === 'string' && parsePrefixed(v) !== null) {
+              r = parsePrefixed(v); // a text that names its base (D-25)
+            } else if (typeof v === 'string') {
               const t = v.trim();
               let n = parseNum(t);
               if (n === null) { const a = asciiNumber(t); if (a !== null) n = parseNum(a); }
               r = n === null ? v : 'int' in n ? n.int : new ZFloat(n.float);
             } else if (typeof v === 'number' || isFloat(v)) r = v;
-            else if (tagOf(v) === T_CHAR) r = charAsNumber(v);
+            else if (tagOf(v) === T_CHAR) r = v.cp; // a character is its code (D-25)
             else r = retain(v);
             put(R, base + ins.a, r); break;
           }
@@ -1974,7 +2112,7 @@ export class Machine {
           case 170: // AssertMutable
             if (tagOf(R[base + ins.a]) === T_TUPLE) throw generic(tupleImmutableMsg(strings[ins.b]));
             break;
-          case 171: // Halt
+          case 173: // Halt
             return DONE;
 
           // ── `$/` fused with what reads its parts ────────────────────────
@@ -2027,6 +2165,32 @@ export class Machine {
             }
             if (k instanceof VmErr) throw k;
             put(R, base + ins.a, mkChar(typeof k === 'number' ? k : k.codePointAt(0))); break;
+          }
+          case 171: { // ReadKeyMods — `<<| k, m` (D-14)
+            frame.ip = ip;
+            this.flush();
+            const k = this.term().readKey(ins.c);
+            if (k === undefined) {
+              if (floor > 0) throw new NotYet('a `<<|` that has to wait, inside a sort comparator');
+              frame.ip = ip - 1;   // asked again on resume
+              return KEY;
+            }
+            if (k instanceof VmErr) throw k;
+            put(R, base + ins.a, mkChar(typeof k === 'number' ? k : k.codePointAt(0)));
+            put(R, base + ins.b, this.term().mods?.() ?? 0); break;
+          }
+          case 172: { // ShowCursor — `>>~ (row, col)` with nothing to print (D-16)
+            const v = R[base + ins.a];
+            let place;
+            if (tagOf(v) === T_TUPLE && v.items.length === 2) {
+              for (const it of v.items) if (typeof it !== 'number') throw typeMsg(`>>~ slot expects Int, got ${typeName(it)}`);
+              place = v.items;
+            } else throw typeMsg(`${CARET_SHAPE}, got ${typeName(v)}`);
+            const caret = caretOf(place[0], place[1]);
+            if (caret === undefined) throw generic(CARET_RANGE);
+            if (this.tuiOpen === 0) throw generic(CARET_OUTSIDE);
+            this.term().setCaret?.(caret);
+            break;
           }
           case 160: { // PrintAt
             const { at, style } = extractPos(R[base + ins.a]);
@@ -2090,6 +2254,12 @@ export class Machine {
             throw new NotYet(`instruction ${ins.op} is not implemented yet`);
         }
       } catch (e) {
+        // The engine's own limit on a text or a collection is a `##Memory`
+        // that `!?` catches (D-35), not a crash of the whole run.
+        if (e instanceof RangeError) {
+          const memory = engineMemoryRefusal(e);
+          if (memory) e = new VmErr('Memory', memory);
+        }
         if (!(e instanceof VmErr)) throw e;
         if (e.at === undefined) e.at = [ip - 1, ci];
         if (e.abort) throw e;   // Rust returns these from `run`, past every `!?`
@@ -2145,16 +2315,27 @@ export class Machine {
         return;
       }
       case T_STR: {
-        const cps = codePoints(col);
-        const i = resolve(intStepOf(step, single, 'string'), cps.length, 'string');
+        const e = textInfo(col);
+        const i = resolve(intStepOf(step, single, 'string'), e.n, 'string');
         if (k + 1 < path.length) throw typeMsg('cannot index into Char — expected array, tuple, or string');
         let piece;
         if (tagOf(val) === T_CHAR) piece = String.fromCodePoint(val.cp);
         else if (typeof val === 'string') piece = val;
         else throw typeMsg(`$~ on string requires char or string value, got ${typeLabel(val)}`);
-        let out = '';
-        for (let n = 0; n < cps.length; n++) out += n === i ? piece : String.fromCodePoint(cps[n]);
-        slotSet(holder, key, out);
+        // One unit for one, or a pair for a pair, in a text long enough to be
+        // remembered: written in its tree, where no other unit moves (ZYJS-076).
+        const width = textCodePoint(e, i) > 0xFFFF ? 2 : 1;
+        const p0 = piece.charCodeAt(0);
+        const pieceWidth = piece.length === 1 && !(p0 >= 0xD800 && p0 <= 0xDBFF) ? 1
+          : piece.length === 2 && p0 >= 0xD800 && p0 <= 0xDBFF ? 2 : 0;
+        if (pieceWidth === width && TEXT_SEEN.includes(e)) {
+          slotSet(holder, key, textWrite(e, i, piece, width));
+          return;
+        }
+        // Any other write cuts the text around the character: the two pieces
+        // and the join are V8's, not a loop over every code point.
+        const off = textOffset(e, i);
+        slotSet(holder, key, col.slice(0, off) + piece + col.slice(off + width));
         return;
       }
       case T_DICT: {
@@ -2423,7 +2604,7 @@ export const IMPLEMENTED = new Set([
   'TryBegin', 'TryEnd', 'TryLand', 'LoadErrorKind', 'TryHandled', 'TryRethrow', 'IsError', 'MakeError',
   'ErrorKindIs', 'ErrorMessage', 'RaiseError', 'SetupOutputWriteback', 'DetachGlobal', 'LoadGlobal',
   'StoreGlobal', 'ReadLine', 'HotInit', 'LoadCliArgs', 'DeepSet', 'DeepSetInPlace', 'SetOne', 'SetOneInPlace',
-  'IterPairs', 'AssertMutable', 'Halt',
+  'IterPairs', 'AssertMutable', 'ReadKeyMods', 'Halt',
   'StrContains', 'StrSlice', 'StrFindPos', 'StrInsert', 'StrRemove', 'StrReplace', 'StrReplaceN',
   'ArrayRemove', 'ArrayRemoveValue', 'ArrayRemoveAll', 'ArrayInsert', 'ArrayRemoveRange', 'ArrayRemoveCount',
   'ArraySlice', 'ArraySliceCount', 'StrSliceCount', 'OutputSlotCheck', 'Pos', 'DestroyLocal', 'CheckAlive',
@@ -2431,5 +2612,5 @@ export const IMPLEMENTED = new Set([
   'BaseConvert', 'FmtThousands', 'FmtScientific', 'RoundFloat', 'TruncFloat', 'FmtThousandsDyn',
   'FmtScientificDyn', 'RoundFloatDyn', 'TruncFloatDyn', 'Sleep',
   'StrSplitCount', 'StrSplitMap', 'StrSplitFilter', 'StrSplitReduce',
-  'ClearScreen', 'QueryTerminalSize', 'ReadKey', 'PrintAt', 'EnterTui', 'ExitTui', 'BashExec', 'Execute',
+  'ClearScreen', 'QueryTerminalSize', 'ReadKey', 'ShowCursor', 'PrintAt', 'EnterTui', 'ExitTui', 'BashExec', 'Execute',
 ]);

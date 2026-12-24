@@ -15,6 +15,31 @@
           "open": true,
           "entries": [
             {
+              "id": "farero",
+              "icon": "🗼",
+              "title": "Farero — Lighthouse Keeper",
+              "desc": "Aim the beam so ships see the rocks in time: 4 files, Spanish or English (L). New in v0.0.12: Shift+arrows, Home/End, a screen that follows the panel's size",
+              "dir": "games/arcade/farero",
+              "files": [
+                "reglas.zy",
+                "textos.zy",
+                "dibujo.zy",
+                "farero.zy"
+              ],
+              "entry": "farero.zy",
+              "tags": [
+                "farero",
+                "lighthouse",
+                "ships",
+                "arcade",
+                "game",
+                "juego"
+              ],
+              "needs": [
+                "tui"
+              ]
+            },
+            {
               "id": "pkg-serpiente",
               "icon": "🐍",
               "title": "Serpiente — Snake",
@@ -161,6 +186,12 @@
               "title": "Tour — Errors",
               "desc": "!? blocks, typed catches, $! checks",
               "path": "tour/errors.zy"
+            },
+            {
+              "id": "tour-text",
+              "title": "Tour — Text and bytes",
+              "desc": "Letters and code points, Unicode case, the three base doors, UTF-8 bytes, std/bits",
+              "path": "tour/text.zy"
             }
           ]
         },

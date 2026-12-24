@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { runZymbol as runZymbolTw, codePointDisplayWidth } from '../zymbol/zymbol.js';
+import { runZymbol as runZymbolTw } from '../zymbol/zymbol.js';
 import { runZymbolVM } from '../zymbol/zymbol_vm.js';
 import { highlightCode } from './highlight.js';
 import { readZyp } from '../zymbol/zyp.js';
 import { makeResolver } from '../zymbol/module-resolver.js';
+import { keyOf, RESIZE } from '../zymbol/keys.js';
+import { cellsOf, inkOnLight } from './canvas-text.js';
 import { createStore, dirOf, baseOf, USER } from './filestore.js';
 import { createSidebar } from './sidebar.js';
 import { loadCatalog, mountEntry, collectPackage, resolveDeepLink, deepLinkOf } from './catalog.js';
@@ -370,21 +372,21 @@ function clearOutput() {
 }
 
 // ─── TUI canvas support ───────────────────────────────────────────────────────
-function ansi256ToRgb(n) {
+function ansi256Rgb(n) {
   const ANSI16 = [
-    '#000','#800000','#008000','#808000','#000080','#800080','#008080','#c0c0c0',
-    '#808080','#ff0000','#00ff00','#ffff00','#0000ff','#ff00ff','#00ffff','#fff',
+    [0,0,0],[128,0,0],[0,128,0],[128,128,0],[0,0,128],[128,0,128],[0,128,128],[192,192,192],
+    [128,128,128],[255,0,0],[0,255,0],[255,255,0],[0,0,255],[255,0,255],[0,255,255],[255,255,255],
   ];
   if (n < 16)  return ANSI16[n];
   if (n < 232) {
     n -= 16;
-    const b = n % 6, g = Math.floor(n / 6) % 6, r = Math.floor(n / 36);
     const c = v => v === 0 ? 0 : v * 40 + 55;
-    return `rgb(${c(r)},${c(g)},${c(b)})`;
+    return [c(Math.floor(n / 36)), c(Math.floor(n / 6) % 6), c(n % 6)];
   }
   const v = (n - 232) * 10 + 8;
-  return `rgb(${v},${v},${v})`;
+  return [v, v, v];
 }
+const ansi256ToRgb = n => `rgb(${ansi256Rgb(n)})`;
 
 // Font stack for canvas text, read from the page's own `--mono` custom property so the TUI
 // draws with exactly the fonts the rest of the playground uses. It used to be hardcoded
@@ -408,9 +410,11 @@ document.fonts?.load(canvasFont())?.catch(() => {});
 
 // Canvas pixels can't reference CSS custom properties, so these mirror --bg/--hi from :root
 // and html.light in playground.css. Only the "no color given" default reacts to the site
-// theme — explicit ANSI colors (ansi256ToRgb) are left alone, since a program that asked for
-// a specific color should keep it regardless of theme.
-function tuiBg() { return document.documentElement.classList.contains('light') ? '#f8f8f8' : '#0c0c0c'; }
+// theme — an explicit ANSI color is kept, since a program that asked for a specific color
+// should have it regardless of theme, unless it cannot be read: on the light background, with
+// no background of its own, `inkOnLight` gives it enough contrast.
+const TUI_BG_LIGHT = '#f8f8f8', TUI_BG_LIGHT_RGB = [248, 248, 248];
+function tuiBg() { return document.documentElement.classList.contains('light') ? TUI_BG_LIGHT : '#0c0c0c'; }
 function tuiFg() { return document.documentElement.classList.contains('light') ? '#111'    : '#ddd'; }
 
 class BrowserTUI {
@@ -425,7 +429,10 @@ class BrowserTUI {
     this.keysBtn      = document.getElementById('tui-keys-btn');
     this.keyCloseBtn  = document.getElementById('tui-key-close');
     this.outputDiv    = outputDiv;
-    this.ctx          = null;
+    this.ctx          = null;   // the frame being drawn: an offscreen canvas (GAP-ZYE-015)
+    this.screen       = null;   // the canvas the user sees
+    this.back         = null;
+    this.dirty        = false;
     this.rows         = 0;
     this.cols         = 0;
     this.cellW        = 0;
@@ -444,6 +451,9 @@ class BrowserTUI {
     this._touchCancel     = null;
     this._keypadOpen      = false;
     this._keypadHandlers  = null;
+    this.caret            = null;   // `>>~ (row, col)`: where the cursor is shown (D-16)
+    this._resizeObs       = null;   // the panel's size, while `>>|` is open (D-17)
+    this.caretEl          = null;
     // Pre-compute dimensions so >>? works even before >>| is entered
     this._measureCells();
   }
@@ -467,7 +477,13 @@ class BrowserTUI {
     this.outputDiv.style.display = 'none';
     this.wrap.classList.add('active');
 
-    this.ctx = this.canvas.getContext('2d');
+    // The frame (GAP-ZYE-015, D-09): a program draws on `back`, offscreen, and the user
+    // sees it when the program waits — `<<|`, `<<|?`, `@~`, `<<` — through `show()`. The
+    // interpreter hands the page its turn every 16 ms while it computes, so drawing on the
+    // visible canvas showed a screen half drawn, as a terminal does without a frame.
+    this.screen = this.canvas.getContext('2d');
+    this.back   = document.createElement('canvas');
+    this.ctx    = this.back.getContext('2d');
 
     const w   = this.wrap.clientWidth  || 600;
     const h   = this.wrap.clientHeight || 400;
@@ -478,6 +494,8 @@ class BrowserTUI {
     this.canvas.height       = Math.round(h * dpr);
     this.canvas.style.width  = w + 'px';
     this.canvas.style.height = h + 'px';
+    this.back.width          = this.canvas.width;
+    this.back.height         = this.canvas.height;
     this.ctx.scale(dpr, dpr);
 
     this.ctx.font = canvasFont();
@@ -500,10 +518,14 @@ class BrowserTUI {
 
     this.ctx.fillStyle = this._bg;
     this.ctx.fillRect(0, 0, w, h);
+    this.dirty = true;
+    this.show();
 
     this.printRow = 1;
     this.printCol = 1;
+    this.caret    = null;           // `>>|` begins with the cursor hidden (D-16)
     this.keyQueue        = [];
+    this.lastMods        = 0;
     this.keyWaiters      = [];
     this.aborted         = false;
     this._sleepCancel    = null;
@@ -514,10 +536,10 @@ class BrowserTUI {
       // would be delivered twice: once by this document-level listener and once by the
       // field's own handler.
       if (this.inputBar.classList.contains('active') || this._keypadOpen) return;
+      const key = keyOf(e);
+      if (key === null) return;        // a modifier on its own is not a key
       e.preventDefault();
-      const ch = this._mapKey(e);
-      if (this.keyWaiters.length > 0) this.keyWaiters.shift()(ch);
-      else this.keyQueue.push(ch);
+      this._pushKey(key[0], key[1]);
     };
     document.addEventListener('keydown', this.keyListener);
     this._installKeypad();
@@ -580,12 +602,51 @@ class BrowserTUI {
     this.canvas.addEventListener('touchcancel', this._touchCancel, { passive: true });
 
     this.active = true;
+    // The panel changing size is `⤢` at `<<|` (D-17), as a terminal's window is.
+    if (typeof ResizeObserver === 'function') {
+      this._resizeObs = new ResizeObserver(() => this._onResize());
+      this._resizeObs.observe(this.wrap);
+    }
   }
 
-  /** Queues one keypress, exactly as the document-level key listener does. */
-  _pushKey(ch) {
-    if (this.keyWaiters.length > 0) this.keyWaiters.shift()(ch);
-    else this.keyQueue.push(ch);
+  // The panel changed size. When the grid of cells changes, the canvases are
+  // remade at the new size with what was drawn kept in its place — what no longer
+  // fits is cut, as on a terminal's alternate screen — `>>?` answers the new size,
+  // and the program is woken by `⤢`, once however many resizes it has not read.
+  _onResize() {
+    if (!this.active || !this.ctx) return;
+    const w = this.wrap.clientWidth, h = this.wrap.clientHeight;
+    if (!w || !h) return;                 // a collapsed panel has no size to report
+    const cols = Math.max(10, Math.floor(w / this.cellW));
+    const rows = Math.max(5,  Math.floor(h / this.cellH));
+    if (rows === this.rows && cols === this.cols) return;
+    const dpr = window.devicePixelRatio || 1;
+    const old = this.back;
+    this.back = document.createElement('canvas');
+    this.back.width  = Math.round(w * dpr);
+    this.back.height = Math.round(h * dpr);
+    this.ctx = this.back.getContext('2d');
+    this.ctx.fillStyle = this._bg;
+    this.ctx.fillRect(0, 0, this.back.width, this.back.height);
+    this.ctx.drawImage(old, 0, 0);
+    this.ctx.scale(dpr, dpr);
+    this.ctx.font = canvasFont();
+    this.canvas.width        = this.back.width;
+    this.canvas.height       = this.back.height;
+    this.canvas.style.width  = w + 'px';
+    this.canvas.style.height = h + 'px';
+    this.rows = rows;
+    this.cols = cols;
+    this.dirty = true;
+    this.show();
+    const last = this.keyQueue[this.keyQueue.length - 1];
+    if (!(last && last[0] === RESIZE)) this._pushKey(RESIZE, 0);
+  }
+
+  /** Queues one keypress and its modifiers (Shift 1, Alt 2, Ctrl 4), as the document-level key listener does. */
+  _pushKey(ch, mods = 0) {
+    if (this.keyWaiters.length > 0) this.keyWaiters.shift()([ch, mods]);
+    else this.keyQueue.push([ch, mods]);
   }
 
   // ─── Keypad ────────────────────────────────────────────────────────────────
@@ -621,16 +682,18 @@ class BrowserTUI {
       for (const ch of v) this._pushKey(ch);
     };
     // Keys that produce no text: these DO arrive reliably as keydown, on soft keyboards too.
+    // Read through the same rule as a physical key (keys.js, D-13): a named key that is
+    // not text — Unidentified, a lone modifier and anything the language does not name
+    // are left to the input events.
     const onKeyDown = e => {
-      const map = { Enter: '\n', Escape: '\x1b', Backspace: '\x7f', Tab: '\t',
-                    ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→' };
-      if (e.key in map) {
-        e.preventDefault();
-        // Escape closes the keypad rather than reaching the program: with the OS keyboard
-        // covering half the screen, getting out has to be possible from the keyboard itself.
-        if (e.key === 'Escape') { close(); return; }
-        this._pushKey(map[e.key]);
-      }
+      if ([...e.key].length === 1) return;
+      const key = keyOf(e);
+      if (key === null || key[0] === '\0') return;
+      e.preventDefault();
+      // Escape closes the keypad rather than reaching the program: with the OS keyboard
+      // covering half the screen, getting out has to be possible from the keyboard itself.
+      if (e.key === 'Escape') { close(); return; }
+      this._pushKey(key[0], key[1]);
     };
 
     this._keypadHandlers = { open, close, onBeforeInput, onInput, onKeyDown };
@@ -682,7 +745,55 @@ class BrowserTUI {
     this.keyField.blur();
   }
 
+  // The program waits: the user sees the frame, whole. Nothing drawn since the last
+  // wait copies nothing.
+  show() {
+    if (!this.dirty || !this.screen) return;
+    this.dirty = false;
+    this.screen.setTransform(1, 0, 0, 1, 0, 0);
+    this.screen.drawImage(this.back, 0, 0);
+    this._placeCaret();
+  }
+
+  // `>>~ (row, col)` with nothing to print shows the cursor there, `null` hides it
+  // (D-16). Like a terminal's, it moves when the user next sees the screen.
+  setCaret(caret) {
+    this.caret = caret;
+    this.dirty = true;
+  }
+
+  // The cursor is an element over the canvas, not pixels in it: it blinks without
+  // the frame being redrawn, and inverts whatever cell it stands on, as a block
+  // cursor does in a terminal.
+  _placeCaret() {
+    if (!this.caretEl) {
+      this.caretEl = document.createElement('div');
+      this.caretEl.id = 'tui-caret';
+      this.caretEl.setAttribute('aria-hidden', 'true');
+      this.wrap.appendChild(this.caretEl);
+    }
+    const c = this.caret;
+    if (!c || !this.active || c[0] > this.rows || c[1] > this.cols) {
+      this.caretEl.style.display = 'none';
+      return;
+    }
+    const st = this.caretEl.style;
+    st.display = 'block';
+    st.left   = (this.canvas.offsetLeft + Math.round((c[1] - 1) * this.cellW)) + 'px';
+    st.top    = (this.canvas.offsetTop  + Math.round((c[0] - 1) * this.cellH)) + 'px';
+    st.width  = Math.round(this.cellW) + 'px';
+    st.height = Math.round(this.cellH) + 'px';
+    // Restart the blink, so a cursor that moves is seen at once.
+    this.caretEl.style.animation = 'none';
+    void this.caretEl.offsetWidth;
+    this.caretEl.style.animation = '';
+  }
+
   leave() {
+    this.show();
+    if (this._resizeObs) { this._resizeObs.disconnect(); this._resizeObs = null; }
+    this.caret = null;
+    if (this.caretEl) this.caretEl.style.display = 'none';
     if (!this.active) return;
     this._removeKeypad();
     document.removeEventListener('keydown', this.keyListener);
@@ -714,6 +825,7 @@ class BrowserTUI {
   }
 
   readLine() {
+    this.show();
     return new Promise(resolve => {
       // Two fields cannot share one device keyboard: whichever was focused last wins and the
       // other keeps a caret that no longer receives anything.
@@ -751,28 +863,26 @@ class BrowserTUI {
 
   clear() {
     if (!this.ctx) return;
+    this.dirty = true;
     this.ctx.fillStyle = this._bg;
     this.ctx.fillRect(0, 0, this.cols * this.cellW, this.rows * this.cellH);
     this.printRow = 1;
     this.printCol = 1;
   }
 
-  // Returns true for Unicode "wide" characters (emoji, CJK fullwidth) that occupy 2 columns.
-  //
-  // Delegates to the interpreter's own width table rather than approximating: a program
-  // lays its screen out using std/term's widths, so if the renderer disagrees about how
-  // many cells a character occupies, it clips or overdraws. That is exactly what happened
-  // with GO's default stones (⚫ U+26AB / ⚪ U+26AA): the old local test here was
-  // `cp >= 0x1F000 || (cp >= 0xFF01 && cp <= 0xFFE6)`, which misses them, so each stone was
-  // drawn two cells wide by the font and then clipped to one — every stone on the board came
-  // out as a half moon. (GO's 月 theme uses 🌑/🌕 above U+1F000 and was unaffected, which is
-  // why it looked theme-specific.)
-  _isWide(ch) {
-    return codePointDisplayWidth(ch.codePointAt(0)) === 2;
+  // The ink of a cell: the color asked for, readable on the theme's own background.
+  _ink(fg, bg) {
+    if (fg === null || fg === undefined) return this._fg;
+    if (this._bg !== TUI_BG_LIGHT || (bg !== null && bg !== undefined)) return ansi256ToRgb(fg);
+    return `rgb(${inkOnLight(ansi256Rgb(fg), TUI_BG_LIGHT_RGB)})`;
   }
 
-  _drawChar(row, col, ch, bks, fg, bg) {
+  // Draws one grapheme cluster in the `width` cells std/term says it takes (cellsOf). The two
+  // have to agree: a program lays its screen out from std/term, and GO's stones (⚫ U+26AB)
+  // were half moons while the canvas had a width table of its own.
+  _drawChar(row, col, ch, width, bks, fg, bg) {
     if (!this.ctx || row < 1 || row > this.rows || col < 1 || col > this.cols) return;
+    this.dirty = true;
     // Snap cell boundaries to integers to avoid sub-pixel accumulation
     const x  = Math.round((col - 1) * this.cellW);
     const y  = Math.round((row - 1) * this.cellH);
@@ -780,11 +890,9 @@ class BrowserTUI {
     const y2 = Math.round( row      * this.cellH);
     const cw = x2 - x;
     const ch2 = y2 - y;
-    // Wide chars (emoji) occupy 2 cells — same behaviour as a real terminal
-    const wide  = ch && ch !== ' ' && this._isWide(ch);
-    const clipW = wide ? cw * 2 : cw;
-    // Erase cell(s) + 1px right: clears any bleed the previous char left in the neighbor
-    this.ctx.clearRect(x, y, clipW + 1, ch2);
+    const clipW = width === 1 ? cw : Math.round((col - 1 + width) * this.cellW) - x;
+    // Only its own cells: every glyph is clipped to them, so there is no bleed to clear, and
+    // clearing one pixel more left a line beside a character drawn over a row.
     this.ctx.fillStyle = (bg !== null && bg !== undefined) ? ansi256ToRgb(bg) : this._bg;
     this.ctx.fillRect(x, y, clipW, ch2);
     if (!ch || ch === ' ') return;
@@ -793,26 +901,30 @@ class BrowserTUI {
     if (bks & 2) style += 'italic ';
     this.ctx.font = canvasFont(style);
     this.ctx.textBaseline = 'top';
-    this.ctx.fillStyle = (fg !== null && fg !== undefined) ? ansi256ToRgb(fg) : this._fg;
-    // Clip to cell (or 2 cells for wide): prevents glyph bleed into further neighbors
+    this.ctx.fillStyle = this._ink(fg, bg);
+    // Clip to its cells: prevents glyph bleed into further neighbors
     this.ctx.save();
     this.ctx.beginPath();
     this.ctx.rect(x, y, clipW, ch2);
     this.ctx.clip();
-    this.ctx.fillText(ch, x, y + 1);
+    // A script the monospace font lacks comes from a proportional one: squeezed into its
+    // cells rather than cut by the clip.
+    if (ch.length === 1 && ch < '\x7f') this.ctx.fillText(ch, x, y + 1);
+    else this.ctx.fillText(ch, x, y + 1, clipW);
     this.ctx.restore();
     if (bks & 4) {
-      this.ctx.fillStyle = (fg !== null && fg !== undefined) ? ansi256ToRgb(fg) : this._fg;
-      this.ctx.fillRect(x, y + ch2 - 2, cw, 1);
+      this.ctx.fillStyle = this._ink(fg, bg);
+      this.ctx.fillRect(x, y + ch2 - 2, clipW, 1);
     }
   }
 
   // Positioned output (>>~) — draws at absolute position and updates streaming cursor
   printAt(row, col, text, bks, fg, bg) {
     if (!this.ctx) return;
-    for (const ch of [...text]) {
-      this._drawChar(row, col, ch, bks, fg, bg);
-      col += (ch && this._isWide(ch)) ? 2 : 1;
+    for (const { text: ch, width } of cellsOf(String(text))) {
+      if (width === 0) continue;
+      this._drawChar(row, col, ch, width, bks, fg, bg);
+      col += width;
     }
     this.printRow = row;
     this.printCol = col;
@@ -820,36 +932,35 @@ class BrowserTUI {
 
   // Streaming output (>>) — renders at current cursor position, continues after >>~ output
   print(text) {
-    for (const ch of text) {
+    for (const { text: ch, width } of cellsOf(String(text))) {
       if (ch === '\n') { this.printRow++; this.printCol = 1; }
-      else {
-        this._drawChar(this.printRow, this.printCol, ch, 0, null, null);
-        this.printCol += (this._isWide(ch)) ? 2 : 1;
+      else if (width > 0) {
+        this._drawChar(this.printRow, this.printCol, ch, width, 0, null, null);
+        this.printCol += width;
       }
     }
   }
 
+  // `readKey` and `pollKey` answer with the character; the modifiers of the
+  // key they last handed back are `lastMods`, which `<<| k, m` reads (D-14).
   async readKey() {
-    if (this.keyQueue.length > 0) return this.keyQueue.shift();
-    return new Promise(resolve => this.keyWaiters.push(resolve));
+    this.show();
+    const [ch, mods] = this.keyQueue.length > 0
+      ? this.keyQueue.shift()
+      : await new Promise(resolve => this.keyWaiters.push(resolve));
+    this.lastMods = mods;
+    return ch;
   }
 
   pollKey() {
-    return this.keyQueue.length > 0 ? this.keyQueue.shift() : '\0';
+    this.show();
+    const [ch, mods] = this.keyQueue.length > 0 ? this.keyQueue.shift() : ['\0', 0];
+    this.lastMods = mods;
+    return ch;
   }
 
   getSize() { return [this.rows, this.cols]; }
 
-  _mapKey(e) {
-    if (e.key === 'ArrowUp')    return '↑';
-    if (e.key === 'ArrowDown')  return '↓';
-    if (e.key === 'ArrowLeft')  return '←';
-    if (e.key === 'ArrowRight') return '→';
-    if (e.key === 'Enter')      return '\n';
-    if (e.key === 'Escape')     return '\x1b';
-    if (e.key.length === 1)     return e.key;
-    return '\0';
-  }
 }
 
 // ─── Interactive input ────────────────────────────────────────────────────────

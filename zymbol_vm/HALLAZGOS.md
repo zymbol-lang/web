@@ -24,7 +24,7 @@
 
 | ID | Tipo | Módulo | Contexto | Estado |
 |----|------|--------|----------|--------|
-| [BUG-VMJS-001](#bug-vmjs-001) | BUG | zyjs · formato `#^` | `#^.N` redondea los empates hacia arriba y escribe un `.0` que los dos motores Rust no escriben: `1.3e0` donde Rust da `1.2e0` | **abierto** |
+| [BUG-VMJS-001](#bug-vmjs-001) | BUG | zyjs · formato `#^` | `#^.N` redondea los empates hacia arriba y escribe un `.0` que los dos motores Rust no escriben: `1.3e0` donde Rust da `1.2e0` | **corregido** (2026-12-17, v0.0.12) |
 | [BUG-VMJS-002](#bug-vmjs-002) | BUG | zytw y zyvm · `$-` sobre texto | quitar de un texto una subcadena **más larga que el texto** hace caer los dos motores Rust (código 101); zyjs y zymbol_vm.js no lo tocan | **corregido** (2026-10-30, v0.0.11) |
 | [BUG-VMJS-003](#bug-vmjs-003) | BUG | zyjs · parser | un `\\` solo en su línea es una sentencia —un salto de línea— para los dos motores Rust; zyjs lo rechaza: `expected expression, found '\\'` | **corregido** (2026-10-30, v0.0.11) |
 | [BUG-VMJS-004](#bug-vmjs-004) | BUG | zyvm · compilador | después de un bloque que crea variables, un error de ejecución puede citar **la línea siguiente** a la suya: la tabla de posiciones del bytecode pierde una entrada por cada variable que muere al cerrar el bloque | **corregido** (2026-10-30, v0.0.11) |
@@ -70,6 +70,12 @@ redondean antes con `round()` (mitad lejos de cero) y el valor ya no es un empat
 cuando se formatea.
 
 **Sugerido para el corpus:** la línea de arriba, con el golden de zytw.
+
+**CORREGIDO (2026-12-17, v0.0.12).** zyjs formatea `#^`, `#^.N` y `#^!N` con la
+misma función que zymbol_vm.js, `fmtScientific` de `src/zymbol/vm/format.js`, en
+lugar de una copia propia: aritmética decimal exacta, empate al par, y `{:.0e}` sin
+punto. En el corpus: `casts/sci_ties_round_to_even.zy`, con la línea de arriba y sus
+bordes (cero, `1e300`, negativos, truncado); con el zyjs anterior, diverge.
 
 ## BUG-VMJS-002
 

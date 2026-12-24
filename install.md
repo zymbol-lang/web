@@ -1,12 +1,12 @@
 # Download & Install Zymbol
 
 > Native binaries for Linux, Windows, and macOS. VS Code extension with LSP. Or
-> compile from source on any platform. Current release: v0.0.11 (public alpha).
+> compile from source on any platform. Current release: v0.0.12 (public alpha).
 
 This is the Markdown representation of <https://zymbol-lang.org/install.html>.
 
 All assets and their checksum files (`SHA256SUMS_*_linux.txt`, `SHA256_*.txt`):
-<https://github.com/zymbol-lang/interpreter/releases/tag/v0.0.11>
+<https://github.com/zymbol-lang/interpreter/releases/tag/v0.0.12>
 
 This is a concept validation release — Zymbol is in active development. APIs,
 syntax, and features may change between versions.
@@ -18,11 +18,11 @@ Syntax highlighting, semantic tokens, bracket matching, and LSP integration
 
 | Package | Version | Download | SHA256 |
 | --- | --- | --- | --- |
-| Zymbol-Lang VSIX | v0.1.8 | [zymbol-lang-0.1.8.vsix](https://github.com/zymbol-lang/vscode/releases/download/v0.1.8/zymbol-lang-0.1.8.vsix) | `52cb76b93949766eb6c4fd50fd658d59f2b854967382e67988799e9def06a3c2` |
+| Zymbol-Lang VSIX | v0.1.9 | [zymbol-lang-0.1.9.vsix](https://github.com/zymbol-lang/vscode/releases/download/v0.1.9/zymbol-lang-0.1.9.vsix) | `c0a0e23578c17fc60e0bfcd8998a9c8f04e6609e3d3452b3e8ead1dee84d8d1d` |
 
 ```bash
 # Install from the .vsix file:
-code --install-extension zymbol-lang-0.1.8.vsix
+code --install-extension zymbol-lang-0.1.9.vsix
 
 # Or in VS Code: Extensions (Ctrl+Shift+X) → ··· → Install from VSIX…
 ```
@@ -34,7 +34,7 @@ configuration needed.
 
 | Arch | Download | SHA256 |
 | --- | --- | --- |
-| x86_64 | [zymbol_lang_v0.0.11_x86_64_windows.msi](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_x86_64_windows.msi) | `3b60b6818297a8a430576b3b43718d1785cf9a02b2d9e74f348661443a584049` |
+| x86_64 | [zymbol_lang_v0.0.12_x86_64_windows.msi](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_x86_64_windows.msi) | `52c8826e2c3502def5f362de7e40adbeb345f7e91ae4de0108f790d1e2ae65ab` |
 
 ```bash
 # After installing, open a new terminal and verify:
@@ -54,21 +54,21 @@ Native binaries — no installer needed. Download, make executable, run.
 
 | Arch | Download | SHA256 |
 | --- | --- | --- |
-| aarch64 (Apple Silicon) | [zymbol_lang_v0.0.11_aarch64_macos](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_aarch64_macos) | `2eab488aa6439f6189869424a6ff8dcbb2b227d2788cf18600828b2eb09c227f` |
-| x86_64 (Intel) | [zymbol_lang_v0.0.11_x86_64_macos](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_x86_64_macos) | `1b2b6d246df88353b1c0a060e8969d629d4a2e37d777189591f4de7d3a9d09c8` |
+| aarch64 (Apple Silicon) | [zymbol_lang_v0.0.12_aarch64_macos](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_aarch64_macos) | `837229b9bae861bb7ac0feae2238c9b14c3867aa2129ef59b434a6e423594159` |
+| x86_64 (Intel) | [zymbol_lang_v0.0.12_x86_64_macos](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_x86_64_macos) | `50c52bb59fdc22b74f0292254030c5e2010ea30389ab22f836fbf6afedb25dae` |
 
 ```bash
 # Make it executable and run (replace _aarch64_ with _x86_64_ for Intel)
-chmod +x zymbol_lang_v0.0.11_aarch64_macos
-./zymbol_lang_v0.0.11_aarch64_macos run hello.zy
+chmod +x zymbol_lang_v0.0.12_aarch64_macos
+./zymbol_lang_v0.0.12_aarch64_macos run hello.zy
 
 # (Optional) Install system-wide
-sudo install -m755 zymbol_lang_v0.0.11_aarch64_macos /usr/local/bin/zymbol
+sudo install -m755 zymbol_lang_v0.0.12_aarch64_macos /usr/local/bin/zymbol
 ```
 
 **First launch warning:** the binary is not signed with a Developer ID and not
 notarized, so Gatekeeper blocks it the first time. Clear the quarantine attribute
-with `xattr -d com.apple.quarantine ./zymbol_lang_v0.0.11_aarch64_macos`, or open
+with `xattr -d com.apple.quarantine ./zymbol_lang_v0.0.12_aarch64_macos`, or open
 *System Settings → Privacy & Security* and choose *Open Anyway* after the first
 refusal. The Finder's right-click → Open works for apps, not reliably for a
 command-line binary.
@@ -81,14 +81,14 @@ dependencies needed.
 
 | Arch | Format | Download | SHA256 |
 | --- | --- | --- | --- |
-| x86_64 | `.deb` Debian / Ubuntu | [zymbol_lang_v0.0.11_x86_64.deb](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_x86_64.deb) | `eebe494de22d672b2c4c85fc7dd576ef9722ac71d327ffc06874e4206c27d630` |
-| x86_64 | `.rpm` Fedora / RHEL | [zymbol_lang_v0.0.11_x86_64.rpm](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_x86_64.rpm) | `9afc0fe8220b9431d64cdc778495b7aecae7a00ccc8c588a29be85079c5300da` |
-| x86_64 | `.pkg.tar.zst` Arch Linux | [zymbol_lang_v0.0.11_x86_64.pkg.tar.zst](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_x86_64.pkg.tar.zst) | `0c8248980bef2f6abf2aa63f85ac777ef34743908e841fc5d26618f8977e5f23` |
-| x86_64 | static binary, any Linux (musl) | [zymbol_lang_v0.0.11_x86_64_linux](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_x86_64_linux) | `12e4430242eba59ee557d6a05f1b91c1b777db5cf6da91d52483fec8390c1930` |
-| aarch64 | `.deb` Debian / Ubuntu | [zymbol_lang_v0.0.11_aarch64.deb](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_aarch64.deb) | `a2a25a8c0661e4985978e44dba284ffffd41e19d66543abf00126c0ec97d3fc4` |
-| aarch64 | `.rpm` Fedora / RHEL | [zymbol_lang_v0.0.11_aarch64.rpm](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_aarch64.rpm) | `e13c72c458bdda223bd8526155be553c511cb2b02d96afb91d268aaa46e8a854` |
-| aarch64 | `.pkg.tar.zst` Arch Linux | [zymbol_lang_v0.0.11_aarch64.pkg.tar.zst](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_aarch64.pkg.tar.zst) | `efcdc881c8f719268c4211dd8e3aa810e39288dbe1e16db1f6402aa39c05132c` |
-| aarch64 | static binary, any Linux (musl) | [zymbol_lang_v0.0.11_aarch64_linux](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.11/zymbol_lang_v0.0.11_aarch64_linux) | `c5353be61c1d9e6ecc6fd3d7c2e719e2785f7379d706f593feed1e03cd860e14` |
+| x86_64 | `.deb` Debian / Ubuntu | [zymbol_lang_v0.0.12_x86_64.deb](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_x86_64.deb) | `8b8bc90e6fdc08e237a71fcc2739e6fa7bd0ffaf717556aa80de259bf34d628f` |
+| x86_64 | `.rpm` Fedora / RHEL | [zymbol_lang_v0.0.12_x86_64.rpm](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_x86_64.rpm) | `6d15ad8921cd169d1e56d76946a774d33b99b2b5a183197ce41bbff34b13d890` |
+| x86_64 | `.pkg.tar.zst` Arch Linux | [zymbol_lang_v0.0.12_x86_64.pkg.tar.zst](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_x86_64.pkg.tar.zst) | `7ea79b5dbb1cc7ab94099bf873abd5d75f1862a66d63f9b37094c7ad7199a632` |
+| x86_64 | static binary, any Linux (musl) | [zymbol_lang_v0.0.12_x86_64_linux](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_x86_64_linux) | `3c60a1cee9b266fdee2714b66ab3550d4c56bdfcbe76de7a6ff61e46a5f29406` |
+| aarch64 | `.deb` Debian / Ubuntu | [zymbol_lang_v0.0.12_aarch64.deb](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_aarch64.deb) | `ea49202e45d2eda7e6425652e29d54a59c5b1a6c4b53203bf6e50479d54a829a` |
+| aarch64 | `.rpm` Fedora / RHEL | [zymbol_lang_v0.0.12_aarch64.rpm](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_aarch64.rpm) | `a1d2729682866e065da028b075138d822cc5f16832f58d1ba49baf3af7abf6a1` |
+| aarch64 | `.pkg.tar.zst` Arch Linux | [zymbol_lang_v0.0.12_aarch64.pkg.tar.zst](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_aarch64.pkg.tar.zst) | `213e494ed607355e2e2305befa15d42289b2670bba1468e233e526933a294649` |
+| aarch64 | static binary, any Linux (musl) | [zymbol_lang_v0.0.12_aarch64_linux](https://github.com/zymbol-lang/interpreter/releases/download/v0.0.12/zymbol_lang_v0.0.12_aarch64_linux) | `badc990cd9770fd306a3416911a3d49dbeeb183c77141906f97eccba724668e1` |
 
 Verifying a download — put your architecture's checksum file from the release
 page, `SHA256SUMS_x86_64_linux.txt` or `SHA256SUMS_aarch64_linux.txt`, next to the
@@ -102,13 +102,13 @@ Using the static binary, no installation needed:
 
 ```bash
 # Make it executable (x86_64)
-chmod +x zymbol_lang_v0.0.11_x86_64_linux
+chmod +x zymbol_lang_v0.0.12_x86_64_linux
 
 # Run a file
-./zymbol_lang_v0.0.11_x86_64_linux run hello.zy
+./zymbol_lang_v0.0.12_x86_64_linux run hello.zy
 
 # (Optional) Install system-wide
-sudo install -m755 zymbol_lang_v0.0.11_x86_64_linux /usr/local/bin/zymbol
+sudo install -m755 zymbol_lang_v0.0.12_x86_64_linux /usr/local/bin/zymbol
 ```
 
 ## Compile from source

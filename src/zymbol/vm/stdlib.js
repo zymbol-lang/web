@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Part of zymbol_vm.js (a port of crates/zymbol-vm; see values.js for the notice).
 //
-// std/json, std/io, std/net, std/time and std/term for the machine: zymbol.js's
+// std/json, std/io, std/net, std/time, std/term, std/text, std/bits and std/mem for the machine: zymbol.js's
 // own implementations (`buildStdlibModule`), which the gate already holds to the
 // Rust engines' goldens, reached through a translation of values both ways. One
 // implementation of each module serves the old engine and the new one while
@@ -25,12 +25,20 @@ const IDS = new Map([
   [200, ['std/json', 'decode']], [201, ['std/json', 'encode']], [202, ['std/json', 'decode_map']],
   [300, ['std/io', 'read']], [301, ['std/io', 'write']], [302, ['std/io', 'append']], [303, ['std/io', 'exists']],
   [304, ['std/io', 'delete']], [305, ['std/io', 'list']], [306, ['std/io', 'mkdir']],
+  [307, ['std/io', 'read_bytes']], [308, ['std/io', 'write_bytes']],
+  [309, ['std/io', 'read_lines']], [310, ['std/io', 'read_bytes_at']],
   [400, ['std/net', 'get']], [401, ['std/net', 'post']], [402, ['std/net', 'post_json']], [403, ['std/net', 'head']],
   [404, ['std/net', 'timeout']],
   [600, ['std/term', 'width']], [601, ['std/term', 'pad_left']], [602, ['std/term', 'pad_right']],
   [603, ['std/term', 'center']], [604, ['std/term', 'truncate']],
   [700, ['std/time', 'now']], [701, ['std/time', 'today']], [702, ['std/time', 'parts']], [703, ['std/time', 'of']],
   [704, ['std/time', 'format']], [705, ['std/time', 'add']], [706, ['std/time', 'diff']],
+  [800, ['std/text', 'upper']], [801, ['std/text', 'lower']], [802, ['std/text', 'fold']], [803, ['std/text', 'graphemes']],
+  [804, ['std/text', 'utf8']], [805, ['std/text', 'from_utf8']],
+  [900, ['std/bits', 'and']], [901, ['std/bits', 'or']], [902, ['std/bits', 'xor']], [903, ['std/bits', 'shl']],
+  [904, ['std/bits', 'shr']], [905, ['std/bits', 'not']], [906, ['std/bits', 'to_le']], [907, ['std/bits', 'to_be']],
+  [908, ['std/bits', 'from_le']], [909, ['std/bits', 'from_be']], [910, ['std/bits', 'signed']],
+  [1000, ['std/mem', 'available']], [1001, ['std/mem', 'reserve']], [1002, ['std/mem', 'used']], [1003, ['std/mem', 'total']],
 ]);
 export const BRIDGED = new Set(IDS.keys());
 

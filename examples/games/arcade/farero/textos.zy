@@ -1,0 +1,59 @@
+// Farero — las palabras. Otro idioma es otra tabla y una línea en `_tabla`.
+// EN: the words. Another language is another table and a line in `_tabla`.
+# textos {
+    #> { decir, girar }
+
+    idioma = "es"
+
+    es := #(
+        título: "F A R E R O",
+        noche: "Noche",
+        puntos: "Puntos",
+        aceite: "Aceite",
+        faros: "Vidas",
+        niebla: "niebla",
+        lema: "Los barcos no ven las rocas si no hay luz.",
+        mover: "↑ ↓  mover el haz     Shift  de tres en tres",
+        saltar: "Inicio Fin  extremos  Espacio  haz ancho",
+        otras: "P pausa   L English   Q salir",
+        empezar: "Pulsa Enter",
+        pausa: "PAUSA — P para seguir",
+        amanece: "Amanece. A salvo:",
+        fin: "Tres naufragios. Puntos:",
+        otra: "Enter: otra partida   Q: salir",
+        pequeña: "La ventana es pequeña: agrándala"
+    )
+
+    en := #(
+        título: "LIGHTHOUSE KEEPER",
+        noche: "Night",
+        puntos: "Score",
+        aceite: "Oil",
+        faros: "Lives",
+        niebla: "fog",
+        lema: "Ships cannot see the rocks without light.",
+        mover: "↑ ↓  move the beam    Shift  three at a time",
+        saltar: "Home End  top, bottom Space  wide beam",
+        otras: "P pause   L Español   Q quit",
+        empezar: "Press Enter",
+        pausa: "PAUSED — P to go on",
+        amanece: "Dawn. Ships saved:",
+        fin: "Three wrecks. Score:",
+        otra: "Enter: play again   Q: quit",
+        pequeña: "The window is small: make it larger"
+    )
+
+    _tabla() {
+        ? idioma == "en" { <~ en }
+        <~ es
+    }
+
+    decir(clave) {
+        tabla = _tabla()
+        <~ tabla[clave]
+    }
+
+    girar() {
+        ? idioma == "es" { idioma = "en" } _ { idioma = "es" }
+    }
+}

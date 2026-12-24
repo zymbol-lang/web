@@ -123,7 +123,8 @@ class FunctionCtx {
     this.curSrc = { file: 0, line: 0, column: 0 };
     /** Names some `\` in this body ends (ZYVM-005). */
     this.destroyable = new Set();
-    /** Temporaries holding a call's result, not yet shown to be a number (ZYVM-022). */
+    /** Temporaries holding a call's result or a literal, not yet shown to be a
+     *  number (ZYVM-022; a literal since BUG-ZYE-011). */
     this.callResults = new Set();
   }
 
@@ -190,6 +191,7 @@ class FunctionCtx {
   emit(ins) {
     switch (ins[0]) {
       case 'Call': case 'CallDynamic': case 'CallBuiltin':
+      case 'NewArray': case 'MakeTuple': case 'MakeNamedTuple':
         this.callResults.add(ins[1]); break;
       case 'AddInt': case 'SubInt': case 'MulInt': case 'DivInt': case 'ModInt': case 'PowInt':
       case 'AddFloat': case 'SubFloat': case 'MulFloat': case 'DivFloat': case 'PowFloat':
@@ -423,7 +425,10 @@ export class Compiler {
     if (!program.module_decl) {
       const reachable = new Set();
       for (const s of program.statements) {
-        if (s.k === 'FunctionDecl') for (const n of mentionedNames(s.body)) reachable.add(n);
+        // A parameter shadows the file variable of its name (BUG-ZYE-011).
+        if (s.k !== 'FunctionDecl') continue;
+        const own = new Set(s.parameters.map(p => p.name));
+        for (const n of mentionedNames(s.body)) if (!own.has(n)) reachable.add(n);
       }
       for (const s of program.statements) {
         if (s.k !== 'Assignment') continue;
@@ -817,10 +822,32 @@ export class Compiler {
       case 'ClearScreen': ctx.emit(['ClearScreen']); return;
       case 'KeyInput': {
         const dst = ctx.regOf(stmt.variable) ?? ctx.allocReg(stmt.variable);
-        ctx.emit(['ReadKey', dst, stmt.blocking]);
+        if (stmt.modifiers == null) { ctx.emit(['ReadKey', dst, stmt.blocking]); return; }
+        const mods = ctx.regOf(stmt.modifiers) ?? ctx.allocReg(stmt.modifiers);
+        ctx.emit(['ReadKeyMods', dst, mods, stmt.blocking]);
         return;
       }
       case 'OutputPos': {
+        // `>>~ (row, col)` with nothing to print: the cursor (D-16). As Rust
+        // compiles it: the written slots checked, a lone one checked by
+        // `ShowCursor` itself.
+        if (stmt.caret) {
+          let rPos;
+          if (stmt.slots.length === 1 && stmt.slots[0]) rPos = this.compileExpr(stmt.slots[0], ctx);
+          else {
+            const regs = [];
+            for (const slot of stmt.slots) {
+              if (!slot) continue;
+              const r = this.compileExpr(slot, ctx);
+              ctx.emit(['OutputSlotCheck', r, false]);
+              regs.push(r);
+            }
+            rPos = ctx.allocTemp();
+            ctx.emit(['MakeTuple', rPos, regs]);
+          }
+          ctx.emit(['ShowCursor', rPos]);
+          return;
+        }
         const slotRegs = [];
         const lone = stmt.slots.length === 1;
         for (const slot of stmt.slots) {
@@ -929,6 +956,53 @@ export class Compiler {
           Compiler.releaseStateTemps(g, [t, rIdx], ctx);
           ctx.emit(['DetachGlobal', g, t]);
           ctx.emit(['ArrayRemove', t, rIdx]);
+          ctx.emit(['StoreGlobal', g, t]);
+          return;
+        }
+        break;
+      }
+      // `a$+[i] v` and `a$-[i..j]`, edited where they are, as `$-[i]` (BUG-ZYE-014).
+      case 'CollectionInsert': {
+        const recv = receiverOf(v.collection);
+        if (recv.k === 'Own') {
+          const reg = ctx.getReg(name);
+          const rIdx = this.compileExpr(v.index, ctx);
+          const rElem = this.compileExpr(v.element, ctx);
+          if (recv.slot !== null) ctx.emit(['DetachGlobal', recv.slot, reg]);
+          ctx.emit(['ArrayInsert', reg, rIdx, rElem]);
+          if (recv.slot !== null) ctx.emit(['StoreGlobal', recv.slot, reg]);
+          return;
+        }
+        if (recv.k === 'State') {
+          const g = recv.slot;
+          const t = this.compileExpr(v.collection, ctx);
+          const rIdx = this.compileExpr(v.index, ctx);
+          const rElem = this.compileExpr(v.element, ctx);
+          Compiler.releaseStateTemps(g, [t, rIdx, rElem], ctx);
+          ctx.emit(['DetachGlobal', g, t]);
+          ctx.emit(['ArrayInsert', t, rIdx, rElem]);
+          ctx.emit(['StoreGlobal', g, t]);
+          return;
+        }
+        break;
+      }
+      case 'CollectionRemoveRange': {
+        const recv = receiverOf(v.collection);
+        if (recv.k === 'Own') {
+          const reg = ctx.getReg(name);
+          const rLo = this.compileRemoveRangeBounds(v, reg, ctx);
+          if (recv.slot !== null) ctx.emit(['DetachGlobal', recv.slot, reg]);
+          ctx.emit([Compiler.removeRangeOp(v), reg, rLo]);
+          if (recv.slot !== null) ctx.emit(['StoreGlobal', recv.slot, reg]);
+          return;
+        }
+        if (recv.k === 'State') {
+          const g = recv.slot;
+          const t = this.compileExpr(v.collection, ctx);
+          const rLo = this.compileRemoveRangeBounds(v, t, ctx);
+          Compiler.releaseStateTemps(g, [t, rLo, rLo + 1], ctx);
+          ctx.emit(['DetachGlobal', g, t]);
+          ctx.emit([Compiler.removeRangeOp(v), t, rLo]);
           ctx.emit(['StoreGlobal', g, t]);
           return;
         }
@@ -1396,7 +1470,7 @@ export class Compiler {
       case 'BaseConversion': {
         const r = this.compileExpr(e.expr, ctx);
         const dst = ctx.allocTemp();
-        const radix = { Binary: 2, Octal: 8, Decimal: 10, Hex: 16 }[e.prefix];
+        const radix = { Char: 0, Binary: 2, Octal: 8, Decimal: 10, Hex: 16 }[e.prefix]; // 0: the bare bars (D-25)
         ctx.emit(['BaseConvert', dst, r, radix]);
         return dst;
       }
@@ -1501,7 +1575,6 @@ export class Compiler {
           case 'ToFloat': ctx.emit(['IntToFloat', dst, rSrc]); ctx.setRegType(dst, T.Float); break;
           case 'ToIntRound': ctx.emit(['FloatToIntRound', dst, rSrc]); ctx.setRegType(dst, T.Int); break;
           case 'ToIntTrunc': ctx.emit(['FloatToIntTrunc', dst, rSrc]); ctx.setRegType(dst, T.Int); break;
-          case 'ToChar': ctx.emit(['IntToChar', dst, rSrc]); ctx.setRegType(dst, T.Char); break;
         }
         return dst;
       }
@@ -1908,6 +1981,10 @@ export class Compiler {
           const id = unwrapGroup(call.arguments[i]);
           if (id.k === 'Identifier' && ctx.regOf(id.name) === undefined && this.globalVarMap.has(id.name)) {
             toStore.push([this.globalVarMap.get(id.name), reg]);
+          } else if (id.k === 'Identifier' && ctx.name === '<main>' && this.fileVarMap.has(id.name)) {
+            // BUG-ZYE-011: a file variable a function captures is mirrored in a
+            // slot; the write that came back has to reach it too.
+            toStore.push([this.fileVarMap.get(id.name), reg]);
           }
         }
         ctx.emit(['Call', dst, funcIdx, argRegs]);
@@ -2590,16 +2667,24 @@ export class Compiler {
 
   compileCollectionRemoveRange(cr, ctx) {
     const rColl = this.compileExpr(cr.collection, ctx);
+    const rLo = this.compileRemoveRangeBounds(cr, rColl, ctx);
+    const dst = ctx.allocTemp();
+    ctx.emit(['CopyReg', dst, rColl]);
+    ctx.emit([Compiler.removeRangeOp(cr), dst, rLo]);
+    return dst;
+  }
+
+  /** The bounds of `$-[a..b]` / `$-[a:n]` in a consecutive pair; returns the first. */
+  compileRemoveRangeBounds(cr, rColl, ctx) {
     const [rLo, rHi] = ctx.allocTempPair();
     if (cr.start) { const r = this.compileExpr(cr.start, ctx); ctx.emit(['CopyReg', rLo, r]); }
     else ctx.emit(['LoadInt', rLo, 1]);
     if (cr.end) { const r = this.compileExpr(cr.end, ctx); ctx.emit(['CopyReg', rHi, r]); }
     else ctx.emit(['ArrayLen', rHi, rColl]);
-    const dst = ctx.allocTemp();
-    ctx.emit(['CopyReg', dst, rColl]);
-    ctx.emit([cr.count_based && cr.end ? 'ArrayRemoveCount' : 'ArrayRemoveRange', dst, rLo]);
-    return dst;
+    return rLo;
   }
+
+  static removeRangeOp(cr) { return cr.count_based && cr.end ? 'ArrayRemoveCount' : 'ArrayRemoveRange'; }
 
   // ── Higher-order operators ─────────────────────────────────────────────────
 
@@ -3156,10 +3241,14 @@ const STDLIB = {
     ['sigmoid', 15], ['abs', 16], ['max', 17], ['min', 18], ['floor', 19], ['ceil', 20], ['round', 21]],
   'std/random': [['entero', 100], ['rango', 101], ['peso_f64', 102], ['semilla', 103]],
   'std/json': [['decode', 200], ['decode_map', 202], ['encode', 201]],
-  'std/io': [['read', 300], ['write', 301], ['append', 302], ['exists', 303], ['delete', 304], ['list', 305], ['mkdir', 306]],
+  'std/io': [['read', 300], ['write', 301], ['append', 302], ['exists', 303], ['delete', 304], ['list', 305], ['mkdir', 306], ['read_bytes', 307], ['write_bytes', 308], ['read_lines', 309], ['read_bytes_at', 310]],
   'std/time': [['now', 700], ['today', 701], ['parts', 702], ['of', 703], ['format', 704], ['add', 705], ['diff', 706]],
   'std/net': [['get', 400], ['post', 401], ['post_json', 402], ['head', 403], ['timeout', 404]],
   'std/term': [['width', 600], ['pad_left', 601], ['pad_right', 602], ['center', 603], ['truncate', 604]],
+  'std/text': [['upper', 800], ['lower', 801], ['fold', 802], ['graphemes', 803], ['utf8', 804], ['from_utf8', 805]],
+  'std/bits': [['and', 900], ['or', 901], ['xor', 902], ['shl', 903], ['shr', 904], ['not', 905],
+    ['to_le', 906], ['to_be', 907], ['from_le', 908], ['from_be', 909], ['signed', 910]],
+  'std/mem': [['available', 1000], ['reserve', 1001], ['used', 1002], ['total', 1003]],
   'std/db': [['connect', 500], ['disconnect', 501], ['exec', 502], ['query', 503], ['query_one', 504],
     ['query_value', 505], ['tx', 506], ['begin', 507], ['commit', 508], ['rollback', 509], ['savepoint', 510],
     ['release', 511], ['rollback_to', 512], ['exec_script', 513], ['table_exists', 514]],
@@ -3178,9 +3267,12 @@ const STD_ARITY = {
     tanh: 1, sinh: 1, cosh: 1, sigmoid: 1, abs: 1, max: 2, min: 2, floor: 1, ceil: 1, round: 1 },
   'std/random': { entero: 2, rango: 1, peso_f64: 0, semilla: 1 },
   'std/json': { decode: 1, decode_map: 2, encode: 1 },
-  'std/io': { read: 1, write: 2, append: 2, exists: 1, delete: 1, list: 1, mkdir: 1 },
+  'std/io': { read: 1, write: 2, append: 2, exists: 1, delete: 1, list: 1, mkdir: 1, read_bytes: 1, write_bytes: 2, read_lines: 3, read_bytes_at: 3 },
   'std/net': { get: -1, post: -1, post_json: -1, head: -1, timeout: 1 },
   'std/term': { width: 1, pad_left: 2, pad_right: 2, center: 2, truncate: 2 },
+  'std/text': { upper: 1, lower: 1, fold: 1, graphemes: 1, utf8: 1, from_utf8: 1 },
+  'std/bits': { and: 2, or: 2, xor: 2, shl: 2, shr: 2, not: 2, to_le: 2, to_be: 2, from_le: 1, from_be: 1, signed: 2 },
+  'std/mem': { available: 0, reserve: 0, used: 0, total: 0 },
   'std/time': { now: 0, today: -1, parts: -1, of: -1, format: -1, add: -1, diff: -1 },
   'std/db': { connect: 2, disconnect: 1, exec: -1, query: -1, query_one: -1, query_value: -1, tx: 2, begin: 1,
     commit: 1, rollback: 1, savepoint: 2, release: 2, rollback_to: 2, exec_script: 2, table_exists: 2 },
@@ -3221,7 +3313,7 @@ const REG_SLOTS = (() => {
   const t = {};
   const set = (names, slots) => { for (const n of names.split(' ')) t[n] = slots; };
   set('LoadInt LoadFloat LoadBool LoadStr LoadChar LoadUnit MakeFunc MakeLambda NewArray LoadErrorKind LoadGlobal'
-    + ' Sleep QueryTerminalSize ReadKey LoadCliArgs HotInit BashExec BuildStr Execute Return Print JumpIf JumpIfNot'
+    + ' Sleep QueryTerminalSize ReadKey ShowCursor LoadCliArgs HotInit BashExec BuildStr Execute Return Print JumpIf JumpIfNot'
     + ' JumpIfNotCond MatchInt MatchRange MatchCharRange MatchStr MatchBool DestructureCheck LoopStepCheck'
     + ' CallableCheck CallableCheckNamed NavRangeCheck OutputSlotCheck DestroyLocal CheckAlive Revive AssertMutable'
     + ' RequireDict RequireBool TryEnd TryHandled TryRethrow', [1]);
@@ -3237,7 +3329,7 @@ const REG_SLOTS = (() => {
     + ' RoundFloatDyn TruncFloatDyn', [1, 2, 3]);
   set('RangeStep StrSplitMap StrSplitFilter StrInsert StrRemove StrReplace', [1, 2, 3, 4]);
   set('StrSplitReduce StrReplaceN', [1, 2, 3, 4, 5]);
-  set('IterStep', [1, 2]);
+  set('IterStep ReadKeyMods', [1, 2]);
   set('HofNext', [2, 3, 4, 5, 6, 7]);
   set('FmtThousandsDyn FmtScientificDyn', [1, 2, 4]);
   set('MakeError', [1, 3]);

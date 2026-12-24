@@ -289,11 +289,89 @@
 <!-- ═══ TIMELINE ═══ -->
 <div class="cl-timeline">
 
+  <!-- ── v0.0.12 ── -->
+  <div class="cl-entry">
+    <div class="cl-entry-head">
+      <span class="cl-version">v0.0.12</span>
+      <span class="cl-badge-latest">latest</span>
+      <span class="cl-date">December 24, 2026</span>
+    </div>
+    <div class="cl-title">Public Alpha: the Terminal and Text</div>
+
+    <div class="cl-groups">
+
+      <div class="cl-group">
+        <span class="cl-group-label added">Added</span>
+        <ul class="cl-change-list">
+          <li><strong><code>std/text</code></strong> — <code>upper</code>, <code>lower</code> and <code>fold</code> by Unicode's rules with no locale; <code>graphemes(s)</code>, a text cut into what a reader takes for one letter; <code>utf8(s)</code> and <code>from_utf8(b)</code>, a text and its bytes, both ways</li>
+          <li><strong>Keys, cursor and resizing inside <code>&gt;&gt;|</code></strong> — <code>&lt;&lt;| k, m</code> reads Shift, Alt and Ctrl; Home, End, Page Up, Page Down, Delete, Shift+Tab and F1–F12 arrive as glyphs (<code>⇱ ⇲ ⇞ ⇟ ⌦ ⇤</code>, <code>①</code>–<code>⑫</code>); <code>&gt;&gt;~ (row, col)</code> with nothing to print shows the terminal's cursor there; a resized window wakes <code>&lt;&lt;|</code> with <code>⤢</code></li>
+          <li><strong>Bytes</strong> — a byte is a Char from <code>0x00</code> to <code>0xFF</code>: <code>io::read_bytes</code> and <code>io::write_bytes</code>, <code>std/bits</code> for bit operations and words of 1 to 6 bytes, and <code>Char $* n</code> for a buffer</li>
+          <li><strong>A file of any size is read by parts</strong> — <code>io::read_lines(path, from, count)</code> and <code>io::read_bytes_at</code> answer what they read and where the next part starts</li>
+          <li><strong>Memory is guarded</strong> — a program that grows without end gets a <code>##Memory</code> that <code>!?</code> catches, before it takes the machine down; <code>--max-memory</code>, a system configuration file and <code>std/mem</code></li>
+          <li><strong>The editor warns about two names that look the same</strong> — the Latin <code>a</code> and the Cyrillic <code>а</code></li>
+          <li><strong>Farero, a new game in the playground</strong> — aim a lighthouse's beam so that ships see the rocks, in Spanish or English; and a guided tour of text and bytes</li>
+        </ul>
+      </div>
+
+      <div class="cl-group">
+        <span class="cl-group-label changed">Changed</span>
+        <ul class="cl-change-list">
+          <li><strong>Three doors, one per result</strong> — <code>0x/0d/0o/0b|v|</code> give the text in that base, <code>|v|</code> gives the character and <code>#|v|</code> the number. <strong><code>#|'7'|</code> is now <code>55</code></strong>, the character's code; the digit's value is <code>#|"{c}"|</code></li>
+          <li><strong><code>0x|…|</code>, <code>0o|…|</code> and <code>0b|…|</code> never write fewer digits than a byte</strong> — <code>0x|'A'|</code> is <code>0x41</code>; the decimal <code>0d|…|</code> is not padded</li>
+          <li><strong><code>..</code> binds looser than arithmetic</strong> — <code>@ i:r1 + 1..r2 - 1</code> runs from <code>r1 + 1</code> to <code>r2 - 1</code></li>
+          <li><strong>One set of escapes for a String and a Char, and any other is an error</strong> — <code>"\s"</code> used to be <code>"s"</code> without a word. <strong>Breaking</strong> for a program with an unknown escape</li>
+          <li><strong>Inside <code>&gt;&gt;|</code>, the screen shows whole frames</strong> — what is drawn appears when the program waits; <code>@~ 0</code> shows it at once</li>
+          <li><strong>Texts and characters sort by code point in every engine</strong>, and <code>$^+</code> / <code>$^-</code> order characters and refuse elements with no natural order</li>
+          <li><strong>Names are read in NFC</strong> — a name typed composed and the same name typed decomposed are one name</li>
+          <li><strong><code>zymbol --version</code> names the release stage</strong> — <code>zymbol 0.0.12 (alpha)</code></li>
+        </ul>
+      </div>
+
+      <div class="cl-group">
+        <span class="cl-group-label changed">Performance</span>
+        <ul class="cl-change-list">
+          <li><strong>Writing a byte of a buffer is linear</strong> — 16 000 bytes went from 0.6 s and 2.59 GB allocated to tens of milliseconds, and the browser engines are linear too</li>
+          <li><strong><code>$+[i]</code> and <code>$-[a..b]</code> no longer copy the array</strong> when the variable is its only owner</li>
+        </ul>
+      </div>
+
+      <div class="cl-group">
+        <span class="cl-group-label fixed">Fixed</span>
+        <ul class="cl-change-list">
+          <li><strong>Releasing a value nested millions of levels deep no longer overflows the stack</strong></li>
+          <li><strong>Inside <code>&gt;&gt;|</code>, the VM writes <code>¶</code> as a full line break</strong> — <code>&gt;&gt; … ¶</code> came out as a staircase in the default engine</li>
+          <li><strong>A large file under a memory limit is a <code>##Memory</code> that <code>!?</code> catches</strong>, inside a cgroup and on macOS too</li>
+          <li><strong>The language server ends when it is told to</strong> — it could stay alive after its client</li>
+          <li><strong>In the playground</strong> — Tab, Backspace and Ctrl+letter reach <code>&lt;&lt;|</code>, and <code>std/term</code> measures text as the CLI does; a full-screen program's letters are drawn whole in scripts that join them, such as Devanagari, and its light colors can be read on the light theme</li>
+        </ul>
+      </div>
+
+      <div class="cl-group">
+        <span class="cl-group-label removed">Removed</span>
+        <ul class="cl-change-list">
+          <li><strong><code>##'n</code> and <code>##!</code> on a <code>Char</code></strong> — replaced by <code>|n|</code> and <code>#|c|</code>; <code>##!</code> still truncates a Float</li>
+        </ul>
+      </div>
+
+      <div class="cl-group">
+        <span class="cl-group-label removed">Known issues</span>
+        <ul class="cl-change-list">
+          <li>What is still open at this release is listed in one place, <a href="https://github.com/zymbol-lang/ZyDDT/blob/v0.0.12/PENDIENTES.md" target="_blank"><code>ZyDDT/PENDIENTES.md</code></a> (in Spanish), each row pointing at the record it comes from</li>
+        </ul>
+      </div>
+
+    </div>
+
+    <div class="cl-actions">
+      <a href="https://github.com/zymbol-lang/interpreter/releases/tag/v0.0.12" target="_blank" class="btn-ghost">↗ GitHub</a>
+      <a href="install.html" class="btn-ghost">↓ Download</a>
+    </div>
+  </div>
+
   <!-- ── v0.0.11 ── -->
   <div class="cl-entry">
     <div class="cl-entry-head">
       <span class="cl-version">v0.0.11</span>
-      <span class="cl-badge-latest">latest</span>
       <span class="cl-date">November 1, 2026</span>
     </div>
     <div class="cl-title">The VM Is the Engine — in the CLI and the Playground — and What Each Thing Costs</div>
