@@ -19,12 +19,10 @@
 
 ---
 
-> **Live at v0.0.11.** `v0.0.11` was merged to `main` on 2026-11-01, with the real SHA256
-> digest of every published file — the twelve downloads, the `.msi` signed in SignPath and
-> the `.vsix` included — in `install.html` and its twin `install.md`, taken from the
-> release's own checksum files. *(Until 2026-11-01 this banner said "Live at v0.0.10;
-> v0.0.11 is in development on the `v0.0.11` branch", the state of the day before that
-> merge.)*
+> **Live at v0.0.12.** `v0.0.12` was merged to `main` on 2026-12-24, with the real SHA256
+> digest of every published file — the eleven downloads, the `.msi` signed in SignPath among
+> them, and the `.vsix` — in `install.html` and its twin `install.md`, taken from the releases'
+> own checksum files.
 >
 > **The rule this banner used to enforce still holds**, and is the reason it is rewritten
 > rather than deleted: `main` is what GitHub Pages serves, so a version bump merges to
