@@ -27,6 +27,36 @@ export function powi(a, b) {
 /** Rust's `f64::round`: half away from zero. */
 export const roundHalfAway = f => (f < 0 ? -Math.round(-f) : Math.round(f));
 
+const T40 = 2 ** 40;
+/**
+ * `num::round_written`: `x` to `n` decimals from the digits it is written with,
+ * a half going away from zero (D-06). The Rust function says why; both answer
+ * the same bits.
+ */
+export function roundWritten(x, n) {
+  if (!Number.isFinite(x) || x === 0) return x;
+  const abs = Math.abs(x), neg = x < 0;
+  if (n <= 15) {
+    const m = powi(10, n), t = abs * m;
+    if (t < T40) {
+      const floor = Math.floor(t), frac = t - floor;
+      if (Math.abs(frac - 0.5) > 1e-3) {
+        const r = (frac > 0.5 ? floor + 1 : floor) / m;
+        return neg ? -r : r;
+      }
+    }
+  }
+  const [mantissa, e] = abs.toExponential().split('e');
+  const digits = mantissa.replace('.', '');
+  const keep = Number(e) + 1 + n;
+  if (keep >= digits.length) return x;
+  if (keep < 0) return neg ? -0 : 0;
+  let kept = BigInt('0' + digits.slice(0, keep));
+  if (digits[keep] >= '5') kept += 1n;
+  const r = Number(`${kept}e-${n}`);
+  return neg ? -r : r;
+}
+
 /** The exact value of a finite double as `digits × 10^exp10`, digits without leading zeros. */
 function exactDecimal(x) {
   const view = new DataView(new ArrayBuffer(8));
@@ -128,7 +158,7 @@ function floorToI64(f) {
 
 /** `vm_fmt_thousands`: kind 0 none, 1 round, 2 truncate, to `n` decimals. */
 export function fmtThousands(num, kind, n) {
-  if (kind === 1) { const m = powi(10, n); num = roundHalfAway(num * m) / m; }
+  if (kind === 1) num = roundWritten(num, n);
   else if (kind === 2) { const m = powi(10, n); num = Math.trunc(num * m) / m; }
   const neg = num < 0;
   const abs = Math.abs(num);

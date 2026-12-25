@@ -68,7 +68,7 @@ class LoopCtx {
 const TryRegion = Object.freeze({ Body: 'Body', Catch: 'Catch', Finally: 'Finally' });
 
 class TryCtx {
-  constructor(region, save, guard, fin) {
+  constructor(region, save, guard, fin, cleanup = null) {
     this.region = region;
     /** The register this `!?` saves the outer handler in; also its error's tag. */
     this.save = save;
@@ -76,8 +76,10 @@ class TryCtx {
     this.guard = guard;
     /** The `:>` block, or null. */
     this.finally = fin;
+    /** The guard armed around the `:>` itself, where an error can be pending (D-07). */
+    this.cleanup = cleanup;
   }
-  clone() { return new TryCtx(this.region, this.save, this.guard, this.finally); }
+  clone() { return new TryCtx(this.region, this.save, this.guard, this.finally, this.cleanup); }
 }
 
 /** Where an edit whose result goes back into its own receiver writes. */
@@ -2926,6 +2928,7 @@ export class Compiler {
         if (t.region === TryRegion.Body) ctx.emit(['TryEnd', t.save]);
         else if (t.region === TryRegion.Catch) { if (t.guard !== null) ctx.emit(['TryEnd', t.guard]); }
         else {
+          if (t.cleanup !== null) ctx.emit(['TryEnd', t.cleanup]);
           ctx.emit(['TryRethrow', t.save]);
           if (t.guard !== null) ctx.emit(['TryRethrow', t.guard]);
           continue;
@@ -2994,8 +2997,19 @@ export class Compiler {
     const finallyLabel = ctx.currentLabel();
     for (const pos of toFinally) ctx.patchJump(pos, finallyLabel);
     if (fin) {
-      ctx.tryStack.push(new TryCtx(TryRegion.Finally, save, guard, fin));
+      // A `:>` that fails must not hide the error already leaving (D-07).
+      const cleanup = ctx.allocTemp();
+      const begin = ctx.emit(['TryBegin', 0, cleanup]);
+      ctx.tryStack.push(new TryCtx(TryRegion.Finally, save, guard, fin, cleanup));
       try { this.compileBlock(fin, ctx); } finally { ctx.tryStack.pop(); }
+      ctx.emit(['TryEnd', cleanup]);
+      const done = ctx.emitJumpPlaceholder();
+      ctx.patchTryBegin(begin, ctx.currentLabel());
+      const rErr3 = ctx.allocTemp();
+      ctx.emit(['TryLand', cleanup, rErr3]);
+      ctx.emit(['TryCause', cleanup, save, guard ?? save]);
+      ctx.emit(['TryRethrow', cleanup]);
+      ctx.patchJump(done, ctx.currentLabel());
     }
     ctx.emit(['TryRethrow', save]);
     if (guard !== null) ctx.emit(['TryRethrow', guard]);
@@ -3326,7 +3340,7 @@ const REG_SLOTS = (() => {
   set('AddInt SubInt MulInt DivInt ModInt PowInt AddFloat SubFloat MulFloat DivFloat PowFloat CmpEq CmpNe CmpLt'
     + ' CmpLe CmpGt CmpGe And Or HofItems HofRebuild ArrayGet ArraySet DeepSet DeepSetInPlace SetOne SetOneInPlace'
     + ' ArrayInsert StrSplitCount StrRepeat StrSplit StrContains StrSlice StrFindPos ConcatStr StrCharNext'
-    + ' RoundFloatDyn TruncFloatDyn', [1, 2, 3]);
+    + ' RoundFloatDyn TruncFloatDyn TryCause', [1, 2, 3]);
   set('RangeStep StrSplitMap StrSplitFilter StrInsert StrRemove StrReplace', [1, 2, 3, 4]);
   set('StrSplitReduce StrReplaceN', [1, 2, 3, 4, 5]);
   set('IterStep ReadKeyMods', [1, 2]);

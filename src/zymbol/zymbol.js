@@ -222,7 +222,7 @@ import * as bitsRules from './bits.js';
 import { skeleton } from './skeleton.js';
 // `#^` written as Rust writes it: an exact tie rounds to even, and `{:.0e}`
 // has no point (BUG-VMJS-001). zymbol_vm.js's port, shared rather than copied.
-import { fmtScientific } from './vm/format.js';
+import { fmtScientific, roundWritten } from './vm/format.js';
 
 // ─── Unicode digit blocks (mirrors DIGIT_BLOCKS in zymbol-lexer) ─────────────
 const DIGIT_BLOCKS = [
@@ -2014,7 +2014,7 @@ export class Parser {
   // The rest are the statement initiators, spelled as `parse_output` spells
   // them: a statement that begins on the same line ends the output.
   // The operators after a name that make it the start of an assignment.
-  static ASSIGNING = new Set(['ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ',
+  static ASSIGNING = new Set(['ASSIGN', 'CONST_ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ',
                               'MOD_EQ', 'POW_EQ', 'INC', 'DEC']);
 
   static OUTPUT_END = new Set([
@@ -2023,6 +2023,8 @@ export class Parser {
     'INPUT', 'KEY_BLOCK', 'KEY_NONBLOCK',
     'OUTPUT_CLEAR', 'OUTPUT_POS', 'OUTPUT_GATE',
     'RETURN',
+    // The rest of what starts a statement and never an expression (GLB-161).
+    'TRY', 'BREAK', 'CONTINUE', 'BACKSLASH', 'CLI_ARGS', 'SET_NUMERAL_MODE',
   ]);
 
   parseOutput() {
@@ -10168,6 +10170,28 @@ export class Interpreter {
   // block as open for the tail call.
   async execTryCatch(stmt, env) {
     let result;
+    // The error already leaving when the `:>` starts, which one raised inside
+    // it does not replace: the first is the cause (D-07). A `$!!` is a return.
+    let first = null;
+    try {
+      result = await this.execTryClauses(stmt, env);
+    } catch (err) {
+      if (!(err instanceof ZyErrorPropagate)) first = err;
+      if (!stmt.finallyBody) throw err;
+      try {
+        await this.execBlock(stmt.finallyBody, new Env(env));
+      } catch (second) {
+        throw first ?? second;
+      }
+      throw err;
+    }
+    if (stmt.finallyBody) await this.execBlock(stmt.finallyBody, new Env(env));
+    return result;
+  }
+
+  // The body of a `!?` and the `:!` that takes its error, if one does.
+  async execTryClauses(stmt, env) {
+    let result;
     try {
       result = await this.execBlock(stmt.tryBody, new Env(env));
     } catch (err) {
@@ -10204,8 +10228,6 @@ export class Interpreter {
       } else {
         throw err;
       }
-    } finally {
-      if (stmt.finallyBody) await this.execBlock(stmt.finallyBody, new Env(env));
     }
     return result;
   }
@@ -11131,7 +11153,7 @@ export class Interpreter {
             }
             return val;
           }
-          case 'round':       return mkFloat(parseFloat(toNum(val, 'round').toFixed(expr.prec)));
+          case 'round':       return mkFloat(roundWritten(toNum(val, 'round'), expr.prec));
           case 'trunc': {
             const n = toNum(val, 'trunc');
             const f = Math.pow(10, expr.prec);
@@ -11147,7 +11169,7 @@ export class Interpreter {
           // Only the digits map; the separators pass through.
           case 'comma':       return mkStr(mapNumeralNumber(toNum(val).toLocaleString('en-US'), this.numeralMode));
           case 'comma_round': {
-            const n = parseFloat(toNum(val).toFixed(expr.prec));
+            const n = roundWritten(toNum(val), expr.prec);
             return mkStr(mapNumeralNumber(n.toLocaleString('en-US', { minimumFractionDigits: expr.prec, maximumFractionDigits: expr.prec }), this.numeralMode));
           }
           case 'comma_trunc': {

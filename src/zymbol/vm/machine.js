@@ -25,7 +25,7 @@ import {
 } from './values.js';
 import { asciiDigits, asciiNumber } from './digits.js';
 import { baseString, parseBaseText, parsePrefixed, isCharCode } from '../bases.js';
-import { powi, roundHalfAway, fmtThousands, fmtScientific } from './format.js';
+import { powi, roundHalfAway, roundWritten, fmtThousands, fmtScientific } from './format.js';
 import { makeStdlib, BRIDGED } from './stdlib.js';
 import { caretOf, CARET_RANGE, CARET_SHAPE, CARET_OUTSIDE } from '../screen.js';
 
@@ -1893,8 +1893,9 @@ export class Machine {
               f = parseF64(asciiDigits(v.trim()));
               if (f === null) throw parseMsg(`cannot convert string '${v}' to number for ${round ? 'rounding' : 'truncation'}`);
             } else throw typeMsg(`${round ? 'round' : 'truncate'} expressions only work with numbers or numeric strings, got ${typeLabel(v)}`);
+            if (round) { put(R, base + ins.a, new ZFloat(roundWritten(f, ins.c))); break; }
             const m = powi(10, ins.c);
-            put(R, base + ins.a, new ZFloat((round ? roundHalfAway(f * m) : Math.trunc(f * m)) / m)); break;
+            put(R, base + ins.a, new ZFloat(Math.trunc(f * m) / m)); break;
           }
           case 140: case 141: case 142: case 143: { // FmtThousandsDyn FmtScientificDyn RoundFloatDyn TruncFloatDyn
             const n = precisionFrom(R[base + (ins.op <= 141 ? ins.d : ins.c)]);
@@ -1902,7 +1903,8 @@ export class Machine {
             let r;
             if (ins.op === 140) r = mapNumeralNumber(fmtThousands(f, ins.c, n), this.mode);
             else if (ins.op === 141) r = mapNumeralNumber(fmtScientific(f, ins.c, n), this.mode);
-            else { const m = powi(10, n); r = new ZFloat((ins.op === 142 ? roundHalfAway(f * m) : Math.trunc(f * m)) / m); }
+            else if (ins.op === 142) r = new ZFloat(roundWritten(f, n));
+            else { const m = powi(10, n); r = new ZFloat(Math.trunc(f * m) / m); }
             put(R, base + ins.a, r); break;
           }
           case 155: { // Sleep
@@ -2000,6 +2002,14 @@ export class Machine {
           case 133: { // TryHandled
             const pl = frame.pending;
             if (pl !== null && pl.length > 0 && pl[pl.length - 1].tag === ins.a) pl.pop();
+            break;
+          }
+          case 173: { // TryCause — a failed `:>` gives way to the error it was carrying (D-07)
+            const pl = frame.pending;
+            if (pl !== null && pl.length > 1 && pl[pl.length - 1].tag === ins.a) {
+              const first = pl[pl.length - 2].tag;
+              if (first === ins.b || first === ins.c) pl.pop();
+            }
             break;
           }
           case 134: { // TryRethrow
@@ -2112,7 +2122,7 @@ export class Machine {
           case 170: // AssertMutable
             if (tagOf(R[base + ins.a]) === T_TUPLE) throw generic(tupleImmutableMsg(strings[ins.b]));
             break;
-          case 173: // Halt
+          case 174: // Halt
             return DONE;
 
           // ── `$/` fused with what reads its parts ────────────────────────
@@ -2601,7 +2611,7 @@ export const IMPLEMENTED = new Set([
   'LoopStepCheck', 'LoopBoundsCheck', 'CallableCheck', 'CallableCheckNamed', 'NavRangeCheck', 'NavStepCheck',
   'MakeTuple', 'MakeNamedTuple', 'NamedTupleGet', 'RequireDict', 'RequireBool', 'TypeOf', 'IsArray',
   'MatchInt', 'MatchRange', 'MatchCharRange', 'MatchStr', 'MatchBool',
-  'TryBegin', 'TryEnd', 'TryLand', 'LoadErrorKind', 'TryHandled', 'TryRethrow', 'IsError', 'MakeError',
+  'TryBegin', 'TryEnd', 'TryLand', 'LoadErrorKind', 'TryHandled', 'TryRethrow', 'TryCause', 'IsError', 'MakeError',
   'ErrorKindIs', 'ErrorMessage', 'RaiseError', 'SetupOutputWriteback', 'DetachGlobal', 'LoadGlobal',
   'StoreGlobal', 'ReadLine', 'HotInit', 'LoadCliArgs', 'DeepSet', 'DeepSetInPlace', 'SetOne', 'SetOneInPlace',
   'IterPairs', 'AssertMutable', 'ReadKeyMods', 'Halt',
