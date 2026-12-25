@@ -670,7 +670,7 @@ export class Machine {
         if (line instanceof VmErr) {
           const top = this.frames[this.frames.length - 1];
           if (line.at === undefined) line.at = [top.ip - 1, top.ci];
-          if (!this.raise(line, kindOf(line), 0)) throw line;
+          if (!this.raise(line, kindOf(line))) throw line;
         } else {
           put(this.R, a.abs, line);
         }
@@ -687,13 +687,13 @@ export class Machine {
           if (!(e instanceof VmErr)) throw e;
           const top = this.frames[this.frames.length - 1];
           if (e.at === undefined) e.at = [top.ip - 1, top.ci];
-          if (!this.raise(e, kindOf(e), 0)) throw e;
+          if (!this.raise(e, kindOf(e))) throw e;
           taken = true;
         }
         if (!taken) { this.flush(); return { status: INPUT }; }
       }
       this.sliceEnd = this.count.steps + this.sliceSteps;
-      const r = this.exec(0);
+      const r = this.exec();
       this.flush();
       if (r === SLEEP) return { status: SLEEP, ms: this.sleepMs };
       if (r === AWAIT) return { status: AWAIT, promise: this.awaiting.promise };
@@ -747,9 +747,14 @@ export class Machine {
 
   // ── Errors ────────────────────────────────────────────────────────────────
 
-  /** Rust's `raise_kind!`: carry the error to the nearest armed handler at or above `floor`. */
-  raise(e, kind, floor) {
+  /** Rust's `raise_kind!`: carry the error to the nearest armed handler. */
+  raise(e, kind) {
     const R = this.R, frames = this.frames;
+    // Raised where no line was written, inside a function an instruction called: that instruction's.
+    if (e.at !== undefined && this.lineAt(e.at[1], e.at[0]) === 0) {
+      for (let i = frames.length - 2; i >= 0; i--)
+        if (frames[i].work !== null) { e.at = [frames[i].ip, frames[i].ci]; break; }
+    }
     if (this.detached !== null) {
       const [g, abs] = this.detached;
       this.detached = null;
@@ -759,7 +764,7 @@ export class Machine {
     }
     let target = -1;
     for (let i = frames.length - 1; i >= 0; i--) if (frames[i].catchIp !== NONE) { target = i; break; }
-    if (target >= 0 && target >= floor) {
+    if (target >= 0) {
       while (frames.length - 1 > target) {
         const callee = frames.pop();
         const cb = callee.base;
@@ -771,19 +776,16 @@ export class Machine {
             const old = R[callerBase + cr]; R[callerBase + cr] = v; release(old);
           }
         }
+        if (callee.work !== null) this.dropWork(callee);
         this.truncate(cb);
       }
       const f = frames[frames.length - 1];
+      if (f.work !== null) this.dropWork(f);
       const c = f.catchIp;
       f.catchIp = NONE;
       this.inFlight = { tag: 0, err: e, kind, origin: e.at };
       f.ip = c;
       return true;
-    }
-    if (floor > 0 && frames.length > floor) {
-      const fb = frames[floor].base;
-      frames.length = floor;
-      this.truncate(fb);
     }
     return false;
   }
@@ -804,9 +806,10 @@ export class Machine {
     if (pos.line === 0) {
       for (let i = this.frames.length - 2; i >= 0; i--) {
         const f = this.frames[i];
-        if (f.ip === 0) continue;
+        const at = f.work !== null ? f.ip : f.ip - 1;   // an instruction that calls back is returned to
+        if (at < 0) continue;
         const c = f.ci < 0 ? p.main : p.functions[f.ci];
-        const q = c.src[f.ip - 1];
+        const q = c.src[at];
         if (q && q.line > 0) { pos = q; break; }
       }
     }
@@ -873,59 +876,95 @@ export class Machine {
     return f;
   }
 
-  /** Rust's `call_callable`: run a function to its return on a nested loop. */
-  callCallable(callable, args) {
-    const t = tagOf(callable);
-    if (t !== T_FUNC && t !== T_CLOSURE) throw typeError('Function', typeName(callable));
-    const fi = callable.idx;
-    const fn = this.p.functions[fi];
-    if (fn === undefined) throw undefinedFunction(fi);
-    if (args.length !== fn.nparams) {
-      for (const a of args) release(a);
-      throw generic(`lambda expects ${fn.nparams} arguments, got ${args.length}`);
+  /**
+   * One step of an instruction that calls a function many times: `$^` with a
+   * comparator, and `$/` fused with `$>`, `$|` or `$<`.
+   *
+   * Rust runs the function on a nested loop (`call_callable`). Here nothing can
+   * be nested, because a machine that waits — for a line, a key, a time slice —
+   * waits by returning to the page, and it cannot return from the middle of a
+   * JavaScript call (GAP-VMJS-001). So the function runs on the machine's own
+   * frames and returns to the same instruction, which finds in `frame.work` how
+   * far it had got and the answer in a register of its own, past the frame's.
+   *
+   * Returns the frame to run, or null when the instruction is done.
+   */
+  callBack(frame, ins, ip) {
+    const R = this.R, base = frame.base;
+    let w = frame.work;
+    if (w === null) {
+      w = ins.op === 99 ? this.sortWork(ins, base) : this.splitWork(ins, base);
+      if (w === null) return null;
+      retain(w.fn);
+      w.slot = this.sp;
+      this.grow(this.sp + 1);
+      frame.work = w;
+    } else {
+      this.count.steps--;   // one instruction, however many times it is returned to
+      const answer = R[w.slot];
+      R[w.slot] = UNIT;
+      w.take(answer);
     }
-    if (this.frames.length > MAX_ACTIVE_CALLS) { for (const a of args) release(a); throw generic(DEPTH_MESSAGE); }
-    const floor = this.frames.length;
-    const nb = this.sp;
-    this.grow(nb + fn.nregs);
-    const R = this.R;
-    for (let i = 0; i < args.length; i++) R[nb + i] = args[i];
-    if (t === T_CLOSURE) {
-      for (let i = 0; i < callable.ups.length; i++) {
-        const slot = fn.nparams + i;
-        if (slot < fn.nregs) R[nb + slot] = retain(callable.ups[i]);
+    const args = w.next();
+    if (args === null) {
+      frame.work = null;
+      this.truncate(w.slot);
+      release(w.fn);
+      put(R, base + ins.a, w.result());
+      return null;
+    }
+    frame.ip = ip - 1;
+    return this.enterCallable(w.fn.idx, tagOf(w.fn) === T_CLOSURE ? w.fn.ups : null, args, w.slot - base);
+  }
+
+  /** The instruction a frame was in the middle of will not go on: an error went past it. */
+  dropWork(frame) {
+    const w = frame.work;
+    frame.work = null;
+    this.truncate(w.slot);
+    release(w.fn);
+    w.drop();
+  }
+
+  /** `$^`: sorted at once when there is nothing to ask, else the work of asking. */
+  sortWork(ins, base) {
+    const R = this.R, src = R[base + ins.b];
+    if (tagOf(src) !== T_ARRAY) throw typeMsg(`sort requires an array, got ${typeLabel(src)}`);
+    const items = cloneItems(src.items);
+    if (ins.d === 65535) {
+      const unordered = naturalUnordered(items);
+      if (unordered) {
+        for (const v of items) release(v);
+        throw typeMsg(`${ins.c ? '$^+' : '$^-'} cannot order ${typeName(unordered[0])} and ${typeName(unordered[1])}\nhelp: give the order with a comparator: $^ (a, b -> …)`);
       }
+      items.sort(naturalCmp);   // stable, as Rust's sort_by is
+      if (!ins.c) items.reverse();
+    } else if (items.length > 1) {
+      const fn = R[base + ins.d], t = tagOf(fn);
+      if (t === T_FUNC || t === T_CLOSURE) return new SortWork(fn, items);
+      for (const v of items) release(v);
+      throw typeError('Function', typeName(fn));
     }
-    this.forgetDestroyedFrom(nb);
-    this.count.calls++;
-    this.frames.push(frameOf(nb, fi, fn, 0, null));
-    const caller = this.callerAt;
-    try {
-      const r = this.exec(floor);
-      if (r === INPUT || r === YIELD)
-        throw new NotYet('a `<<` that has to wait, inside a sort comparator');
-      return r;
-    } catch (e) {
-      if (e instanceof VmErr) {
-        if (e.at !== undefined && this.lineAt(e.at[1], e.at[0]) === 0) e.at = caller;
-        if (this.frames.length > floor) {
-          const fb = this.frames[floor].base;
-          this.frames.length = floor;
-          this.truncate(fb);
-        }
-      }
-      throw e;
-    }
+    put(R, base + ins.a, new ZArray(items));
+    return null;
+  }
+
+  /** `$/` with `$>` (96), `$|` (97) or `$<` (98): the split first, then the function. */
+  splitWork(ins, base) {
+    const R = this.R, reduce = ins.op === 98;
+    const fn = R[base + (reduce ? ins.e : ins.d)], t = tagOf(fn);
+    const parts = splitParts(R[base + ins.b], R[base + ins.c]);
+    if (t !== T_FUNC && t !== T_CLOSURE) throw typeMsg(`${ins.op === 96 ? 'map' : ins.op === 97 ? 'filter' : 'reduce'} requires lambda function`);
+    return new SplitWork(ins.op, fn, parts, reduce ? retain(R[base + ins.d]) : UNIT);
   }
 
   // ── The dispatch loop ─────────────────────────────────────────────────────
 
   /**
-   * Rust's `exec`: run from the frame on top until the frame at `floor` returns.
-   * Returns that frame's value — or DONE when the program ends, INPUT when a `<<`
-   * waits for the host, YIELD at the end of a time slice (only at floor 0).
+   * Rust's `exec`: run from the frame on top. Returns DONE when the program ends, INPUT when a `<<`
+   * waits for the host, YIELD at the end of a time slice.
    */
-  exec(floor) {
+  exec() {
     const p = this.p, R = this.R, count = this.count, strings = p.strings, frames = this.frames;
     let frame = frames[frames.length - 1];
     let base = frame.base, ip = frame.ip, ci = frame.ci, code = frame.chunk.code;
@@ -934,7 +973,6 @@ export class Machine {
       if (ip >= code.length) {
         // Fell off the end of a chunk: an implicit return of Unit.
         if (frames.length === 1) return DONE;
-        if (frames.length - 1 === floor) { frames.pop(); this.truncate(base); return UNIT; }
         const f = frames[frames.length - 1];
         const wbv = f.wb !== null ? f.wb.map(([pi, cr]) => [cr, retain(R[base + pi])]) : null;
         frames.pop();
@@ -945,7 +983,7 @@ export class Machine {
         if (wbv !== null) for (const [cr, v] of wbv) put(R, base + cr, v);
         continue;
       }
-      if (count.steps >= this.sliceEnd && floor === 0) { frame.ip = ip; return YIELD; }
+      if (count.steps >= this.sliceEnd) { frame.ip = ip; return YIELD; }
 
       const ins = code[ip];
       ip++;
@@ -1311,7 +1349,6 @@ export class Machine {
               release(result);
               return DONE;
             }
-            if (frames.length === floor) { this.truncate(base); return result; }
             this.truncate(base);
             frame = frames[frames.length - 1];
             base = frame.base; ip = frame.ip; ci = frame.ci; code = frame.chunk.code;
@@ -1355,7 +1392,6 @@ export class Machine {
             const r = ins.b >= 200 ? (this.std ??= makeStdlib(this.host)).call(ins.b, args) : this.builtin(ins.b, args);
             // std/net answers later: the machine waits, and resume() puts the answer in.
             if (r !== null && typeof r === 'object' && typeof r.then === 'function') {
-              if (floor > 0) throw new NotYet('a request that has to wait, inside a sort comparator');
               frame.ip = ip;
               this.flush();
               this.awaiting = { abs: base + ins.a, promise: r };
@@ -1476,24 +1512,10 @@ export class Machine {
             } else { items = []; release(res); }
             put(R, base + ins.a, hofRebuild(R[base + ins.b], items)); break;
           }
-          case 99: { // ArraySort
-            const src = R[base + ins.b];
-            if (tagOf(src) !== T_ARRAY) throw typeMsg(`sort requires an array, got ${typeLabel(src)}`);
-            let items = cloneItems(src.items);
-            if (ins.d === 65535) {
-              const unordered = naturalUnordered(items);
-              if (unordered) {
-                for (const v of items) release(v);
-                throw typeMsg(`${ins.c ? '$^+' : '$^-'} cannot order ${typeName(unordered[0])} and ${typeName(unordered[1])}\nhelp: give the order with a comparator: $^ (a, b -> …)`);
-              }
-              items.sort(naturalCmp);   // stable, as Rust's sort_by is
-              if (!ins.c) items.reverse();
-            } else {
-              const callable = R[base + ins.d];
-              try { items = this.mergeSort(items, callable, [ip - 1, ci]); }
-              catch (e) { for (const v of items) release(v); throw e; }
-            }
-            put(R, base + ins.a, new ZArray(items)); break;
+          case 99: case 96: case 97: case 98: { // ArraySort StrSplitMap StrSplitFilter StrSplitReduce
+            const f = this.callBack(frame, ins, ip);
+            if (f !== null) { frame = f; base = f.base; ip = 0; ci = f.ci; code = f.chunk.code; }
+            break;
           }
 
           // ── Checks ──────────────────────────────────────────────────────
@@ -1680,7 +1702,6 @@ export class Machine {
             frame.ip = ip;
             this.flush();
             if (!this.host.sleep(Number(v))) {
-              if (floor > 0) throw new NotYet('a `@~` that has to wait, inside a sort comparator');
               this.sleepMs = Number(v);
               return SLEEP;
             }
@@ -1841,10 +1862,7 @@ export class Machine {
           case 159: { // ReadLine
             const w = { abs: base + ins.a, base, promptReg: ins.b, kind: ins.c };
             frame.ip = ip;
-            if (!this.askLine(w)) {
-              if (floor > 0) throw new NotYet('a `<<` that has to wait, inside a sort comparator');
-              return INPUT;
-            }
+            if (!this.askLine(w)) return INPUT;
             break;
           }
           case 163: { // HotInit
@@ -1885,30 +1903,6 @@ export class Machine {
             const parts = splitParts(R[base + ins.b], R[base + ins.c]);
             put(R, base + ins.a, parts.length); break;
           }
-          case 96: case 97: case 98: { // StrSplitMap StrSplitFilter StrSplitReduce
-            const reduce = ins.op === 98;
-            const callable = R[base + (reduce ? ins.e : ins.d)];
-            const parts = splitParts(R[base + ins.b], R[base + ins.c]);
-            // The split first, then the function — the tree-walker's order.
-            const ct = tagOf(callable);
-            if (ct !== T_FUNC && ct !== T_CLOSURE) throw typeMsg(`${ins.op === 96 ? 'map' : ins.op === 97 ? 'filter' : 'reduce'} requires lambda function`);
-            frame.ip = ip;
-            if (reduce) {
-              let acc = retain(R[base + ins.d]);
-              for (const part of parts) acc = this.callCallable(callable, [acc, part]);
-              put(R, base + ins.a, acc); break;
-            }
-            const out = [];
-            try {
-              for (const part of parts) {
-                const r = this.callCallable(callable, [part]);
-                if (ins.op === 96) { out.push(r); continue; }
-                if (r === true) out.push(part);
-                else if (r !== false) { release(r); throw typeMsg(`filter lambda must return boolean, got ${typeLabel(r)}`); }
-              }
-            } catch (e) { for (const x of out) release(x); throw e; }
-            put(R, base + ins.a, new ZArray(out)); break;
-          }
 
           // ── The terminal ────────────────────────────────────────────────
           case 156: // ClearScreen
@@ -1924,7 +1918,6 @@ export class Machine {
             this.flush();
             const k = this.term().readKey(ins.b);
             if (k === undefined) {
-              if (floor > 0) throw new NotYet('a `<<|` that has to wait, inside a sort comparator');
               frame.ip = ip - 1;   // asked again on resume
               return KEY;
             }
@@ -1936,7 +1929,6 @@ export class Machine {
             this.flush();
             const k = this.term().readKey(ins.c);
             if (k === undefined) {
-              if (floor > 0) throw new NotYet('a `<<|` that has to wait, inside a sort comparator');
               frame.ip = ip - 1;   // asked again on resume
               return KEY;
             }
@@ -2022,7 +2014,7 @@ export class Machine {
         if (e.abort) throw e;   // Rust returns these from `run`, past every `!?`
         const kind = e.rethrowKind ?? kindOf(e);
         e.rethrowKind = undefined;
-        if (!this.raise(e, kind, floor)) throw e;
+        if (!this.raise(e, kind)) throw e;
         frame = frames[frames.length - 1];
         base = frame.base; ip = frame.ip; ci = frame.ci; code = frame.chunk.code;
       }
@@ -2309,37 +2301,6 @@ export class Machine {
     }
   }
 
-  /** `$^` with a comparator: the bottom-up merge sort all three engines run, call for call. */
-  mergeSort(items, callable, at) {
-    const n = items.length;
-    let src = items, merged = [];
-    this.callerAt = at;
-    for (let width = 1; width < n; width *= 2) {
-      merged = [];
-      for (let lo = 0; lo < n; lo += 2 * width) {
-        const mid = Math.min(lo + width, n), hi = Math.min(lo + 2 * width, n);
-        let i = lo, j = mid;
-        while (i < mid && j < hi) {
-          const says = [false, false];
-          const pairs = [[i, j], [j, i]];
-          for (let k = 0; k < 2; k++) {
-            const [x, y] = pairs[k];
-            const answer = this.callCallable(callable, [retain(src[x]), retain(src[y])]);
-            if (typeof answer !== 'boolean') { release(answer); throw typeMsg(`sort comparator must return a Bool, got ${typeName(answer)}`); }
-            says[k] = answer;
-            if (k === 0 && says[0]) break;
-          }
-          if (says[0] || !says[1]) merged.push(src[i++]);
-          else merged.push(src[j++]);
-        }
-        while (i < mid) merged.push(src[i++]);
-        while (j < hi) merged.push(src[j++]);
-      }
-      src = merged;
-    }
-    return src;
-  }
-
   /** Rust's `vm_deep_set_in`: write `val` at `path[k..]` inside the value at holder[key]. */
   deepSetIn(holder, key, path, k, val, single) {
     if (k === path.length) { const old = slotGet(holder, key); slotSet(holder, key, val); release(old); return; }
@@ -2492,7 +2453,87 @@ function rngState(seed) {
 // ── Small helpers kept out of the class so the loop calls them directly ──────
 
 function frameOf(base, ci, chunk, ret, wb) {
-  return { base, ip: 0, ci, chunk, ret, catchIp: NONE, pending: null, wb };
+  return { base, ip: 0, ci, chunk, ret, catchIp: NONE, pending: null, wb, work: null };
+}
+
+// What `callBack` keeps between two answers: `next()` gives the arguments of the
+// call to make, or null when there is none left; `take(answer)` is what it said.
+
+/** `$^` with a comparator: the bottom-up merge sort all the engines run, call for call. */
+class SortWork {
+  constructor(fn, items) {
+    this.fn = fn; this.slot = 0;
+    this.items = items;          // every element, whatever happens to the order
+    this.src = items; this.merged = [];
+    this.width = 1;
+    this.asked = false;          // whether `b before a` is being asked, `a before b` having been denied
+    this.open(0);
+  }
+
+  /** The two runs that start at `lo`, to be merged. */
+  open(lo) {
+    const n = this.src.length;
+    this.lo = this.i = lo;
+    this.mid = this.j = Math.min(lo + this.width, n);
+    this.hi = Math.min(lo + 2 * this.width, n);
+  }
+
+  next() {
+    const n = this.src.length;
+    while (this.i >= this.mid || this.j >= this.hi) {
+      const { src, merged } = this;
+      while (this.i < this.mid) merged.push(src[this.i++]);
+      while (this.j < this.hi) merged.push(src[this.j++]);
+      let lo = this.lo + 2 * this.width;
+      if (lo >= n) {
+        this.src = merged; this.merged = [];
+        this.width *= 2;
+        if (this.width >= n) return null;
+        lo = 0;
+      }
+      this.open(lo);
+    }
+    const a = this.src[this.i], b = this.src[this.j];
+    return this.asked ? [retain(b), retain(a)] : [retain(a), retain(b)];
+  }
+
+  take(answer) {
+    if (typeof answer !== 'boolean') { release(answer); throw typeMsg(`sort comparator must return a Bool, got ${typeName(answer)}`); }
+    if (!this.asked && !answer) { this.asked = true; return; }
+    this.merged.push(this.asked && answer ? this.src[this.j++] : this.src[this.i++]);
+    this.asked = false;
+  }
+
+  result() { return new ZArray(this.src); }
+  drop() { for (const v of this.items) release(v); }
+}
+
+/** `$/` fused with `$>` (96), `$|` (97) or `$<` (98): one call for each part. */
+class SplitWork {
+  constructor(op, fn, parts, acc) {
+    this.fn = fn; this.slot = 0;
+    this.op = op; this.parts = parts; this.i = 0;
+    this.acc = acc; this.out = [];
+  }
+
+  next() {
+    if (this.i >= this.parts.length) return null;
+    const part = this.parts[this.i++];
+    if (this.op !== 98) return [part];
+    const acc = this.acc;
+    this.acc = UNIT;
+    return [acc, part];
+  }
+
+  take(answer) {
+    if (this.op === 98) this.acc = answer;
+    else if (this.op === 96) this.out.push(answer);
+    else if (answer === true) this.out.push(this.parts[this.i - 1]);
+    else if (answer !== false) { release(answer); throw typeMsg(`filter lambda must return boolean, got ${typeLabel(answer)}`); }
+  }
+
+  result() { return this.op === 98 ? this.acc : new ZArray(this.out); }
+  drop() { release(this.acc); for (const v of this.out) release(v); }
 }
 
 /** Rust's `put_reg`: write a register, letting go of what it held. */

@@ -139,8 +139,8 @@ And `copied=` agrees on all 552 corpus files: the count is right, not just cheap
 frames, so a `<<` there stops the machine and `resume` goes on. With a host that never has
 the line at hand (`tests/suspend.mjs`), a `<<` inside a `$>` lambda waited three times while
 the event loop kept running, and gave the Rust VM's output and counts (`steps=44 calls=3
-copied=0`). Still a nested call: `$^` with a comparator — a `<<` inside one cannot wait yet
-(it is refused, `zymbol_vm.js: not yet`).
+copied=0`). Since v0.0.13 the comparator of `$^` and what the fused `$/` calls run there too
+(`callBack`, GAP-VMJS-001): no function runs on a nested JavaScript call.
 
 **Int against Float.** Int is a JS number, Float a box: every corpus file agrees on it,
 `mandelbrot` included. It is the likeliest place to win time back (×6.9 there).
@@ -197,6 +197,5 @@ zymbol.js refuses that Rust runs — GoL does not start in the browser (-006).
 - **`.zyb` interop.** zymbol_vm.js builds the bytecode Rust builds, in JSON. A binary `.zyb`
   needs, on the Rust side, a versioned header and a verifier at load (the Rust VM reads
   registers unchecked), which is the roadmap's 3.3 for v0.0.12.
-- **`<<` inside a `$^` comparator** cannot wait in a browser (GAP-VMJS-001).
 - **std/** is reached through zymbol.js's implementations (`vm/stdlib.js`); the day zymbol.js
   goes, those functions move.

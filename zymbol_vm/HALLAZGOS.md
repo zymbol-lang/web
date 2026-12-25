@@ -30,7 +30,7 @@
 | [BUG-VMJS-004](#bug-vmjs-004) | BUG | zyvm · compilador | después de un bloque que crea variables, un error de ejecución puede citar **la línea siguiente** a la suya: la tabla de posiciones del bytecode pierde una entrada por cada variable que muere al cerrar el bloque | **corregido** (2026-10-30, v0.0.11) |
 | [BUG-VMJS-005](#bug-vmjs-005) | BUG | zyvm · compilador | `(f() + 0.5) + 1` llama a `f` **dos veces**: el atajo del operando inmediato compila el lado izquierdo, lo descarta si es Float o texto, y el camino general lo compila otra vez | **corregido** (2026-10-30, v0.0.11) |
 | [BUG-VMJS-006](#bug-vmjs-006) | BUG | zyjs · verificador | dentro de un **módulo**, una función que asigna un nombre que también es alias de importación (`g = x * 2` con `<# ./util => g`) hace que zyjs rechace el módulo: `'g' is a module, not a value`; los dos motores Rust lo ejecutan (GLB-070). Deja a GoL sin arrancar en el navegador | **corregido** (2026-10-30, v0.0.11) |
-| [GAP-VMJS-001](#gap-vmjs-001) | GAP | zymbol_vm.js · `$^` con comparador | un `<<` dentro del comparador de `$^` no puede esperar a la entrada en el navegador: el comparador corre en una llamada anidada | **abierto** |
+| [GAP-VMJS-001](#gap-vmjs-001) | GAP | zymbol_vm.js · `$^` con comparador | ~~un `<<` dentro del comparador de `$^` no puede esperar a la entrada en el navegador: el comparador corre en una llamada anidada~~ | **corregido** (2026-12-25, v0.0.13, D-27) |
 
 ---
 
@@ -377,3 +377,14 @@ una sucesión de llamadas en los marcos de la máquina, como `HofNext` hizo con
 `$>`. La VM de Rust lo descartó para sí (`SortNext`, +6,8 % de instrucciones el
 2026-10-17); en zymbol_vm.js la razón para hacerlo es otra, y su coste está por
 medir.
+
+> **CORREGIDO el 2026-12-25** (v0.0.13, D-27). `callBack`, en `machine.js`: la instrucción guarda en su marco lo que lleva
+> hecho (`work`), la función corre en los marcos de la máquina y vuelve a la misma instrucción. No queda ninguna llamada
+> anidada, y `exec` pierde el parámetro `floor`.
+>
+> El hallazgo se quedaba corto en dos cosas. **`$/` seguido de `$>`, `$|` o `$<`** usaba el mismo camino y tampoco podía
+> esperar, con un mensaje que hablaba de un comparador. Y **ordenar no cedía el turno a la página**: un comparador largo la
+> congelaba y no se podía detener.
+>
+> Coste, mediana de 7: ordenar, de 0,843 s a 0,852–0,876 s; el resto, igual. En el corpus, los pasos, las llamadas y las
+> copias siguen siendo los de la VM de Rust. Lo sujeta `web/tests/test_vm_waits.mjs`.

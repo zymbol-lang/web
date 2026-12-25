@@ -1540,6 +1540,9 @@ export class Lexer {
 
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
+/** The marks after `##` that name a type, where the lexer has no token for the three together. */
+const TYPE_MARKS = new Set(['RBRACKET', 'LBRACKET', 'RPAREN', 'LPAREN', 'IF', 'ARROW']);
+
 export class Parser {
   constructor(tokens) {
     this.toks = tokens;
@@ -2531,6 +2534,19 @@ export class Parser {
     return { type: 'or', alts };
   }
 
+  /**
+   * `t == ##]` (IDEA-TET-007): the symbols `#?` answers with are text, and are
+   * compared as text. `t` is the `##`, `mark` and `then` what follows it. The
+   * Rust parser's wording.
+   */
+  refuseTypeSymbol(t, mark, then) {
+    const touch = (x, y, w) => y !== undefined && y.line === x.line && y.col === x.col + w;
+    if (t.value !== '##' || !TYPE_MARKS.has(mark?.type) || !touch(t, mark, 2)) return;
+    const symbol = `##${mark.value}${mark.type === 'LPAREN' && then?.type === 'RPAREN' && touch(mark, then, 1) ? ')' : ''}`;
+    throw new ZyStaticError(`'${symbol}' is a type symbol, and is written as text`, t,
+      `what '#?' answers is a String: (x#?)[1] == "${symbol}"`);
+  }
+
   // `[ … ]` as a pattern: an element is `_`, a nested list pattern, a name
   // whose value is compared, or a value.
   parseListPattern() {
@@ -2623,6 +2639,7 @@ export class Parser {
     }
     if (this.check('IDENT') && this.peek().value.startsWith('##')) {
       const t = this.adv();
+      this.refuseTypeSymbol(t, this.peek(), this.peek(1));
       // `## A(m)`: the lexer stopped at the blank.
       if (t.value.length === 2) {
         const nx = this.peek();
@@ -4097,6 +4114,7 @@ export class Parser {
     // A kind anywhere else in an expression is the constructor missing its
     // message, or written apart — the Rust parser's wording.
     if (t.type === 'IDENT' && t.value.startsWith('##')) {
+      this.refuseTypeSymbol(t, this.peek(1), this.peek(2));
       // `## Parse(…)`: the lexer stopped at the blank, and the name follows.
       const nx = this.peek(1);
       const kind = t.value.length > 2 ? t.value.slice(2)
