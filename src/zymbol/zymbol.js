@@ -211,7 +211,7 @@ import { graphemes as segmentGraphemes } from './graphemes.js';
 // Display columns (ZYJS-075): the `unicode-width` crate's rule over its own tables.
 import { strWidth, charWidth } from './width.js';
 // std/text's utf8 and from_utf8 (C-2): a text's bytes and back, as Rust has them.
-import { utf8Of, fromUtf8, notAByte, notUtf8 } from './utf8.js';
+import { utf8Of, fromUtf8, notAByte, notUtf8, textOf, textBytes, validUpTo } from './utf8.js';
 // The NFC every name is read in (D-20), from the crate's Unicode version.
 import { nfc } from './normalize.js';
 // The three doors between a value and its spellings (D-25).
@@ -8532,7 +8532,8 @@ const TIME_PART_NAMES = ['year', 'month', 'day', 'hour', 'minute', 'second', 'mi
 /** Why this engine refuses a module, for those a browser cannot have, or null.
  *  `absent_in_a_browser` in crates/zymbol-common/src/stdlib.rs has the reasons too. */
 export function absentInABrowser(path) {
-  const why = { 'std/db': 'requires ODBC', 'std/proc': 'a browser cannot start a program' }[path];
+  const why = { 'std/db': 'requires ODBC', 'std/proc': 'a browser cannot start a program',
+    'std/web': 'a browser cannot be asked over the network' }[path];
   return why === undefined ? null : `standard library module '${path}' is not available in the web playground (${why})`;
 }
 
@@ -8551,11 +8552,12 @@ export const STDLIB_ARITIES = new Map([
   ['std/random', new Map([['entero',2],['rango',1],['peso_f64',0],['semilla',1]])],
   ['std/json',   new Map([['decode',1],['decode_map',2],['encode',1]])],
   ['std/io',     new Map([['read',1],['write',2],['append',2],['exists',1],['delete',1],['list',1],['mkdir',1],['read_bytes',1],['write_bytes',2],['read_lines',3],['read_bytes_at',3]])],
-  ['std/net',    new Map([['get',-1],['post',-1],['post_json',-1],['head',-1],['timeout',1]])],
+  ['std/net',    new Map([['get',-1],['post',-1],['post_json',-1],['head',-1],['timeout',1],['request',-1],['request_bytes',-1]])],
   ['std/term',   new Map([['width',1],['pad_left',2],['pad_right',2],['center',2],['truncate',2]])],
   ['std/text',   new Map([['upper',1],['lower',1],['fold',1],['graphemes',1],['utf8',1],['from_utf8',1]])],
   ['std/bits',   bitsRules.FUNCTIONS],
   ['std/proc',   new Map([['start',3],['write',2],['read',2],['read_err',2],['close_input',1],['wait',2],['stop',1]])],
+  ['std/web',    new Map([['listen',3],['next',2],['reply',-1],['reply_json',-1],['reply_bytes',-1],['body_bytes',2],['close',1]])],
   ['std/mem',    new Map([['available',0],['reserve',0],['used',0],['total',0]])],
   // Everything but `now` takes an optional trailing zone, so everything but
   // `now` is variadic.
@@ -8872,13 +8874,15 @@ export function buildStdlibModule(name, vfs = null) {
     return { type: 'module', exports };
   }
 
-  // std/net — mirrors stdlib/net.rs over fetch(). Soft ##Network on failure
-  // (incl. non-2xx, like ureq), hard error on wrong argument type. Browser
-  // caveat: cross-origin requests need CORS support on the server.
+  // std/net — `zymbol_common::net` over fetch(). Soft ##Network on failure
+  // (a status from 400 up too, but for `request`), hard error on a wrong
+  // argument type. Browser caveat: cross-origin requests need CORS support on
+  // the server, and a page only sees the headers the server lets it see.
   if (name === 'std/net') {
     const exports = new Map();
     const netErr = msg => ({ type: 'error', errType: '##Network', v: msg });
     const strOf  = v => v?.type === 'str' ? v.v : null;
+    const dict = pairs => ({ type: 'tuple', v: pairs.map(p => p[1]), keys: pairs.map(p => p[0]) });
     const parseHeaders = (arg, fname) => {
       if (arg == null || arg.type === 'unit') return [];
       const bad = () => new ZyError(`${fname}: headers must be an Array of (String, String) tuples`);
@@ -8913,39 +8917,90 @@ export function buildStdlibModule(name, vfs = null) {
       const timer = setTimeout(() => ctl.abort(), secs * 1000);
       return { signal: ctl.signal, done: () => clearTimeout(timer) };
     };
-    const request = async (url, headerPairs, contentType, body, secs = null) => {
-      const headers = new Headers();
-      if (contentType) headers.set('Content-Type', contentType);
-      for (const [k, v] of headerPairs) headers.set(k, v);
+    // Any answer, whatever its status, or the soft error that says why there is
+    // none: `zymbol_common::net::fetch`. `body` is bytes, or null for none.
+    const ask = async (method, url, headerPairs, body, secs) => {
       const lim = limited(secs);
       try {
-        const resp = await fetch(url, body == null
-          ? { headers, signal: lim.signal }
-          : { method: 'POST', headers, body, signal: lim.signal });
-        if (!resp.ok) return netErr(`${url}: status code ${resp.status}`);
-        return mkStr(await resp.text());
+        const headers = new Headers();
+        for (const [k, v] of headerPairs) headers.append(k, v);
+        const resp = await fetch(url, { method, headers, signal: lim.signal, ...(body === null ? {} : { body }) });
+        return { status: resp.status, headers: resp.headers, body: new Uint8Array(await resp.arrayBuffer()) };
       } catch (e) {
-        if (lim.signal?.aborted) return netErr(timeoutMsg(secs));
-        return netErr(e.message ?? String(e));
+        return { failed: netErr(lim.signal?.aborted ? timeoutMsg(secs) : e.message ?? String(e)) };
       } finally {
         lim.done();
       }
     };
+    // A body as text, or the soft error that stands in its place.
+    const textOr = (bytes, errType, fname) => {
+      try { return mkStr(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)); }
+      catch {
+        return { type: 'error', errType, v: `${fname}: the body is not UTF-8 after ${validUpTo(bytes)} valid bytes` };
+      }
+    };
+    const bytesFrom = (text, fname) => {
+      const { bytes, notAByte: c } = textBytes(text);
+      if (c === undefined) return bytes;
+      const cp = c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
+      throw new ZyError(`${fname}: '${c}' is U+${cp}, out of range for a byte: a byte is a Char from 0x00 to 0xFF`);
+    };
+    const withType = (pairs, kind) =>
+      pairs.some(([k]) => k.toLowerCase() === 'content-type') ? pairs : [['Content-Type', kind], ...pairs];
+    const utf8 = new TextEncoder();
+    // `get`, `post` and `post_json`: the body of a success, or a failure.
+    const bodyOf = async (fname, method, url, headers, body, secs) => {
+      const r = await ask(method, url, headers, body, secs);
+      if (r.failed) return r.failed;
+      if (r.status >= 400) return netErr(`http status: ${r.status}`);
+      return textOr(r.body, '##Network', fname);
+    };
     exports.set('get', { type: 'func', name: 'get', native: true, call: args => {
       const url = strOf(args[0]);
       if (url === null) throw new ZyError('net::get: expected String url');
-      return request(url, parseHeaders(args[1], 'net::get'), null, null, parseLimit(args[2], 'net::get'));
+      return bodyOf('net::get', 'GET', url, parseHeaders(args[1], 'net::get'), null, parseLimit(args[2], 'net::get'));
     }});
-    exports.set('post', { type: 'func', name: 'post', native: true, call: args => {
-      const url = strOf(args[0]), body = strOf(args[1]);
-      if (url === null || body === null) throw new ZyError('net::post: expected (String, String)');
-      return request(url, parseHeaders(args[2], 'net::post'), 'text/plain', body, parseLimit(args[3], 'net::post'));
-    }});
-    exports.set('post_json', { type: 'func', name: 'post_json', native: true, call: args => {
-      const url = strOf(args[0]), body = strOf(args[1]);
-      if (url === null || body === null) throw new ZyError('net::post_json: expected (String, String)');
-      return request(url, parseHeaders(args[2], 'net::post_json'), 'application/json', body, parseLimit(args[3], 'net::post_json'));
-    }});
+    for (const [name, kind] of [['post', 'text/plain'], ['post_json', 'application/json']]) {
+      const fname = `net::${name}`;
+      exports.set(name, { type: 'func', name, native: true, call: args => {
+        const url = strOf(args[0]), body = strOf(args[1]);
+        if (url === null || body === null) throw new ZyError(`${fname}: expected (String, String)`);
+        const headers = withType(parseHeaders(args[2], fname), kind);
+        return bodyOf(fname, 'POST', url, headers, utf8.encode(body), parseLimit(args[3], fname));
+      }});
+    }
+    // `request(method, url[, headers[, body[, seconds]]])` and the same with
+    // bytes both ways (D-05, D-24): any answer, with its status and headers.
+    for (const name of ['request', 'request_bytes']) {
+      const fname = `net::${name}`, bytes = name === 'request_bytes';
+      exports.set(name, { type: 'func', name, native: true, call: async args => {
+        const method = strOf(args[0]), url = strOf(args[1]);
+        if (method === null || url === null)
+          throw new ZyError(`${fname}: expected (String method, String url [, headers [, body [, seconds]]])`);
+        if (!/^[A-Z]+$/.test(method))
+          throw new ZyError(`${fname}: '${method}' is not a method: they are written in capitals, as GET`);
+        const headers = parseHeaders(args[2], fname);
+        const given = args[3] == null ? '' : strOf(args[3]);
+        if (given === null) throw new ZyError(`${fname}: expected a String as the body`);
+        const body = bytes ? bytesFrom(given, fname) : utf8.encode(given);
+        const secs = parseLimit(args[4], fname);
+        const bodiless = method === 'GET' || method === 'HEAD';
+        if (bodiless && body.length > 0) throw new ZyError(`${fname}: a ${method} has no body`);
+        const kind = bytes ? 'application/octet-stream' : 'text/plain';
+        const r = await ask(method, url, body.length === 0 ? headers : withType(headers, kind), bodiless ? null : body, secs);
+        if (r.failed) return r.failed;
+        // One that came twice is joined with `, `, as in Rust; `Headers` gives
+        // each cookie on its own.
+        const all = new Map();
+        for (const [k, v] of r.headers) all.set(k, all.has(k) ? `${all.get(k)}, ${v}` : v);
+        const names = [...all.keys()].sort();
+        return dict([
+          ['status', mkInt(r.status)],
+          ['headers', dict(names.map(k => [k, mkStr(all.get(k))]))],
+          ['body', bytes ? mkStr(textOf(r.body)) : textOr(r.body, '##IO', fname)],
+        ]);
+      }});
+    }
     exports.set('timeout', { type: 'func', name: 'timeout', native: true, call: args => {
       const limit = limitOf(args[0], 'net::timeout');
       const before = ZyNet.limit ?? mkInt(0);
@@ -8955,10 +9010,8 @@ export function buildStdlibModule(name, vfs = null) {
     exports.set('head', { type: 'func', name: 'head', native: true, call: async args => {
       const url = strOf(args[0]);
       if (url === null) throw new ZyError('net::head: expected String url');
-      const lim = limited(parseLimit(args[1], 'net::head'));
-      try { return mkBool((await fetch(url, { method: 'HEAD', signal: lim.signal })).ok); }
-      catch { return mkBool(false); }
-      finally { lim.done(); }
+      const r = await ask('HEAD', url, [], null, parseLimit(args[1], 'net::head'));
+      return mkBool(!r.failed && r.status < 400);
     }});
     return { type: 'module', exports };
   }

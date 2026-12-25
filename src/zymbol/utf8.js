@@ -15,7 +15,7 @@ const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder('utf-8');
 
 /** A run of bytes as a text of bytes, one Char 0x00–0xFF each. */
-function textOf(bytes) {
+export function textOf(bytes) {
   let out = '';
   for (let i = 0; i < bytes.length; i += 8192) {
     out += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
@@ -60,16 +60,10 @@ export function validUpTo(b) {
  * `##IO`) — `valid` of them were.
  */
 export function fromUtf8(s) {
-  const b = new Uint8Array(s.length);
-  let n = 0;
-  for (const c of s) {
-    const cp = c.codePointAt(0);
-    if (cp > 0xFF) return { notAByte: c };
-    b[n++] = cp;
-  }
-  const bytes = b.subarray(0, n);
+  const { bytes, notAByte: c } = textBytes(s);
+  if (c !== undefined) return { notAByte: c };
   const valid = validUpTo(bytes);
-  if (valid < n) return { valid };
+  if (valid < bytes.length) return { valid };
   return { text: DECODER.decode(bytes) };
 }
 
@@ -82,4 +76,14 @@ export function notAByte(c) {
 /** The words of the soft `##IO` (Rust's `not_utf8`). */
 export function notUtf8(valid) {
   return `text::from_utf8: not UTF-8 after ${valid} valid bytes`;
+}
+
+/** The way back of `textOf`: `{ bytes }`, or `{ notAByte: c }` for the first Char that is none. */
+export function textBytes(text) {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0xFF) return { notAByte: String.fromCodePoint(text.codePointAt(i)) };
+    bytes[i] = text.charCodeAt(i);
+  }
+  return { bytes };
 }

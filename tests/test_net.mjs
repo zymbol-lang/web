@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: AGPL-3.0-only
-// A time limit on a `std/net` request in the browser engine (src/zymbol/zymbol.js).
+// `std/net` in the browser engines: the time limit of a request, and `net::request`.
 //
 //   node tests/test_net.mjs
 //
@@ -89,6 +89,66 @@ for (const v of ['-1', '"5"', '#1']) {
 }
 r = await run(`<# std/net => net\n>> net::timeout(-2) ¶\n`);
 check('timeout(-2) is refused', r.failed && r.out.includes('net::timeout: the time limit must be a number of seconds, 0 or more'), r.out);
+
+// net::request, and what net::get says of a failure: the same program and the
+// same answers as `zymbol-cli/tests/cli_net_request.rs`, in both engines.
+const { runZymbolVM } = await import('../src/zymbol/zymbol_vm.js');
+async function runVm(src) {
+  let out = '';
+  const r = await runZymbolVM(src, async () => null, s => { out += s; }, null, 'test.zy');
+  return { out: out.trim(), failed: !!(r && r.failed) };
+}
+const all = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+const answers = http.createServer((req, res) => {
+  const came = [];
+  req.on('data', d => came.push(d));
+  req.on('end', () => {
+    const two = { 'X-Two': ['a', 'b'] };
+    if (req.url === '/bin') res.writeHead(200, two).end(all);
+    else if (req.url === '/big') res.writeHead(200, two).end('a'.repeat(12000000));
+    else if (req.url === '/no') res.writeHead(404, two).end('no está');
+    else if (req.url === '/go') res.writeHead(302, { Location: '/no' }).end();
+    else res.writeHead(200, two).end(Buffer.concat(
+      [Buffer.from(`${req.method} ${req.url} ${req.headers['content-type'] ?? 'none'} `), ...came]));
+  });
+});
+const answersPort = await listen(answers);
+const u = `u = "http://127.0.0.1:${answersPort}"\n`;
+for (const [engine, go] of [['zymbol.js', run], ['zymbol_vm.js', runVm]]) {
+  section(`net::request in ${engine}`);
+  r = await go(`<# std/net => net\n${u}show(r) { >> r.status " " r.headers["x-two"] " [" r.body "]" ¶ }
+show(net::request("GET", "{u}/a"))
+show(net::request("PUT", "{u}/a", [], "ñ"))
+show(net::request("PATCH", "{u}/a", [("content-type", "application/json")], "1", 5))
+show(net::request("DELETE", "{u}/a"))
+show(net::request("HEAD", "{u}/a"))
+show(net::request("GET", "{u}/no"))
+show(net::request("GET", "{u}/go"))
+show(net::request("GET", "{u}/bin"))
+`);
+  check('any answer is an answer', r.out === [
+    '200 a, b [GET /a none ]', '200 a, b [PUT /a text/plain ñ]', '200 a, b [PATCH /a application/json 1]',
+    '200 a, b [DELETE /a none ]', '200 a, b []', '404 a, b [no está]', '404 a, b [no está]',
+    '200 a, b [##IO(net::request: the body is not UTF-8 after 128 valid bytes)]'].join('\n'), r.out);
+  r = await go(`<# std/net => net\n${u}all = net::request_bytes("GET", "{u}/bin").body
+>> all$# " " (all[1] == '\\0') " " (all[256] == 'ÿ') ¶
+r = net::request_bytes("POST", "{u}/b", [], "Aÿ")
+>> r.body ¶
+`);
+  check('bytes go and come as they are', r.out === '256 #1 #1\nPOST /b application/octet-stream Aÿ', r.out);
+  r = await go(`<# std/net => net\n${u}>> net::get("{u}/no") ¶
+>> net::get("{u}/bin") ¶
+>> net::get("{u}/big")$# ¶
+>> net::head("{u}/no") net::head("{u}/a") ¶
+>> net::post("{u}/p", "ñ") ¶
+>> net::post_json("{u}/p", "1") ¶
+>> net::request("GET", "http://127.0.0.1:1/")$! ¶
+`);
+  check('get gives a body or a failure', r.out === ['##Network(http status: 404)',
+    '##Network(net::get: the body is not UTF-8 after 128 valid bytes)', '12000000', '#0#1',
+    'POST /p text/plain ñ', 'POST /p application/json 1', '#1'].join('\n'), r.out);
+}
+answers.close();
 
 for (const s of held) s.destroy();
 mute.close();

@@ -28,7 +28,7 @@ const IDS = new Map([
   [307, ['std/io', 'read_bytes']], [308, ['std/io', 'write_bytes']],
   [309, ['std/io', 'read_lines']], [310, ['std/io', 'read_bytes_at']],
   [400, ['std/net', 'get']], [401, ['std/net', 'post']], [402, ['std/net', 'post_json']], [403, ['std/net', 'head']],
-  [404, ['std/net', 'timeout']],
+  [404, ['std/net', 'timeout']], [405, ['std/net', 'request']], [406, ['std/net', 'request_bytes']],
   [600, ['std/term', 'width']], [601, ['std/term', 'pad_left']], [602, ['std/term', 'pad_right']],
   [603, ['std/term', 'center']], [604, ['std/term', 'truncate']],
   [700, ['std/time', 'now']], [701, ['std/time', 'today']], [702, ['std/time', 'parts']], [703, ['std/time', 'of']],
