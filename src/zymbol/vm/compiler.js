@@ -110,6 +110,8 @@ class FunctionCtx {
     this.instructions = [];
     this.loopStack = [];
     this.tryStack = [];
+    /** `:>` copies emitted while something is leaving: `{ at, ends }` (D-10; Rust says why). */
+    this.exitCopies = [];
     this.name = name;
     /** Hot variables (x° and °x): persist across block scopes. */
     this.hotVars = new Set();
@@ -1395,6 +1397,7 @@ export class Compiler {
   compileBreak(b, ctx) {
     if (ctx.loopStack.length === 0) throw err('BreakOutsideLoop');
     const target = Compiler.loopTarget(ctx, b.label, 'break');
+    if (this.endExitCopy(ctx, target)) return;
     this.emitTryExits(ctx, ctx.loopStack[target].tryDepth);
     const pos = ctx.emitJumpPlaceholder();
     ctx.loopStack[target].breakPatches.push(pos);
@@ -1403,9 +1406,19 @@ export class Compiler {
   compileContinue(c, ctx) {
     if (ctx.loopStack.length === 0) throw err('ContinueOutsideLoop');
     const target = Compiler.loopTarget(ctx, c.label, 'continue');
+    if (this.endExitCopy(ctx, target)) return;
     this.emitTryExits(ctx, ctx.loopStack[target].tryDepth);
     const pos = ctx.emitJumpPlaceholder();
     ctx.loopStack[target].continuePatches.push(pos);
+  }
+
+  /** `end_exit_copy`: a jump out of a `:>` that something is already leaving through ends that copy. */
+  endExitCopy(ctx, target) {
+    const copy = ctx.exitCopies[ctx.exitCopies.length - 1];
+    if (!copy || ctx.loopStack[target].tryDepth > copy.at) return false;
+    this.emitTryExits(ctx, copy.at + 1);
+    copy.ends.push(ctx.emitJumpPlaceholder());
+    return true;
   }
 
   /** The innermost loop with the label, or the innermost one. */
@@ -2936,7 +2949,10 @@ export class Compiler {
         if (t.finally) {
           ctx.tryStack = saved.slice(0, k).map(x => x.clone());
           ctx.tryStack.push(new TryCtx(TryRegion.Finally, t.save, t.guard, t.finally));
-          this.compileBlock(t.finally, ctx);
+          const copy = { at: k, ends: [] };
+          ctx.exitCopies.push(copy);
+          try { this.compileBlock(t.finally, ctx); } finally { ctx.exitCopies.pop(); }
+          for (const pos of copy.ends) ctx.patchJump(pos, ctx.currentLabel());
         }
       }
     } finally {

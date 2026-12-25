@@ -222,7 +222,7 @@ import * as bitsRules from './bits.js';
 import { skeleton } from './skeleton.js';
 // `#^` written as Rust writes it: an exact tie rounds to even, and `{:.0e}`
 // has no point (BUG-VMJS-001). zymbol_vm.js's port, shared rather than copied.
-import { fmtScientific, roundWritten } from './vm/format.js';
+import { fmtScientific, fmtThousands, roundWritten, truncWritten } from './vm/format.js';
 
 // ─── Unicode digit blocks (mirrors DIGIT_BLOCKS in zymbol-lexer) ─────────────
 const DIGIT_BLOCKS = [
@@ -10185,7 +10185,13 @@ export class Interpreter {
       }
       throw err;
     }
-    if (stmt.finallyBody) await this.execBlock(stmt.finallyBody, new Env(env));
+    if (stmt.finallyBody) {
+      // With nothing leaving, an `@!` or an `@>` written in the `:>` counts; with
+      // a return or a jump on its way, that one goes on (D-10, GLB-164).
+      const own = await this.execBlock(stmt.finallyBody, new Env(env));
+      const leaving = result instanceof ZyReturn || result instanceof ZyBreak || result instanceof ZyContinue;
+      if (!leaving && (own instanceof ZyBreak || own instanceof ZyContinue)) return own;
+    }
     return result;
   }
 
@@ -11155,29 +11161,19 @@ export class Interpreter {
           }
           case 'round':       return mkFloat(roundWritten(toNum(val, 'round'), expr.prec));
           case 'trunc': {
-            const n = toNum(val, 'trunc');
-            const f = Math.pow(10, expr.prec);
-            return mkFloat(Math.trunc(n * f) / f);
+            return mkFloat(truncWritten(toNum(val, 'trunc'), expr.prec));
           }
           // `#,` and `#^` write their digits in the ACTIVE numeral script, as
           // `>>` and the precision operators do. They did not: the text came
-          // from `toLocaleString`/`fmtSci`, which write ASCII, so under `#०९#`
+          // from functions that write ASCII, so under `#०९#`
           // a program printed `१२३४५६७.८९` with `>>` and `1,234,567.89` one line
           // later with `#,` — two spellings of the digits in one output, and
           // the same in all three engines, so no consensus run could see it.
           //
           // Only the digits map; the separators pass through.
-          case 'comma':       return mkStr(mapNumeralNumber(toNum(val).toLocaleString('en-US'), this.numeralMode));
-          case 'comma_round': {
-            const n = roundWritten(toNum(val), expr.prec);
-            return mkStr(mapNumeralNumber(n.toLocaleString('en-US', { minimumFractionDigits: expr.prec, maximumFractionDigits: expr.prec }), this.numeralMode));
-          }
-          case 'comma_trunc': {
-            const raw = toNum(val);
-            const f = Math.pow(10, expr.prec);
-            const n = Math.trunc(raw * f) / f;
-            return mkStr(mapNumeralNumber(n.toLocaleString('en-US', { minimumFractionDigits: expr.prec, maximumFractionDigits: expr.prec }), this.numeralMode));
-          }
+          case 'comma':       return mkStr(mapNumeralNumber(fmtThousands(toNum(val), 0, 0), this.numeralMode));
+          case 'comma_round': return mkStr(mapNumeralNumber(fmtThousands(toNum(val), 1, expr.prec), this.numeralMode));
+          case 'comma_trunc': return mkStr(mapNumeralNumber(fmtThousands(toNum(val), 2, expr.prec), this.numeralMode));
           case 'sci':       return mkStr(mapNumeralNumber(fmtScientific(toNum(val), 0, 0), this.numeralMode));
           case 'sci_round': return mkStr(mapNumeralNumber(fmtScientific(toNum(val), 1, expr.prec), this.numeralMode));
           case 'sci_trunc': return mkStr(mapNumeralNumber(fmtScientific(toNum(val), 2, expr.prec), this.numeralMode));

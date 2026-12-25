@@ -74,7 +74,7 @@ cuando se formatea.
 **CORREGIDO (2026-12-17, v0.0.12).** zyjs formatea `#^`, `#^.N` y `#^!N` con la
 misma función que zymbol_vm.js, `fmtScientific` de `src/zymbol/vm/format.js`, en
 lugar de una copia propia: aritmética decimal exacta, empate al par, y `{:.0e}` sin
-punto. En el corpus: `casts/sci_ties_round_to_even.zy`, con la línea de arriba y sus
+punto. En el corpus: `casts/sci_ties_round_away.zy` (hasta la v0.0.13 `sci_ties_round_to_even.zy`: D-09 cambió la regla), con la línea de arriba y sus
 bordes (cero, `1e300`, negativos, truncado); con el zyjs anterior, diverge.
 
 ## BUG-VMJS-002

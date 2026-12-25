@@ -25,7 +25,7 @@ import {
 } from './values.js';
 import { asciiDigits, asciiNumber } from './digits.js';
 import { baseString, parseBaseText, parsePrefixed, isCharCode } from '../bases.js';
-import { powi, roundHalfAway, roundWritten, fmtThousands, fmtScientific } from './format.js';
+import { roundHalfAway, roundWritten, truncWritten, fmtThousands, fmtScientific } from './format.js';
 import { makeStdlib, BRIDGED } from './stdlib.js';
 import { caretOf, CARET_RANGE, CARET_SHAPE, CARET_OUTSIDE } from '../screen.js';
 
@@ -1893,9 +1893,7 @@ export class Machine {
               f = parseF64(asciiDigits(v.trim()));
               if (f === null) throw parseMsg(`cannot convert string '${v}' to number for ${round ? 'rounding' : 'truncation'}`);
             } else throw typeMsg(`${round ? 'round' : 'truncate'} expressions only work with numbers or numeric strings, got ${typeLabel(v)}`);
-            if (round) { put(R, base + ins.a, new ZFloat(roundWritten(f, ins.c))); break; }
-            const m = powi(10, ins.c);
-            put(R, base + ins.a, new ZFloat(Math.trunc(f * m) / m)); break;
+            put(R, base + ins.a, new ZFloat((round ? roundWritten : truncWritten)(f, ins.c))); break;
           }
           case 140: case 141: case 142: case 143: { // FmtThousandsDyn FmtScientificDyn RoundFloatDyn TruncFloatDyn
             const n = precisionFrom(R[base + (ins.op <= 141 ? ins.d : ins.c)]);
@@ -1903,8 +1901,7 @@ export class Machine {
             let r;
             if (ins.op === 140) r = mapNumeralNumber(fmtThousands(f, ins.c, n), this.mode);
             else if (ins.op === 141) r = mapNumeralNumber(fmtScientific(f, ins.c, n), this.mode);
-            else if (ins.op === 142) r = new ZFloat(roundWritten(f, n));
-            else { const m = powi(10, n); r = new ZFloat(Math.trunc(f * m) / m); }
+            else r = new ZFloat((ins.op === 142 ? roundWritten : truncWritten)(f, n));
             put(R, base + ins.a, r); break;
           }
           case 155: { // Sleep

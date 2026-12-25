@@ -28,33 +28,56 @@ export function powi(a, b) {
 export const roundHalfAway = f => (f < 0 ? -Math.round(-f) : Math.round(f));
 
 const T40 = 2 ** 40;
+/** `written_digits`: the shortest digits that read back, and the exponent of the first. */
+function writtenDigits(x) {
+  const [mantissa, e] = Math.abs(x).toExponential().split('e');
+  return { digits: mantissa.replace('.', ''), exp: Number(e) };
+}
+
 /**
- * `num::round_written`: `x` to `n` decimals from the digits it is written with,
- * a half going away from zero (D-06). The Rust function says why; both answer
- * the same bits.
+ * `num::decimals_written`: `x` to `n` decimals from the digits it is written
+ * with, rounded with a half going away from zero (D-06) or cut (D-08). The Rust
+ * function says why; both answer the same bits.
  */
-export function roundWritten(x, n) {
+function decimalsWritten(x, n, round) {
   if (!Number.isFinite(x) || x === 0) return x;
   const abs = Math.abs(x), neg = x < 0;
   if (n <= 15) {
     const m = powi(10, n), t = abs * m;
     if (t < T40) {
       const floor = Math.floor(t), frac = t - floor;
-      if (Math.abs(frac - 0.5) > 1e-3) {
-        const r = (frac > 0.5 ? floor + 1 : floor) / m;
+      if (round ? Math.abs(frac - 0.5) > 1e-3 : frac > 1e-3 && frac < 1 - 1e-3) {
+        const r = (round && frac > 0.5 ? floor + 1 : floor) / m;
         return neg ? -r : r;
       }
     }
   }
-  const [mantissa, e] = abs.toExponential().split('e');
-  const digits = mantissa.replace('.', '');
-  const keep = Number(e) + 1 + n;
+  const { digits, exp } = writtenDigits(x);
+  const keep = exp + 1 + n;
   if (keep >= digits.length) return x;
   if (keep < 0) return neg ? -0 : 0;
   let kept = BigInt('0' + digits.slice(0, keep));
-  if (digits[keep] >= '5') kept += 1n;
+  if (round && digits[keep] >= '5') kept += 1n;
   const r = Number(`${kept}e-${n}`);
   return neg ? -r : r;
+}
+export const roundWritten = (x, n) => decimalsWritten(x, n, true);
+export const truncWritten = (x, n) => decimalsWritten(x, n, false);
+
+/** `num::sci_written`: `#^.N` and `#^!N`, by the same two rules (D-08, D-09). */
+function sciWritten(x, n, round) {
+  if (!Number.isFinite(x)) return rustExpShortest(x);
+  let { digits, exp } = x === 0 ? { digits: '0', exp: 0 } : writtenDigits(x);
+  if (digits.length > n + 1) {
+    const up = round && digits[n + 1] >= '5';
+    digits = digits.slice(0, n + 1);
+    if (up) {
+      digits = (BigInt(digits) + 1n).toString();
+      if (digits.length > n + 1) { digits = digits.slice(0, n + 1); exp++; }
+    }
+  }
+  digits = digits.padEnd(n + 1, '0');
+  return `${x < 0 ? '-' : ''}${digits[0]}${n > 0 ? '.' + digits.slice(1) : ''}e${exp}`;
 }
 
 /** The exact value of a finite double as `digits × 10^exp10`, digits without leading zeros. */
@@ -108,25 +131,6 @@ export function rustFixed(x, n) {
   return `${sign}${padded.slice(0, -n)}.${padded.slice(-n)}`;
 }
 
-/** `format!("{:.N e}", x)`: N digits after the point, exponent without a `+`. */
-export function rustExpPrec(x, n) {
-  if (Number.isNaN(x)) return 'NaN';
-  if (x === Infinity) return 'inf';
-  if (x === -Infinity) return '-inf';
-  const sign = isNeg(x) ? '-' : '';
-  if (x === 0) return `${sign}0${n > 0 ? '.' + '0'.repeat(n) : ''}e0`;
-  const { digits, exp10 } = exactDecimal(Math.abs(x));
-  let sciE = digits.length - 1 + exp10;
-  let mant;
-  if (digits.length <= n + 1) mant = digits + '0'.repeat(n + 1 - digits.length);
-  else {
-    const r = roundDigits(digits.slice(0, n + 1), digits.slice(n + 1));
-    mant = r.digits;
-    if (r.carry) { mant = mant.slice(0, n + 1); sciE++; }
-  }
-  return `${sign}${mant[0]}${n > 0 ? '.' + mant.slice(1) : ''}e${sciE}`;
-}
-
 /** `format!("{:e}", x)`: the shortest digits that read back, exponent without a `+`. */
 export function rustExpShortest(x) {
   if (Number.isNaN(x)) return 'NaN';
@@ -136,40 +140,30 @@ export function rustExpShortest(x) {
   return x.toExponential().replace('e+', 'e');
 }
 
-/** `fmt_comma_int`. */
-function commaInt(n) {
-  const digits = (n < 0n ? -n : n).toString();
+/** `fmt_comma_digits`. */
+function commaDigits(digits) {
   let out = '';
   for (let i = 0; i < digits.length; i++) {
     if (i > 0 && (digits.length - i) % 3 === 0) out += ',';
     out += digits[i];
   }
-  return (n < 0n ? '-' : '') + out;
-}
-
-const I64_MAX = 9223372036854775807n;
-/** `f.floor() as i64`: Rust's saturating cast, NaN to 0. */
-function floorToI64(f) {
-  if (Number.isNaN(f)) return 0n;
-  if (f >= 9223372036854775807) return I64_MAX;
-  if (f <= -9223372036854775808) return -I64_MAX - 1n;
-  return BigInt(Math.floor(f));
+  return out;
 }
 
 /** `vm_fmt_thousands`: kind 0 none, 1 round, 2 truncate, to `n` decimals. */
 export function fmtThousands(num, kind, n) {
   if (kind === 1) num = roundWritten(num, n);
-  else if (kind === 2) { const m = powi(10, n); num = Math.trunc(num * m) / m; }
+  else if (kind === 2) num = truncWritten(num, n);
   const neg = num < 0;
   const abs = Math.abs(num);
-  const intPart = floorToI64(abs);
-  let s = commaInt(intPart);
+  const intPart = Math.floor(abs);
+  let s = commaDigits(floatText(intPart));
   if (kind === 0) {
     const full = floatText(abs);
     const dot = full.indexOf('.');
     if (dot >= 0) s += full.slice(dot);
   } else if (n > 0) {
-    const fs = rustFixed(abs - Number(intPart), n);
+    const fs = rustFixed(abs - intPart, n);
     const dot = fs.indexOf('.');
     if (dot >= 0) s += fs.slice(dot);
   }
@@ -179,12 +173,5 @@ export function fmtThousands(num, kind, n) {
 /** `vm_fmt_scientific`. */
 export function fmtScientific(num, kind, n) {
   if (kind === 0) return rustExpShortest(num);
-  if (kind === 1) return rustExpPrec(num, n);
-  if (num === 0) return n === 0 ? '0e0' : rustExpPrec(0, n);
-  const exp = Math.floor(Math.log10(Math.abs(num)));
-  const mantissa = num / powi(10, exp);
-  const m = powi(10, n);
-  const truncated = Math.trunc(mantissa * m) / m;
-  if (n === 0) return `${Math.trunc(truncated)}e${exp}`;
-  return `${rustFixed(truncated, n)}e${exp}`;
+  return sciWritten(num, n, kind === 1);
 }
