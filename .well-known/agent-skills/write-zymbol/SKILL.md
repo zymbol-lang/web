@@ -46,7 +46,7 @@ behaves wrong.
     and both are required: `bump(b<~)` is called as `bump(y<~)`, never `bump(y)`.
 11. **The last name of a destructuring pattern absorbs the remainder.** `(a, b, c) = (1,2,3,4,5)`
     leaves `c` holding `(3,4,5)`, and `[…]` accepts only an array while `(…)` accepts only a
-    tuple. An `Int` is a safe integer, ±(2⁵³−1): leaving that range is a `##Range` error.
+    tuple. An `Int` is a 64-bit integer, ±(2⁶³−1): leaving that range is a `##Range` error.
 
 ## Variables, output, strings
 

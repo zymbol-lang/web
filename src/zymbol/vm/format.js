@@ -30,6 +30,10 @@ export const roundHalfAway = f => (f < 0 ? -Math.round(-f) : Math.round(f));
 const T40 = 2 ** 40;
 /** `written_digits`: the shortest digits that read back, and the exponent of the first. */
 function writtenDigits(x) {
+  if (typeof x === 'bigint') {
+    const all = String(x < 0n ? -x : x);
+    return { digits: all.replace(/0+$/, ''), exp: all.length - 1 };
+  }
   const [mantissa, e] = Math.abs(x).toExponential().split('e');
   return { digits: mantissa.replace('.', ''), exp: Number(e) };
 }
@@ -66,7 +70,7 @@ export const truncWritten = (x, n) => decimalsWritten(x, n, false);
 
 /** `num::sci_written`: `#^.N` and `#^!N`, by the same two rules (D-08, D-09). */
 function sciWritten(x, n, round) {
-  if (!Number.isFinite(x)) return rustExpShortest(x);
+  if (typeof x === 'number' && !Number.isFinite(x)) return rustExpShortest(x);
   let { digits, exp } = x === 0 ? { digits: '0', exp: 0 } : writtenDigits(x);
   if (digits.length > n + 1) {
     const up = round && digits[n + 1] >= '5';
@@ -78,6 +82,19 @@ function sciWritten(x, n, round) {
   }
   digits = digits.padEnd(n + 1, '0');
   return `${x < 0 ? '-' : ''}${digits[0]}${n > 0 ? '.' + digits.slice(1) : ''}e${exp}`;
+}
+
+/**
+ * A Float in a JSON text, as serde_json writes it: `1.0`, never `1`, which
+ * would read back as an Int; an exponent from 1e16 up and below 1e-5.
+ */
+export function jsonFloat(f) {
+  if (!Number.isFinite(f)) return 'null';
+  if (f === 0) return isNeg(f) ? '-0.0' : '0.0';
+  const { digits, exp } = writtenDigits(f);
+  if (exp >= -5 && exp < 16) { const s = floatText(f); return s.includes('.') ? s : s + '.0'; }
+  const m = digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits;
+  return `${f < 0 ? '-' : ''}${m}e${exp < 0 ? '-' : '+'}${Math.abs(exp)}`;
 }
 
 /** The exact value of a finite double as `digits × 10^exp10`, digits without leading zeros. */
@@ -150,8 +167,15 @@ function commaDigits(digits) {
   return out;
 }
 
-/** `vm_fmt_thousands`: kind 0 none, 1 round, 2 truncate, to `n` decimals. */
+/**
+ * `vm_fmt_thousands`: kind 0 none, 1 round, 2 truncate, to `n` decimals. An Int
+ * past 2⁵³ comes as a BigInt (int64.js) and is written by its own digits.
+ */
 export function fmtThousands(num, kind, n) {
+  if (typeof num === 'bigint') {
+    const s = commaDigits(String(num < 0n ? -num : num)) + (kind !== 0 && n > 0 ? '.' + '0'.repeat(n) : '');
+    return num < 0n ? '-' + s : s;
+  }
   if (kind === 1) num = roundWritten(num, n);
   else if (kind === 2) num = truncWritten(num, n);
   const neg = num < 0;
@@ -172,6 +196,10 @@ export function fmtThousands(num, kind, n) {
 
 /** `vm_fmt_scientific`. */
 export function fmtScientific(num, kind, n) {
+  if (typeof num === 'bigint' && kind === 0) {
+    const { digits, exp } = writtenDigits(num);
+    return `${num < 0n ? '-' : ''}${digits[0]}${digits.length > 1 ? '.' + digits.slice(1) : ''}e${exp}`;
+  }
   if (kind === 0) return rustExpShortest(num);
   return sciWritten(num, n, kind === 1);
 }

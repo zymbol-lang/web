@@ -222,9 +222,13 @@ import * as bitsRules from './bits.js';
 import { skeleton } from './skeleton.js';
 // `#^` written as Rust writes it: an exact tie rounds to even, and `{:.0e}`
 // has no point (BUG-VMJS-001). zymbol_vm.js's port, shared rather than copied.
-import { fmtScientific, fmtThousands, roundWritten, truncWritten } from './vm/format.js';
+import { fmtScientific, fmtThousands, jsonFloat, roundHalfAway, roundWritten, truncWritten } from './vm/format.js';
+import { parseF64 } from './vm/values.js';
 // `/!` and what it refuses, one rule for both engines.
-import { intDiv, intDivRefusal } from './intdiv.js';
+import {
+  addInt, subInt, mulInt, negInt, absInt, intDiv, intDivRefusal, remInt, powInt, divInt, fit, intFromFloat, readInt,
+  offsetOf, parseJson,
+} from './int64.js';
 
 // ─── Unicode digit blocks (mirrors DIGIT_BLOCKS in zymbol-lexer) ─────────────
 const DIGIT_BLOCKS = [
@@ -367,7 +371,7 @@ function mapNumeralNumber(s, blockBase) {
   }).join('');
 }
 
-function numeralInt(n, base)   { return mapNumeralNumber(String(Math.trunc(n)), base); }
+function numeralInt(n, base)   { return mapNumeralNumber(String(n), base); }
 // A float as Zymbol spells it, which is not how JavaScript spells it.
 //
 // Three separate disagreements with the other engines lived in `String(f)`:
@@ -1210,7 +1214,6 @@ export class Lexer {
         toks.push({ type: 'CHAR', value: this.codePointChar(dec, 10, 'decimal'), line: this.tokLine, col: this.tokCol }); return;
       }
     }
-    let value = 0;
     // The digits as ASCII, whatever script they were written in: a float is
     // parsed from the literal rather than assembled from its parts, because
     // `3 + 14159265/100000000` is 3.1415926499999998 while the literal
@@ -1227,7 +1230,6 @@ export class Lexer {
       if (intText === '') activeBlock = digitBlockBase(this.ch());
       // One literal, one script: `1٢` used to read as 12 (ZYJS-020).
       else if (digitBlockBase(this.ch()) !== activeBlock) throw MIXED_SCRIPTS();
-      value = value * 10 + dv;
       intText += String(dv);
       this.consume();
     }
@@ -1254,16 +1256,17 @@ export class Lexer {
       // branch, and `e10` was then lexed as an identifier — "undefined variable 'e10'".
       const sci = this.readExponentSuffix(intText);
       if (sci) {
-        toks.push({ type: 'FLOAT', value: parseFloat(value + sci), line: this.tokLine, col: this.tokCol });
+        toks.push({ type: 'FLOAT', value: parseFloat(intText + sci), line: this.tokLine, col: this.tokCol });
         return;
       }
-      if (!inIntRange(value))
+      const value = readInt(intText);
+      if (value === null)
         // The guidance is a `= help:` line, not a parenthesis inside the
         // message. The `=` is not decoration: it is what separates the guidance
         // from the message, and everything downstream — the harness, the
         // playground, `zyq` — reads that grafía.
         throw new ZyStaticError(
-          `integer literal out of range: '${value}'`,
+          `integer literal out of range: '${intText}'`,
           this.at(),
           ZY_INT_RANGE_HELP);
       toks.push({ type: 'NUM', value, line: this.tokLine, col: this.tokCol });
@@ -7861,32 +7864,24 @@ export class Checker {
 
 // ─── The integer range (mirrors zymbol-common/src/num.rs) ────────────────────
 //
-// A Zymbol integer is a *safe* integer: +-(2^53 - 1), the widest range all four
-// engines hold exactly. It is the range this engine could always represent and
-// the other three could not stay inside of -- `10 ^ 20` printed a correct-looking
-// 100000000000000000000 here (exact only because 10^20 = 2^20 * 5^20), wrapped
-// to two different values in the Rust and OCaml engines, and raised in a fourth.
-// Now every engine raises, and this one has to check what it used to assume:
-// past 2^53 a Number silently rounds, so `9007199254740993` printed ...992.
-const ZY_INT_MAX = 9007199254740991;
-const ZY_INT_MIN = -9007199254740991;
-// Spelled out rather than built from the two constants above, because that is
-// how `zymbol_common::num::ZY_INT_RANGE_HELP` spells it, and the diagnostic
-// inventory compares the engines' prose: `from § to §` and `from -9007…` are
+// A Zymbol integer is +-(2^63 - 1) since v0.0.13 (D-03): `v` is a Number while
+// it is a safe integer and a BigInt outside. int64.js has the rule and the
+// arithmetic, shared with the VM; nothing here adds two Ints with `+`.
+//
+// Spelled out rather than built from the bound, because that is how
+// `zymbol_common::num::ZY_INT_RANGE_HELP` spells it, and the diagnostic
+// inventory compares the engines' prose: `from § to §` and `from -9223…` are
 // two different messages however identically they print.
-const ZY_INT_RANGE_HELP = 'integers range from -9007199254740991 to 9007199254740991 (±2⁵³−1)';
-const inIntRange = v => Number.isSafeInteger(v);
+const ZY_INT_RANGE_HELP = 'integers range from -9223372036854775807 to 9223372036854775807 (±(2⁶³−1))';
 
 // An integer result, or the overflow every engine words identically.
-// Number arithmetic never wraps -- it rounds -- so a true result past 2^53 is
-// always a Number past 2^53, and this check cannot be fooled by a partial
-// product landing back in range the way a fixed-width accumulator can.
 const intResult = (v, a, op, b) => {
-  if (!inIntRange(v)) throw new ZyRuntimeError(`integer overflow: ${a} ${op} ${b}`, '##Range');
+  if (v === null) throw new ZyRuntimeError(`integer overflow: ${a} ${op} ${b}`, '##Range');
   return mkInt(v);
 };
 
-const mkInt   = v => ({ type: 'int',   v: Math.trunc(v) });
+// `v` is in the form int64.js gives an Int of its size.
+const mkInt   = v => ({ type: 'int',   v: typeof v === 'number' ? Math.trunc(v) : v });
 const mkFloat = v => ({ type: 'float', v });
 const mkBool  = v => ({ type: 'bool',  v: !!v });
 const mkStr   = v => ({ type: 'str',   v: String(v) });
@@ -8024,7 +8019,8 @@ function orderValues(l, r) {
     if (v.type !== 'str') return null;
     const a = asciiDigits(v.v.trim());
     if (!/^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$/.test(a)) return null;
-    return Number(a);
+    // An Int stays one: a double would round it above 2^53 (D-16).
+    return readInt(a) ?? Number(a);
   };
   const isNumV = v => v.type === 'int' || v.type === 'float';
 
@@ -8073,7 +8069,7 @@ function naturalKind(v) {
 }
 function naturalCmp(a, b) {
   if (a.type === 'str' || a.type === 'char') return cmpCodePoint(a.v, b.v);
-  const x = Number(a.v), y = Number(b.v);   // a Bool is #0 < #1
+  const x = a.v, y = b.v;   // a Bool is #0 < #1; a BigInt and a Number compare exactly
   return x < y ? -1 : x > y ? 1 : 0;
 }
 // The first pair with no natural order between them — the first element and the
@@ -8094,10 +8090,10 @@ function parseNumericInput(s) {
   const ascii = asciiDigits(s);
   // Text that spells an integer is judged by the integer rules alone: out of
   // range it stays a String and is *not* retried as a float, which would answer
-  // 9007199254740992 for "9007199254740993".
+  // 9223372036854775808.0 for "9223372036854775809".
   if (/^[+-]?[0-9]+$/.test(ascii)) {
-    const n = Number(ascii);
-    return inIntRange(n) ? mkInt(n) : mkStr(s);
+    const n = readInt(ascii);
+    return n === null ? mkStr(s) : mkInt(n);
   }
   if (/^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$/.test(ascii)) return mkFloat(Number(ascii));
   return mkStr(s);
@@ -8125,8 +8121,8 @@ function validateInput(s, cast) {
       if (!/^[+-]?[0-9]+$/.test(num)) return null;
       const digits = (num.match(/[0-9]/g) ?? []).length;
       if (cast.maxDigits != null && digits > cast.maxDigits) return null;
-      const n = Number(num);
-      if (!inIntRange(n)) return null;   // re-prompt: not an integer this language holds
+      const n = readInt(num);
+      if (n === null) return null;   // re-prompt: not an integer this language holds
       return mkInt(n);
     }
     case 'text': {
@@ -8185,7 +8181,7 @@ function deepUpdateValue(col, indices, newVal, inPlace = false) {
   // by position, and a LEAF — there is nothing inside a character to go into.
   if (col.type === 'str') {
     const cs = [...col.v];
-    const n  = i < 0 ? cs.length + i : i - 1;
+    const n  = offsetOf(i, cs.length);
     if (n < 0 || n >= cs.length)
       throw new ZyError(`string index out of bounds: index ${i} for string of length ${cs.length}`);
     if (indices.length > 1)
@@ -8199,7 +8195,7 @@ function deepUpdateValue(col, indices, newVal, inPlace = false) {
   }
   const len = col.v?.length ?? 0;
   if (i === 0) throw new ZyRuntimeError('index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)', '##Index');
-  const idx = i < 0 ? len + i : i - 1;
+  const idx = offsetOf(i, len);
   // Name the container, as the read path does: one message that always said
   // "collection" made the same overflow read differently depending on whether
   // it was being read or written.
@@ -8287,7 +8283,10 @@ const MS_PER_SECOND = 1000;
 const MS_PER_MINUTE = 60 * MS_PER_SECOND;
 const MS_PER_HOUR   = 60 * MS_PER_MINUTE;
 const MS_PER_DAY    = 24 * MS_PER_HOUR;
+// The furthest instant std/time works with, the years ±287 396 (D-18): not the
+// range of an Int, which is wider since v0.0.13.
 const MAX_SAFE_MS   = 9007199254740991;
+const TIME_OVERFLOW = 'the result leaves the instants of std/time, ±(2^53 − 1) ms';
 
 const floorDiv = (a, b) => Math.floor(a / b);
 const floorMod = (a, b) => a - floorDiv(a, b) * b;
@@ -8366,7 +8365,7 @@ const zoneOrUtc = spec => spec == null ? { kind: 'utc' } : parseZone(spec);
 
 /// The offset a zone means AT AN INSTANT: a zone with daylight saving is two
 /// different offsets in the same year.
-function offsetOf(zone, epochMs) {
+function zoneOffsetAt(zone, epochMs) {
   if (zone.kind === 'utc') return 0;
   if (zone.kind === 'fixed') return zone.minutes;
   const d = new Date(epochMs);
@@ -8391,8 +8390,14 @@ function partsAt(epochMs, offsetMin) {
   };
 }
 
+// An instant the program handed over: an Int can lie outside the ones above.
+function instant(ms) {
+  if (ms > MAX_SAFE_MS || ms < -MAX_SAFE_MS) timeFail(`${ms} is outside the instants of std/time, ±(2^53 − 1) ms`);
+  return ms;
+}
+
 function guardMs(ms) {
-  if (Math.abs(ms) > MAX_SAFE_MS) timeFail('the result leaves the integer range, ±(2^53 − 1)');
+  if (Math.abs(ms) > MAX_SAFE_MS) timeFail(TIME_OVERFLOW);
   return ms;
 }
 
@@ -8418,10 +8423,10 @@ function epochFromCivilIn(year, month, day, hour, minute, second, millisecond, z
   let offset;
   if (zone.kind === 'utc') offset = 0;
   else if (zone.kind === 'fixed') offset = zone.minutes;
-  else offset = offsetOf(zone, epochFromCivil(year, month, day, hour, minute, second, millisecond, 0));
+  else offset = zoneOffsetAt(zone, epochFromCivil(year, month, day, hour, minute, second, millisecond, 0));
   let ms = epochFromCivil(year, month, day, hour, minute, second, millisecond, offset);
   if (zone.kind === 'local') {
-    const corrected = offsetOf(zone, ms);
+    const corrected = zoneOffsetAt(zone, ms);
     if (corrected !== offset)
       ms = epochFromCivil(year, month, day, hour, minute, second, millisecond, corrected);
   }
@@ -8430,8 +8435,10 @@ function epochFromCivilIn(year, month, day, hour, minute, second, millisecond, z
 
 function timeAdd(epochMs, count, unit, zone) {
   const [kind, per] = unit;
+  // No instant is this many units of anything from another.
+  if (count > MAX_SAFE_MS || count < -MAX_SAFE_MS) timeFail(TIME_OVERFLOW);
   if (kind === 'duration') return guardMs(epochMs + count * per);
-  const p = partsAt(epochMs, offsetOf(zone, epochMs));
+  const p = partsAt(epochMs, zoneOffsetAt(zone, epochMs));
   if (kind === 'days') {
     const [year, month, day] = civilFromDays(daysFromCivil(p.year, p.month, p.day) + count * per);
     return epochFromCivilIn(year, month, day, p.hour, p.minute, p.second, p.millisecond, zone);
@@ -8447,9 +8454,9 @@ function timeAdd(epochMs, count, unit, zone) {
 
 function timeDiff(a, b, unit, zone) {
   const [kind, per] = unit;
-  if (kind === 'duration') return truncDiv(a - b, per);
-  const pa = partsAt(a, offsetOf(zone, a));
-  const pb = partsAt(b, offsetOf(zone, b));
+  if (kind === 'duration') return intDiv(subInt(a, b), per);
+  const pa = partsAt(a, zoneOffsetAt(zone, a));
+  const pb = partsAt(b, zoneOffsetAt(zone, b));
   if (kind === 'days')
     return truncDiv(daysFromCivil(pa.year, pa.month, pa.day) - daysFromCivil(pb.year, pb.month, pb.day), per);
   let months = (pa.year - pb.year) * 12 + (pa.month - pb.month);
@@ -8665,7 +8672,7 @@ function typeSymbol(v) {
 // ─── Standard library modules (std/math, std/random, std/json, std/net, std/io, std/term) ─
 
 export function buildStdlibModule(name, vfs = null) {
-  const asF64 = v => v?.type === 'float' ? v.v : v?.type === 'int' ? v.v : null;
+  const asF64 = v => v?.type === 'float' ? v.v : v?.type === 'int' ? Number(v.v) : null;
   const typeErr = (fn, ...badArgs) => {
     // The types in words, joined — as the Rust engines say them since GLB-033.
     const names = (badArgs.length > 0 ? badArgs : [null]).map(typeLabel).join(', ');
@@ -8709,9 +8716,9 @@ export function buildStdlibModule(name, vfs = null) {
     // already followed and the other three engines follow here. `Math.round`
     // breaks ties toward +∞ instead: it answers -2 for -2.5 where Zymbol says
     // -3, and -0 for -0.5 where Zymbol says -1.
-    exports.set('round',   unary('round',   x => (x >= 0 ? Math.floor(x + 0.5) : Math.ceil(x - 0.5))));
+    exports.set('round',   unary('round',   roundHalfAway));
     exports.set('abs',     { type: 'func', name: 'abs', native: true, call: args => {
-      if (args[0]?.type === 'int')   return mkInt(Math.abs(args[0].v));
+      if (args[0]?.type === 'int')   return mkInt(absInt(args[0].v));
       const x = asF64(args[0]); if (x === null) typeErr('abs', args[0]);
       return mkFloat(Math.abs(x));
     }});
@@ -8733,12 +8740,12 @@ export function buildStdlibModule(name, vfs = null) {
       return mkFloat(Math.pow(b, e));
     }});
     exports.set('max',     { type: 'func', name: 'max', native: true, call: args => {
-      if (args[0]?.type === 'int' && args[1]?.type === 'int') return mkInt(Math.max(args[0].v, args[1].v));
+      if (args[0]?.type === 'int' && args[1]?.type === 'int') return args[1].v > args[0].v ? args[1] : args[0];
       const a = asF64(args[0]), b = asF64(args[1]); if (a === null || b === null) typeErr('max', args[0], args[1]);
       return mkFloat(Math.max(a, b));
     }});
     exports.set('min',     { type: 'func', name: 'min', native: true, call: args => {
-      if (args[0]?.type === 'int' && args[1]?.type === 'int') return mkInt(Math.min(args[0].v, args[1].v));
+      if (args[0]?.type === 'int' && args[1]?.type === 'int') return args[1].v < args[0].v ? args[1] : args[0];
       const a = asF64(args[0]), b = asF64(args[1]); if (a === null || b === null) typeErr('min', args[0], args[1]);
       return mkFloat(Math.min(a, b));
     }});
@@ -8756,12 +8763,12 @@ export function buildStdlibModule(name, vfs = null) {
       if (args[0]?.type !== 'int' || args[1]?.type !== 'int' || args[1].v < args[0].v)
         throw new ZyError('random::entero: expected (###, ###) with max >= min');
       const lo = BigInt(args[0].v), range = BigInt(args[1].v) - lo + 1n;
-      return mkInt(Number(lo + ZyRandom.next() % range));
+      return mkInt(fit(lo + ZyRandom.next() % range));
     }});
     exports.set('rango', { type: 'func', name: 'rango', native: true, call: args => {
       if (args[0]?.type !== 'int' || args[0].v <= 0)
         throw new ZyError('random::rango: expected positive ###');
-      return mkInt(Number(ZyRandom.next() % BigInt(args[0].v)));
+      return mkInt(fit(ZyRandom.next() % BigInt(args[0].v)));
     }});
     exports.set('peso_f64', { type: 'func', name: 'peso_f64', native: true, call: () =>
       mkFloat((Number(ZyRandom.next() % 201n) - 100) / 1000)
@@ -8778,30 +8785,41 @@ export function buildStdlibModule(name, vfs = null) {
   // JSON, hard error on wrong argument type. Object↔NamedTuple, null↔Unit.
   if (name === 'std/json') {
     const exports = new Map();
+    // A number JavaScript's parser would lose, as `parseJson` hands it over: an
+    // Int when it is written as one and fits, a Float otherwise.
+    class JsonNumber { constructor(value) { this.value = value; } }
+    const number = text => {
+      const n = text === '-0' ? null : readInt(text);
+      return new JsonNumber(n === null ? mkFloat(Number(text)) : mkInt(n));
+    };
     const jsonToValue = j => {
       if (j === null) return mkUnit();
       if (typeof j === 'boolean') return mkBool(j);
       if (typeof j === 'number') return Number.isSafeInteger(j) ? mkInt(j) : mkFloat(j);
+      if (j instanceof JsonNumber) return j.value;
       if (typeof j === 'string') return mkStr(j);
       if (Array.isArray(j)) return mkArr(j.map(jsonToValue));
       return { type: 'tuple', v: Object.values(j).map(jsonToValue), keys: Object.keys(j) };
     };
-    const valueToJson = v => {
+    // The text and not a JavaScript value: `JSON.stringify` has no BigInt, and
+    // it writes `1` for the Float 1.0, which reads back as an Int.
+    const encode = v => {
       switch (v?.type) {
-        case 'bool':  return v.v;
-        case 'int': case 'float': return v.v;
-        case 'str': case 'char':  return String(v.v);
-        case 'arr':   return v.v.map(valueToJson);
+        case 'bool':  return v.v ? 'true' : 'false';
+        case 'int':   return String(v.v);
+        case 'float': return jsonFloat(v.v);
+        case 'str': case 'char':  return JSON.stringify(String(v.v));
+        case 'arr':   return `[${v.v.map(encode).join(',')}]`;
         case 'tuple':
           return isDict(v)
-            ? Object.fromEntries(v.v.map((item, i) => [v.keys[i], valueToJson(item)]))
-            : v.v.map(valueToJson);
-        default: return null; // unit, func, error
+            ? `{${v.v.map((item, i) => `${JSON.stringify(v.keys[i])}:${encode(item)}`).join(',')}}`
+            : `[${v.v.map(encode).join(',')}]`;
+        default: return 'null'; // unit, func, error
       }
     };
     exports.set('decode', { type: 'func', name: 'decode', native: true, call: args => {
       if (args[0]?.type !== 'str') throw new ZyError('json::decode: expected String');
-      try { return jsonToValue(JSON.parse(args[0].v)); }
+      try { return jsonToValue(parseJson(args[0].v, number)); }
       catch (e) { return { type: 'error', errType: '##Parse', v: e.message }; }
     }});
     // decode_map — mirrors json_decode_map in stdlib/json.rs: decode + recursive
@@ -8833,11 +8851,11 @@ export function buildStdlibModule(name, vfs = null) {
     exports.set('decode_map', { type: 'func', name: 'decode_map', native: true, call: args => {
       if (args[0]?.type !== 'str') throw new ZyError('json::decode_map: expected String as the first argument');
       const table = buildRenameMap(args[1]);
-      try { return rekey(jsonToValue(JSON.parse(args[0].v)), table); }
+      try { return rekey(jsonToValue(parseJson(args[0].v, number)), table); }
       catch (e) { return { type: 'error', errType: '##Parse', v: e.message }; }
     }});
     exports.set('encode', { type: 'func', name: 'encode', native: true, call: args => {
-      try { return mkStr(JSON.stringify(valueToJson(args[0] ?? mkUnit()))); }
+      try { return mkStr(encode(args[0] ?? mkUnit())); }
       catch (e) { return { type: 'error', errType: '##Parse', v: e.message }; }
     }});
     return { type: 'module', exports };
@@ -8867,13 +8885,13 @@ export function buildStdlibModule(name, vfs = null) {
     // otherwise the run's own (`ZyNet.limit`, set by `net::timeout`); without
     // either `fetch` waits as long as the server takes.
     const limitOf = (arg, fname) => {
-      if ((arg?.type === 'int' || arg?.type === 'float') && arg.v >= 0 && Number.isFinite(arg.v)) return arg;
+      if ((arg?.type === 'int' || arg?.type === 'float') && arg.v >= 0 && Number.isFinite(Number(arg.v))) return arg;
       throw new ZyError(`${fname}: the time limit must be a number of seconds, 0 or more`);
     };
     const parseLimit = (arg, fname) => {
-      if (arg == null) return ZyNet.limit ? ZyNet.limit.v : null;
+      if (arg == null) return ZyNet.limit ? Number(ZyNet.limit.v) : null;
       const own = limitOf(arg, fname);
-      return own.v === 0 ? null : own.v;
+      return own.v === 0 ? null : Number(own.v);
     };
     const timeoutMsg = secs => `timeout: no answer within ${secs} s`;
     // An AbortController covers the whole request, the body included, as
@@ -9050,7 +9068,7 @@ export function buildStdlibModule(name, vfs = null) {
       // "out of range" makes both a ##Range, as in Rust (errorKindOfMessage).
       if (from < 0) throw new ZyError(`io::${fn}: position ${from} is out of range: a position counts bytes from the start of the file, from 0`);
       if (count < 1) throw new ZyError(`io::${fn}: count ${count} is out of range: read 1 ${unit} or more`);
-      return [norm(args[0].v), from, count];
+      return [norm(args[0].v), Number(from), Number(count)];
     };
     // Each line without its \n or \r\n; a last line with no \n is a line, and
     // a final \n leaves no empty line after it. A line that is not UTF-8 is
@@ -9124,7 +9142,7 @@ export function buildStdlibModule(name, vfs = null) {
       const zone = zoneArg(args, 0, 'time::today: expected an optional zone String');
       return soft(() => {
         const now = Date.now();
-        return mkStr(isoDate(now, offsetOf(zoneOrUtc(zone), now)));
+        return mkStr(isoDate(now, zoneOffsetAt(zoneOrUtc(zone), now)));
       });
     }});
 
@@ -9133,7 +9151,7 @@ export function buildStdlibModule(name, vfs = null) {
       const epoch = intArg(args[0], msg);
       const zone = zoneArg(args, 1, msg);
       return soft(() => {
-        const p = partsAt(epoch, offsetOf(zoneOrUtc(zone), epoch));
+        const p = partsAt(instant(epoch), zoneOffsetAt(zoneOrUtc(zone), epoch));
         return { type: 'tuple', v: TIME_PART_NAMES.map(k => mkInt(p[k])), keys: [...TIME_PART_NAMES] };
       });
     }});
@@ -9161,7 +9179,7 @@ export function buildStdlibModule(name, vfs = null) {
       const epoch = intArg(args[0], msg);
       const pattern = strArg(args[1], msg);
       const zone = zoneArg(args, 2, msg);
-      return soft(() => mkStr(timeFormat(epoch, pattern, offsetOf(zoneOrUtc(zone), epoch))));
+      return soft(() => mkStr(timeFormat(instant(epoch), pattern, zoneOffsetAt(zoneOrUtc(zone), epoch))));
     }});
 
     exports.set('add', { type: 'func', name: 'add', native: true, call: args => {
@@ -9170,7 +9188,7 @@ export function buildStdlibModule(name, vfs = null) {
       const count = intArg(args[1], msg);
       const unit = strArg(args[2], msg);
       const zone = zoneArg(args, 3, msg);
-      return soft(() => mkInt(timeAdd(epoch, count, parseUnit(unit), zoneOrUtc(zone))));
+      return soft(() => mkInt(timeAdd(instant(epoch), count, parseUnit(unit), zoneOrUtc(zone))));
     }});
 
     exports.set('diff', { type: 'func', name: 'diff', native: true, call: args => {
@@ -9179,7 +9197,7 @@ export function buildStdlibModule(name, vfs = null) {
       const b = intArg(args[1], msg);
       const unit = strArg(args[2], msg);
       const zone = zoneArg(args, 3, msg);
-      return soft(() => mkInt(timeDiff(a, b, parseUnit(unit), zoneOrUtc(zone))));
+      return soft(() => mkInt(timeDiff(instant(a), instant(b), parseUnit(unit), zoneOrUtc(zone))));
     }});
 
     return { type: 'module', exports };
@@ -9283,19 +9301,19 @@ export function buildStdlibModule(name, vfs = null) {
     }});
     exports.set('pad_left', { type: 'func', name: 'pad_left', native: true, call: args => {
       if (args[0]?.type !== 'str' || args[1]?.type !== 'int') throw new ZyError('term::pad_left: expected (String, ###)');
-      return mkStr(termPad(args[0].v, args[1].v, true));
+      return mkStr(termPad(args[0].v, Number(args[1].v), true));
     }});
     exports.set('pad_right', { type: 'func', name: 'pad_right', native: true, call: args => {
       if (args[0]?.type !== 'str' || args[1]?.type !== 'int') throw new ZyError('term::pad_right: expected (String, ###)');
-      return mkStr(termPad(args[0].v, args[1].v, false));
+      return mkStr(termPad(args[0].v, Number(args[1].v), false));
     }});
     exports.set('center', { type: 'func', name: 'center', native: true, call: args => {
       if (args[0]?.type !== 'str' || args[1]?.type !== 'int') throw new ZyError('term::center: expected (String, ###)');
-      return mkStr(termCenter(args[0].v, args[1].v));
+      return mkStr(termCenter(args[0].v, Number(args[1].v)));
     }});
     exports.set('truncate', { type: 'func', name: 'truncate', native: true, call: args => {
       if (args[0]?.type !== 'str' || args[1]?.type !== 'int') throw new ZyError('term::truncate: expected (String, ###)');
-      return mkStr(termTruncate(args[0].v, args[1].v));
+      return mkStr(termTruncate(args[0].v, Number(args[1].v)));
     }});
     return { type: 'module', exports };
   }
@@ -9717,7 +9735,7 @@ export class Interpreter {
     }
     if (signal instanceof ZyReturn) {
       const v = signal.value;
-      this.exitCode = v?.type === 'int' ? v.v : (v?.type === 'unit' ? 0 : 1);
+      this.exitCode = v?.type === 'int' ? Number(typeof v.v === 'bigint' ? BigInt.asIntN(32, v.v) : v.v) : (v?.type === 'unit' ? 0 : 1);
     }
   }
 
@@ -9930,7 +9948,7 @@ export class Interpreter {
         const dur = await this.eval(stmt.duration, env);
         if (dur.type !== 'int') throw new ZyRuntimeError(`@~ requires integer milliseconds, got ${typeLabel(dur)}`, '##Type', stmt.line);
         if (dur.v < 0) throw new ZyError(`@~ requires non-negative duration, got ${dur.v}`, stmt.line);
-        const ms = dur.v;
+        const ms = Number(dur.v);
         // A wait: the screen gets the frame — `@~ 0` is "show it now" (GAP-ZYE-015, D-09).
         this.tui?.show?.();
         await new Promise(r => {
@@ -9979,11 +9997,11 @@ export class Interpreter {
             if (v != null && v.type !== 'int') throw new ZyRuntimeError(`>>~ slot expects Int, got ${typeIdent(v)}`, '##Type', stmt.line);
             vals.push(v);
           }
-          if (vals[0] != null) row = vals[0].v;
-          if (vals[1] != null) col = vals[1].v;
-          if (vals[2] != null) bks = vals[2].v;
-          if (vals[3] != null) fg = vals[3].v;
-          if (vals[4] != null) bg = vals[4].v;
+          if (vals[0] != null) row = Number(vals[0].v);
+          if (vals[1] != null) col = Number(vals[1].v);
+          if (vals[2] != null) bks = Number(vals[2].v);
+          if (vals[3] != null) fg = Number(vals[3].v);
+          if (vals[4] != null) bg = Number(vals[4].v);
         }
         const parts = [];
         for (const i of items) parts.push(await this.eval(i, env));
@@ -10118,7 +10136,7 @@ export class Interpreter {
         const i   = (await this.eval(stmt.index, env)).v;
         if (i === 0) throw new ZyRuntimeError('index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)', '##Index');
         const val = await this.eval(stmt.value, env);
-        const idx = i < 0 ? col.v.length + i : i - 1;
+        const idx = offsetOf(i, col.v.length);
         let updated;
         if (col.type === 'arr') {
           const r = [...col.v]; r[idx] = val; updated = mkArr(r);
@@ -10366,7 +10384,7 @@ export class Interpreter {
       }
       const from = fromV.v, to = toV.v;
       const magnitude = stepV ? stepV.v : 1;
-      const step = from <= to ? magnitude : -magnitude;
+      const up = from <= to;
       // The iterator does not shadow a name that already exists outside: the loop
       // writes to it, and it keeps the last value assigned — including when the
       // loop ends early through `@!` (REFERENCE.md L24, settled for the Rust
@@ -10379,7 +10397,8 @@ export class Interpreter {
       // from before the loop.
       const isState = Interpreter.isModuleState(env, loop.var);
       let lastEnv = null;
-      for (let i = from; step > 0 ? i <= to : i >= to; i += step) {
+      // A step that leaves the integers — `null` — has left the range too.
+      for (let i = from; i !== null && (up ? i <= to : i >= to); i = up ? addInt(i, magnitude) : subInt(i, magnitude)) {
         this.tick();
         const iter = new Env(outer);
         if (isState) env.set(loop.var, mkInt(i));
@@ -10691,7 +10710,7 @@ export class Interpreter {
         if (expr.op === '-') {
           if (val.type !== 'int' && val.type !== 'float')
             throw new ZyRuntimeError(`negation requires numeric operand, got ${typeIdent(val)}`, '##Type', expr.line);
-          return val.type === 'float' ? mkFloat(-val.v) : mkInt(-val.v);
+          return val.type === 'float' ? mkFloat(-val.v) : mkInt(negInt(val.v));
         }
         if (expr.op === '!') {
           if (val.type !== 'bool')
@@ -11019,7 +11038,7 @@ export class Interpreter {
         const i = iVal.v;
         if (i === 0) throw new ZyRuntimeError('index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)', '##Index');
         const len = arr.type === 'str' ? strChars(arr).length : (arr.v?.length ?? 0);
-        const idx = i < 0 ? len + i : i - 1;
+        const idx = offsetOf(i, len);
         const container = arr.type === 'arr' ? 'array' : arr.type === 'str' ? 'string' : 'tuple';
         if (idx < 0 || idx >= len)
           throw new ZyError(`${container} index out of bounds: index ${i} for ${container} of length ${len}`);
@@ -11135,7 +11154,7 @@ export class Interpreter {
             throw new ZyRuntimeError(
               `decimal count must not be negative, got ${pv.v}`, '##Index', expr.line);
           }
-          expr = { ...expr, prec: pv.v };
+          expr = { ...expr, prec: Number(pv.v) };
         }
         // `what` names the operation for the error message the CLI raises on a
         // non-numeric string; digits in any script parse (see asciiDigits).
@@ -11148,8 +11167,9 @@ export class Interpreter {
         const toNum = (v, op = null) => {
           if (v.type === 'int' || v.type === 'float') return v.v;
           if (v.type === 'str') {
-            const n = parseFloat(asciiDigits(v.v.trim()));
-            if (!isNaN(n)) return n;
+            const text = asciiDigits(v.v.trim());
+            const n = readInt(text) ?? parseF64(text);
+            if (n !== null) return n;
             // Reading the text as a number is what failed: a `##Parse`, declared,
             // because the words of the text chose the family (GLB-097).
             if (op === 'round') throw new ZyRuntimeError(`cannot convert string '${v.v}' to number for rounding`, '##Parse', expr.line);
@@ -11177,19 +11197,21 @@ export class Interpreter {
               const p = parseFloat(ascii);
               if (!isNaN(p) && /^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$/.test(ascii)) {
                 // Text that spells an integer is judged by the integer rules
-                // alone, as `parseNumericInput` does: out of ±(2^53−1) it stays
-                // the text, as in both Rust engines — `mkInt` would have answered
-                // 9007199254740992 for "9007199254740993" (BUG-TET-009).
-                if (Number.isInteger(p) && !ascii.includes('.') && !ascii.toLowerCase().includes('e'))
-                  return inIntRange(p) ? mkInt(p) : val;
+                // alone, as `parseNumericInput` does: past the range it stays
+                // the text, as in both Rust engines, and is never read as the
+                // nearest Float (BUG-TET-009).
+                if (Number.isInteger(p) && !ascii.includes('.') && !ascii.toLowerCase().includes('e')) {
+                  const n = readInt(ascii);
+                  return n === null ? val : mkInt(n);
+                }
                 return mkFloat(p);
               }
             }
             return val;
           }
-          case 'round':       return mkFloat(roundWritten(toNum(val, 'round'), expr.prec));
+          case 'round':       return mkFloat(roundWritten(Number(toNum(val, 'round')), expr.prec));
           case 'trunc': {
-            return mkFloat(truncWritten(toNum(val, 'trunc'), expr.prec));
+            return mkFloat(truncWritten(Number(toNum(val, 'trunc')), expr.prec));
           }
           // `#,` and `#^` write their digits in the ACTIVE numeral script, as
           // `>>` and the precision operators do. They did not: the text came
@@ -11246,18 +11268,16 @@ export class Interpreter {
           const help = typeName === 'String' ? TEXT_AS_NUMBER_HELP : '';
           throw new ZyRuntimeError(`${expr.op} requires a numeric value, got ${typeName}${help}`, '##Type');
         }
-        if (expr.op === '##.') return mkFloat(val.v);
+        if (expr.op === '##.') return mkFloat(Number(val.v));
+        if (val.type === 'int') return val;
         // A float with no integer form in range is a ##Range error, not the
         // nearest Number: `###1.0e300` used to answer 1e300 as an "int".
-        const castInt = (n, op) => {
-          if (!inIntRange(n)) throw new ZyRuntimeError(`integer overflow: ${op} cannot represent this float`, '##Range');
+        const castInt = (f, op) => {
+          const n = intFromFloat(f);
+          if (n === null) throw new ZyRuntimeError(`integer overflow: ${op} cannot represent this float`, '##Range');
           return mkInt(n);
         };
-        if (expr.op === '###') {
-          // Round half away from zero
-          const n = val.v;
-          return castInt(n >= 0 ? Math.floor(n + 0.5) : Math.ceil(n - 0.5), '###');
-        }
+        if (expr.op === '###') return castInt(roundHalfAway(val.v), '###');
         if (expr.op === '##!') return castInt(Math.trunc(val.v), '##!');
         return val;
       }
@@ -11327,7 +11347,8 @@ export class Interpreter {
         `invalid nav range ${from}..${to} — indices are 1-based`, '##Index');
     const dir = from <= to ? 1 : -1;
     const results = [];
-    for (let i = from; dir > 0 ? i <= to : i >= to; i += dir) {
+    // `navGetAt` refuses the first position outside, so the walk never gets far.
+    for (let i = from; dir > 0 ? i <= to : i >= to; i = addInt(i, dir)) {
       const elem = this.navGetAt(obj, i);
       const sub = await this.evalNavPath(elem, rest);
       // One level is flattened when the REST of the path fans out too — then
@@ -11362,18 +11383,18 @@ export class Interpreter {
     if (typeof idx === 'boolean') throw new ZyRuntimeError('Cannot use Bool as array index', '##Index');
     if (idx === 0) throw new ZyRuntimeError('index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)', '##Index');
     if (obj.type === 'arr') {
-      const i = idx < 0 ? obj.v.length + idx : idx - 1;
+      const i = offsetOf(idx, obj.v.length);
       if (i < 0 || i >= obj.v.length) throw new ZyRuntimeError(`array index out of bounds: index ${idx} for array of length ${obj.v.length}`, '##Index');
       return obj.v[i];
     }
     if (obj.type === 'tuple') {
-      const i = idx < 0 ? obj.v.length + idx : idx - 1;
+      const i = offsetOf(idx, obj.v.length);
       if (i < 0 || i >= obj.v.length) throw new ZyRuntimeError(`tuple index out of bounds: index ${idx} for tuple of length ${obj.v.length}`, '##Index');
       return obj.v[i] ?? mkUnit();
     }
     if (obj.type === 'str') {
       const chars = strChars(obj);
-      const i = idx < 0 ? chars.length + idx : idx - 1;
+      const i = offsetOf(idx, chars.length);
       if (i < 0 || i >= chars.length) throw new ZyRuntimeError(`string index out of bounds: index ${idx} for string of length ${chars.length}`, '##Index');
       return mkChar(chars[i]);
     }
@@ -11383,7 +11404,7 @@ export class Interpreter {
   // Resolve a 1-based index to JS 0-based; 0 is clamped to 0 (for slices)
   resolve1Based(n, len) {
     if (n === 0) return 0;
-    return n > 0 ? n - 1 : len + n;
+    return offsetOf(n, len);
   }
 
   // Type name as the Rust engines spell it in destructuring errors. `zyq consensus`
@@ -11541,7 +11562,7 @@ export class Interpreter {
     // 1-based index resolution for collection ops
     const resolveIdx = (n, len) => {
       if (n === 0) throw new ZyRuntimeError('index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)', '##Index');
-      return n < 0 ? len + n : n - 1;
+      return offsetOf(n, len);
     };
     const idx = async () => {
       const n = (await this.eval(expr.index, env)).v;
@@ -11578,15 +11599,15 @@ export class Interpreter {
     // The written pair, refused the way the tree-walker refuses it. The numbers
     // in the message are the ones the reader WROTE (GLB-047).
     const sliceSpan = (lo, hi, len) => {
-      const loPos = lo === 0 ? 1 : lo < 0 ? len + lo + 1 : lo;
-      const hiPos = hi < 0 ? len + hi + 1 : hi;
+      const loPos = lo === 0 ? 1 : offsetOf(lo, len) + 1;
+      const hiPos = hi < 0 ? offsetOf(hi, len) + 1 : Number(hi);
       if (loPos > hiPos && hiPos >= 1 && loPos <= len) return { down: true, a: loPos, b: hiPos };
       const [a, b] = rangeBounds(lo, hi, len, 'slice');
       return { down: false, a, b };
     };
     const rangeBounds = (lo, hi, len, use) => {
-      const loN = lo === 0 ? 0 : lo < 0 ? len + lo : lo - 1;
-      const hiN = hi < 0 ? len + hi + 1 : hi;
+      const loN = lo === 0 ? 0 : offsetOf(lo, len);
+      const hiN = hi < 0 ? offsetOf(hi, len) + 1 : Number(hi);
       if (loN < 0 || hiN < 0 || loN > len || hiN > len)
         throw new ZyRuntimeError(use === 'slice'
           ? `slice indices out of bounds: [${lo}..${hi}] for collection of length ${len}`
@@ -11801,7 +11822,7 @@ export class Interpreter {
         // untouched, where both Rust engines refuse. The message is spelled
         // the way the reader spelled it — a count is `[i:n]`, a range is
         // `[i..j]` — which is GLB-047 on the form it had not reached.
-        if (sv - 1 > len || sv - 1 + nv > len)
+        if (sv > len + 1 || Number(sv) - 1 + Number(nv) > len)
           throw new ZyRuntimeError(
             `$-[${sv}:${nv}] out of bounds for collection of length ${len}`, '##Index');
         const si = resolveIdx(sv, len);
@@ -11921,10 +11942,10 @@ export class Interpreter {
         // spells the count form as it was written — GLB-047's rule, which
         // `$-[i:n]` already followed. `slice` used to trim in silence, and a
         // non-integer bound was read as whatever `.v` held.
-        const fi = fv === 0 ? 0 : fv < 0 ? len + fv : fv - 1;
+        const fi = fv === 0 ? 0 : offsetOf(fv, len);
         if (n < 0)
           throw new ZyRuntimeError(`slice count must be non-negative, got ${n}`, '##Index');
-        if (fi < 0 || fi > len || fi + n > len)
+        if (fi < 0 || fi > len || fi + Number(n) > len)
           throw new ZyRuntimeError(
             `slice indices out of bounds: [${fv}:${n}] for collection of length ${len}`, '##Index');
         if (col.type === 'arr')   return mkArr(col.v.slice(fi, fi+n));
@@ -12083,7 +12104,7 @@ export class Interpreter {
           throw new ZyRuntimeError(`$* repetition count must be an integer, got ${typeLabel(nVal)}`, '##Type');
         if (nVal.v < 0)
           throw new ZyRuntimeError(`$* repetition count must be non-negative, got ${nVal.v}`, '##Index');
-        return mkStr(String(col.v).repeat(nVal.v));
+        return mkStr(String(col.v).repeat(Number(nVal.v)));
       }
 
       case '$++': {
@@ -12560,25 +12581,25 @@ export class Interpreter {
     }
 
     const isFloat = l.type === 'float' || r.type === 'float';
-    const mk = isFloat ? mkFloat : mkInt;
-    const lv = l.v, rv = r.v;
+    // A Float beside an Int: the Int as the Float nearest it.
+    const lv = isFloat ? Number(l.v) : l.v, rv = isFloat ? Number(r.v) : r.v;
     switch (op) {
-      case '+':  return isFloat ? mkFloat(lv + rv) : intResult(lv + rv, lv, '+', rv);
-      case '-':  return isFloat ? mkFloat(lv - rv) : intResult(lv - rv, lv, '-', rv);
-      case '*':  return isFloat ? mkFloat(lv * rv) : intResult(lv * rv, lv, '*', rv);
+      case '+':  return isFloat ? mkFloat(lv + rv) : intResult(addInt(lv, rv), lv, '+', rv);
+      case '-':  return isFloat ? mkFloat(lv - rv) : intResult(subInt(lv, rv), lv, '-', rv);
+      case '*':  return isFloat ? mkFloat(lv * rv) : intResult(mulInt(lv, rv), lv, '*', rv);
       case '/':  if (rv === 0) throw new ZyRuntimeError('division by zero', '##Div');
-                 return mkFloat(lv / rv);
+                 return mkFloat(isFloat ? lv / rv : divInt(lv, rv));
       // Two Ints, an Int, cut toward zero (D-02, D-11).
       case '/!': if (isFloat) throw new ZyRuntimeError(intDivRefusal(typeIdent(l), typeIdent(r)), '##Type');
                  if (rv === 0) throw new ZyRuntimeError('division by zero', '##Div');
                  return mkInt(intDiv(lv, rv));
       case '%':  if (rv === 0) throw new ZyRuntimeError('modulo by zero', '##Div');
-                 return mk(lv % rv);
+                 return isFloat ? mkFloat(lv % rv) : mkInt(remInt(lv, rv));
       // A negative exponent is a float operation, as in every other engine;
       // this used to truncate, so `2 ^ -2` was 0 here and 0.25 there.
       case '^':  if (isFloat) return mkFloat(Math.pow(lv, rv));
-                 if (rv < 0)  return mkFloat(Math.pow(lv, rv));
-                 return intResult(Math.pow(lv, rv), lv, '^', rv);
+                 if (rv < 0)  return mkFloat(Math.pow(Number(lv), Number(rv)));
+                 return intResult(powInt(lv, rv), lv, '^', rv);
       case '==': return mkBool(this.equals(l, r));
       case '<>': return mkBool(!this.equals(l, r));
       case '<':  return mkBool(lv < rv);
@@ -12654,7 +12675,7 @@ export class Interpreter {
   equals(a, b) {
     if (a.type !== b.type) {
       if ((a.type === 'int' || a.type === 'float') &&
-          (b.type === 'int' || b.type === 'float')) return a.v === b.v;
+          (b.type === 'int' || b.type === 'float')) return a.v == b.v;   // `==`: a BigInt and a Number, exactly
       return false;
     }
     // Two functions are equal when they are THE SAME function (BUG-ZYB-012).
@@ -13229,7 +13250,7 @@ function foldCondition(e) {
   if (!e) return null;
   if (e.type === 'Literal') {
     if (e.kind === 'bool') return { b: e.value };
-    if (e.kind === 'int' || e.kind === 'float') return { n: Number(e.value) };
+    if (e.kind === 'int' || e.kind === 'float') return { n: e.value };
     return null;
   }
   if (e.type === 'UnaryOp') {
@@ -13247,8 +13268,8 @@ function foldCondition(e) {
     switch (e.op) {
       case '&&': return bb ? { b: l.b && r.b } : null;
       case '||': return bb ? { b: l.b || r.b } : null;
-      case '==': return bb ? { b: l.b === r.b } : nn ? { b: l.n === r.n } : null;
-      case '<>': return bb ? { b: l.b !== r.b } : nn ? { b: l.n !== r.n } : null;
+      case '==': return bb ? { b: l.b === r.b } : nn ? { b: l.n == r.n } : null;
+      case '<>': return bb ? { b: l.b !== r.b } : nn ? { b: l.n != r.n } : null;
       case '<':  return nn ? { b: l.n < r.n } : null;
       case '<=': return nn ? { b: l.n <= r.n } : null;
       case '>':  return nn ? { b: l.n > r.n } : null;

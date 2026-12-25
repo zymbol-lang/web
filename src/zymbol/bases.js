@@ -14,7 +14,7 @@
 // any of the four prefixes, and without one it is read in the base of the
 // door — decimal for the bare bars.
 
-const ZY_INT_MAX = 9007199254740991;
+import { absInt, fit, negInt } from './int64.js';
 
 const NAMES = { 2: 'binary', 8: 'octal', 10: 'decimal', 16: 'hexadecimal' };
 const PREFIX = { b: 2, B: 2, o: 8, O: 8, d: 10, D: 10, x: 16, X: 16 };
@@ -29,7 +29,7 @@ export function radixName(radix) { return NAMES[radix] ?? 'hexadecimal'; }
  * `0x41 0o101 0b01000001 0d65 -0x01`.
  */
 export function baseString(n, radix) {
-  const sg = n < 0 ? '-' : '', m = Math.abs(n);
+  const sg = n < 0 ? '-' : '', m = absInt(n);
   if (radix === 2) return sg + '0b' + m.toString(2).padStart(8, '0');
   if (radix === 8) return sg + '0o' + m.toString(8).padStart(3, '0');
   if (radix === 10) return sg + '0d' + m.toString(10);
@@ -38,7 +38,7 @@ export function baseString(n, radix) {
 
 /**
  * Read a text written in a base. Returns `{ n }`, or `{ family, message }` —
- * `Parse` for no digits or a digit not of the radix, `Range` past ±(2⁵³ − 1).
+ * `Parse` for no digits or a digit not of the radix, `Range` past ±(2⁶³ − 1).
  */
 export function parseBaseText(text, defaultRadix) {
   const t = text.trim();
@@ -53,13 +53,12 @@ export function parseBaseText(text, defaultRadix) {
   if (!DIGITS[radix].test(digits)) {
     return { family: 'Parse', message: `failed to parse '${digits}' as ${radixName(radix)} number` };
   }
-  // Every digit string reads exactly up to 2⁵³; past it the range check below
-  // refuses it before precision matters.
-  const m = digits.length > 64 ? Infinity : parseInt(digits, radix);
-  if (!(m <= ZY_INT_MAX)) {
+  // `parseInt` rounds past 2⁵³; BigInt reads the same prefixes and does not.
+  const m = fit(BigInt(radix === 10 ? digits : { 2: '0b', 8: '0o', 16: '0x' }[radix] + digits));
+  if (m === null) {
     return { family: 'Range', message: `integer overflow: '${digits}' is past the integer range` };
   }
-  return { n: negative ? -m : m };
+  return { n: negative ? negInt(m) : m };
 }
 
 /** `#|"0x41"|`: the number of a text that names its base by a prefix, or null. */

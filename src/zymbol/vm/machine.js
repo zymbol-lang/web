@@ -19,13 +19,16 @@ import {
   T_INT, T_FLOAT, T_BOOL, T_CHAR, T_UNIT, T_FUNC, T_STR, T_ARRAY, T_TUPLE, T_DICT, T_CLOSURE, T_ERROR,
   ZFloat, ZArray, ZTuple, ZDict, ZFunc, ZClosure, ZError, UNIT, mkChar, tagOf,
   retain, release, cloneItems, cloneMap, charLen, codePoints,
-  ASCII_BASE, ZY_INT_MAX, repr, displayIn, numeralInt, numeralFloat, numeralBool, floatText,
+  ASCII_BASE, repr, displayIn, numeralInt, numeralFloat, numeralBool, floatText,
   typeName, typeWord, typeLabel, typeSymbolOwned, refinedTypeSymbol, typeCount, errorMessageLen,
   cmpDirect, cmpOrder, equals, naturalCmp, naturalUnordered, parseNum, parseF64, display, mapNumeralNumber,
 } from './values.js';
 import { asciiDigits, asciiNumber } from './digits.js';
 import { baseString, parseBaseText, parsePrefixed, isCharCode } from '../bases.js';
-import { intDiv, intDivRefusal } from '../intdiv.js';
+import {
+  isInt, addInt, subInt, mulInt, negInt, absInt, intDiv, intDivRefusal, remInt, powInt, divInt, fit, intFromFloat, readInt,
+  offsetOf,
+} from '../int64.js';
 import { roundHalfAway, roundWritten, truncWritten, fmtThousands, fmtScientific } from './format.js';
 import { makeStdlib, BRIDGED } from './stdlib.js';
 import { caretOf, CARET_RANGE, CARET_SHAPE, CARET_OUTSIDE } from '../screen.js';
@@ -91,7 +94,7 @@ function arithTypeError(op, a, b) {
   const text = typeof a === 'string' || typeof b === 'string';
   // Text beside a number may also have meant reading the text as one —
   // `"12" + 1` — and that way is named too (GAP-ZYE-008).
-  const num = v => typeof v === 'number' || isFloat(v);
+  const num = v => isInt(v) || isFloat(v);
   if (op === '+' && text)
     return `+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"${num(a) || num(b) ? TEXT_AS_NUMBER_HELP : ''}`;
   if (op === '/' && text) return '/ requires numeric operands — use $/ to split strings';
@@ -125,25 +128,20 @@ const tupleImmutableMsg = name =>
 
 // ── Numbers ──────────────────────────────────────────────────────────────────
 
-const outOfRange = r => r > ZY_INT_MAX || r < -ZY_INT_MAX;
+/** A result past ±(2^53−1): a double rounded it, and it is computed again as a BigInt. */
+const outOfDouble = r => r > Number.MAX_SAFE_INTEGER || r < -Number.MAX_SAFE_INTEGER;
+/** The operation of int64.js, or `##Range` when it leaves the integers. */
+function wide(f, x, op, y) {
+  const r = f(x, y);
+  if (r === null) throw intOverflow(x, op, y);
+  return r;
+}
+const IMM_OP = [addInt, subInt, mulInt];   // AddIntImm SubIntImm MulIntImm
 /** Rust's `f64::powf`: IEEE pow, where `1^NaN` and `(-1)^±inf` are 1 — JavaScript says NaN. */
 function powf(a, b) {
   if (a === 1) return 1;
   if (a === -1 && (b === Infinity || b === -Infinity)) return 1;
   return Math.pow(a, b);
-}
-function fromF64(v) {
-  if (!Number.isFinite(v)) return null;
-  const t = Math.trunc(v);
-  return outOfRange(t) ? null : t + 0;
-}
-function intPow(base, exp) {
-  if (base === 0) return exp === 0 ? 1 : 0;
-  if (base === 1) return 1;
-  if (base === -1) return exp % 2 === 0 ? 1 : -1;
-  let acc = 1;
-  for (let i = 0; i < exp; i++) { acc *= base; if (outOfRange(acc)) return null; }
-  return acc;
 }
 const rustMax = (a, b) => (Number.isNaN(a) ? b : Number.isNaN(b) ? a : Math.max(a, b));
 const rustMin = (a, b) => (Number.isNaN(a) ? b : Number.isNaN(b) ? a : Math.min(a, b));
@@ -152,7 +150,7 @@ const rustMin = (a, b) => (Number.isNaN(a) ? b : Number.isNaN(b) ? a : Math.min(
 
 function resolve(idx, len, container) {
   if (idx === 0) throw indexZero();
-  const i = idx < 0 ? len + idx : idx - 1;
+  const i = offsetOf(idx, len);
   if (i < 0 || i >= len) throw indexOutOfBounds(idx, len, container);
   return i;
 }
@@ -261,30 +259,38 @@ function cloneColl(c) {
 /** `as_int_for`: an Int, or `{what} must be an integer, got {type}`. */
 function intFor(R, i, what) {
   const v = R[i];
-  if (typeof v !== 'number') throw typeMsg(`${what} must be an integer, got ${typeLabel(v)}`);
+  if (!isInt(v)) throw typeMsg(`${what} must be an integer, got ${typeLabel(v)}`);
   return v;
 }
 /** `ri!`: an Int for a position, or `this needs a number and got {type}`. */
 function ri(R, i) {
   const v = R[i];
-  if (typeof v !== 'number') throw typeError('a number', typeName(v));
+  if (!isInt(v)) throw typeError('a number', typeName(v));
   return v;
 }
 /** `vm_precision_from`: the decimal count a `*Dyn` format reads from a register. */
 function precisionFrom(v) {
-  if (typeof v === 'number') {
-    if (v >= 0) return v;
+  if (isInt(v)) {
+    if (v >= 0) return Number(v);
     throw indexMsg(`decimal count must not be negative, got ${v}`);
   }
   throw typeMsg(`decimal count must be a whole number, got ${typeLabel(v)}`);
 }
 /** `vm_number_from`. */
 function numberFrom(v) {
-  if (typeof v === 'number') return v;
+  if (isInt(v)) return Number(v);
   if (isFloat(v)) return v.v;
   const f = parseF64(asciiDigits(display(v).trim()));
   if (f === null) throw typeError('number', typeName(v));
   return f;
+}
+
+/** `vm_written_from`: the number `#,` and `#^` write — an Int stays one — or null. */
+function writtenFrom(v) {
+  if (isInt(v)) return v;
+  if (isFloat(v)) return v.v;
+  const text = asciiDigits(display(v).trim());
+  return readInt(text) ?? parseF64(text);
 }
 
 // ── Text by code point ───────────────────────────────────────────────────────
@@ -425,8 +431,8 @@ function fromCps(cps) {
 // ── Ranges: slice_span, range_bounds, count_span ────────────────────────────
 
 function rangeBounds(lo, hi, len, slice) {
-  const loN = lo === 0 ? 0 : lo < 0 ? len + lo : lo - 1;
-  const hiN = hi < 0 ? len + hi + 1 : hi;
+  const loN = lo === 0 ? 0 : offsetOf(lo, len);
+  const hiN = hi < 0 ? offsetOf(hi, len) + 1 : Number(hi);
   if (loN < 0 || hiN < 0 || loN > len || hiN > len)
     throw indexMsg(slice ? `slice indices out of bounds: [${lo}..${hi}] for collection of length ${len}`
       : `$-[${lo}..${hi}] out of bounds for collection of length ${len}`);
@@ -437,16 +443,16 @@ function rangeBounds(lo, hi, len, slice) {
 }
 /** Up: 0-based half-open [a, b). Down: 1-based positions a down to b. */
 function sliceSpan(lo, hi, len) {
-  const loPos = lo === 0 ? 1 : lo < 0 ? len + lo + 1 : lo;
-  const hiPos = hi < 0 ? len + hi + 1 : hi;
+  const loPos = lo === 0 ? 1 : offsetOf(lo, len) + 1;
+  const hiPos = hi < 0 ? offsetOf(hi, len) + 1 : Number(hi);
   if (loPos > hiPos && hiPos >= 1 && loPos <= len) return { up: false, a: loPos, b: hiPos };
   const [a, b] = rangeBounds(lo, hi, len, true);
   return { up: true, a, b };
 }
 function countSpan(lo, n, len) {
-  const start = lo === 0 ? 0 : lo < 0 ? len + lo : lo - 1;
+  const start = lo === 0 ? 0 : offsetOf(lo, len);
   if (n < 0) throw indexMsg(`slice count must be non-negative, got ${n}`);
-  const end = start + n;
+  const end = start + Number(n);
   if (start < 0 || start > len || end > len)
     throw indexMsg(`slice indices out of bounds: [${lo}:${n}] for collection of length ${len}`);
   return [start, end];
@@ -486,7 +492,7 @@ function baseConvert(v, radix) {
 }
 
 function intStepOf(step, single, container) {
-  if (typeof step === 'number') return step;
+  if (isInt(step)) return step;
   if (single) throw typeMsg(`${container} update index must be an integer, got ${typeLabel(step)}`);
   throw typeMsg(`a navigation step is a position (Int) or a dictionary key (String), got ${typeLabel(step)}`);
 }
@@ -511,7 +517,7 @@ function extractPos(v) {
   let items = v.items;
   // `>>~ pos > …` wraps the dense tuple in a tuple of one.
   if (items.length === 1 && tagOf(items[0]) === T_TUPLE) return extractPos(items[0]);
-  const int = i => (typeof items[i] === 'number' ? items[i] : null);
+  const int = i => (isInt(items[i]) ? Number(typeof items[i] === 'bigint' ? BigInt.asIntN(32, items[i]) : items[i]) : null);
   const u16 = n => ((n % 65536) + 65536) % 65536;
   const u8 = n => ((n % 256) + 256) % 256;
   const row = int(0), col = int(1), bks = int(2) ?? 0, fg = int(3), bg = int(4);
@@ -986,9 +992,9 @@ export class Machine {
             const x = R[base + ins.b], y = R[base + ins.c];
             if (typeof x === 'number' && typeof y === 'number') {
               const r = x + y;
-              if (outOfRange(r)) throw intOverflow(x, '+', y);
-              put(R, base + ins.a, r);
-            } else if (isFloat(x) || isFloat(y)) put(R, base + ins.a, new ZFloat(rf2(x, y, '+', 0) + rf2b));
+              put(R, base + ins.a, outOfDouble(r) ? wide(addInt, x, '+', y) : r);
+            } else if (isInt(x) && isInt(y)) put(R, base + ins.a, wide(addInt, x, '+', y));
+            else if (isFloat(x) || isFloat(y)) put(R, base + ins.a, new ZFloat(rf2(x, y, '+', 0) + rf2b));
             else throw typeMsg(arithTypeError('+', x, y));
             break;
           }
@@ -996,9 +1002,9 @@ export class Machine {
             const x = R[base + ins.b], y = R[base + ins.c];
             if (typeof x === 'number' && typeof y === 'number') {
               const r = x - y;
-              if (outOfRange(r)) throw intOverflow(x, '-', y);
-              put(R, base + ins.a, r + 0);
-            } else if (isFloat(x) || isFloat(y)) put(R, base + ins.a, new ZFloat(rf2(x, y, '-', 0) - rf2b));
+              put(R, base + ins.a, outOfDouble(r) ? wide(subInt, x, '-', y) : r + 0);
+            } else if (isInt(x) && isInt(y)) put(R, base + ins.a, wide(subInt, x, '-', y));
+            else if (isFloat(x) || isFloat(y)) put(R, base + ins.a, new ZFloat(rf2(x, y, '-', 0) - rf2b));
             else throw typeMsg(arithTypeError('-', x, y));
             break;
           }
@@ -1006,42 +1012,42 @@ export class Machine {
             const x = R[base + ins.b], y = R[base + ins.c];
             if (typeof x === 'number' && typeof y === 'number') {
               const r = x * y;
-              if (outOfRange(r)) throw intOverflow(x, '*', y);
-              put(R, base + ins.a, r + 0);
-            } else if (isFloat(x) || isFloat(y)) put(R, base + ins.a, new ZFloat(rf2(x, y, '*', 0) * rf2b));
+              put(R, base + ins.a, outOfDouble(r) ? wide(mulInt, x, '*', y) : r + 0);
+            } else if (isInt(x) && isInt(y)) put(R, base + ins.a, wide(mulInt, x, '*', y));
+            else if (isFloat(x) || isFloat(y)) put(R, base + ins.a, new ZFloat(rf2(x, y, '*', 0) * rf2b));
             else throw typeMsg(arithTypeError('*', x, y));
             break;
           }
           case 14: { // DivInt — `/!`: two Ints and nothing else (D-02, D-11)
             const x = R[base + ins.b], y = R[base + ins.c];
-            if (typeof x !== 'number' || typeof y !== 'number') throw typeMsg(arithTypeError('/!', x, y));
+            if (typeof x === 'number' && typeof y === 'number' && y !== 0) { put(R, base + ins.a, (x - x % y) / y + 0); break; }
+            if (!isInt(x) || !isInt(y)) throw typeMsg(arithTypeError('/!', x, y));
             if (y === 0) throw divZero();
             put(R, base + ins.a, intDiv(x, y)); break;
           }
           case 15: { // ModInt
             const x = R[base + ins.b], y = R[base + ins.c];
+            if (typeof x === 'number' && typeof y === 'number' && y !== 0) { put(R, base + ins.a, x % y + 0); break; }
             if (isFloat(x) || isFloat(y)) {
               const a = rf2(x, y, '%', 0);
               if (rf2b === 0) throw modZero();
               put(R, base + ins.a, new ZFloat(a % rf2b)); break;
             }
-            if (typeof x !== 'number' || typeof y !== 'number') throw typeMsg(arithTypeError('%', x, y));
+            if (!isInt(x) || !isInt(y)) throw typeMsg(arithTypeError('%', x, y));
             if (y === 0) throw modZero();
-            put(R, base + ins.a, (x % y) + 0); break;
+            put(R, base + ins.a, remInt(x, y)); break;
           }
           case 16: { // PowInt
             const x = R[base + ins.b], y = R[base + ins.c];
             if (isFloat(x) || isFloat(y)) { const a = rf2(x, y, '^', 0); put(R, base + ins.a, new ZFloat(powf(a, rf2b))); break; }
-            if (typeof x !== 'number' || typeof y !== 'number') throw typeMsg(arithTypeError('^', x, y));
-            if (y < 0) { put(R, base + ins.a, new ZFloat(powf(x, y))); break; }
-            const r = intPow(x, Math.min(y, NONE));
-            if (r === null) throw intOverflow(x, '^', y);
-            put(R, base + ins.a, r + 0); break;
+            if (!isInt(x) || !isInt(y)) throw typeMsg(arithTypeError('^', x, y));
+            if (y < 0) { put(R, base + ins.a, new ZFloat(powf(Number(x), Number(y)))); break; }
+            put(R, base + ins.a, wide(powInt, x, '^', y)); break;
           }
           case 17: { // NegInt
             const x = R[base + ins.b];
             if (isFloat(x)) put(R, base + ins.a, new ZFloat(-x.v));
-            else if (typeof x === 'number') put(R, base + ins.a, 0 - x);
+            else if (isInt(x)) put(R, base + ins.a, negInt(x));
             else throw typeMsg(`negation requires numeric operand, got ${typeName(x)}`);
             break;
           }
@@ -1053,9 +1059,9 @@ export class Machine {
               put(R, base + ins.a, new ZFloat(op === '+' ? v + imm : op === '-' ? v - imm : v * imm));
             } else if (typeof x === 'number') {
               const r = op === '+' ? x + imm : op === '-' ? x - imm : x * imm;
-              if (outOfRange(r)) throw intOverflow(x, op, imm);
-              put(R, base + ins.a, r + 0);
-            } else throw typeMsg(arithTypeError(op, x, imm));
+              put(R, base + ins.a, outOfDouble(r) ? wide(IMM_OP[ins.op - 18], x, op, imm) : r + 0);
+            } else if (isInt(x)) put(R, base + ins.a, wide(IMM_OP[ins.op - 18], x, op, imm));
+            else throw typeMsg(arithTypeError(op, x, imm));
             break;
           }
           case 21: case 22: { // CmpEqImm CmpNeImm
@@ -1077,15 +1083,17 @@ export class Machine {
           case 28: { const a = rf2(R[base + ins.b], R[base + ins.c], '-'); put(R, base + ins.a, new ZFloat(a - rf2b)); break; } // SubFloat
           case 29: { const a = rf2(R[base + ins.b], R[base + ins.c], '*'); put(R, base + ins.a, new ZFloat(a * rf2b)); break; } // MulFloat
           case 30: { // DivFloat
-            const a = rf2(R[base + ins.b], R[base + ins.c], '/');   // a Float whatever they are (D-01)
+            const x = R[base + ins.b], y = R[base + ins.c];
+            const a = rf2(x, y, '/');   // a Float whatever they are (D-01)
             if (rf2b === 0) throw divZero();
+            if ((typeof x === 'bigint' || typeof y === 'bigint') && isInt(x) && isInt(y)) { put(R, base + ins.a, new ZFloat(divInt(x, y))); break; }
             put(R, base + ins.a, new ZFloat(a / rf2b)); break;
           }
           case 31: { const a = rf2(R[base + ins.b], R[base + ins.c], '^'); put(R, base + ins.a, new ZFloat(powf(a, rf2b))); break; } // PowFloat
           case 32: { // NegFloat
             const x = R[base + ins.b];
             if (isFloat(x)) put(R, base + ins.a, new ZFloat(-x.v));
-            else if (typeof x === 'number') put(R, base + ins.a, new ZFloat(-x));
+            else if (isInt(x)) put(R, base + ins.a, new ZFloat(-Number(x)));
             else throw typeMsg(`negation requires numeric operand, got ${typeName(x)}`);
             break;
           }
@@ -1093,22 +1101,22 @@ export class Machine {
           // ── Conversions ─────────────────────────────────────────────────
           case 33: { // IntToFloat
             const x = R[base + ins.b];
-            if (typeof x === 'number') put(R, base + ins.a, new ZFloat(x));
+            if (isInt(x)) put(R, base + ins.a, new ZFloat(Number(x)));
             else if (isFloat(x)) put(R, base + ins.a, new ZFloat(x.v));
             else throw typeMsg(castRefusal('##.', x));
             break;
           }
           case 34: { // FloatToIntRound
             const x = R[base + ins.b];
-            if (isFloat(x)) { const n = fromF64(roundHalfAway(x.v)); if (n === null) throw castOverflow('###'); put(R, base + ins.a, n); }
-            else if (typeof x === 'number') put(R, base + ins.a, x);
+            if (isFloat(x)) { const n = intFromFloat(roundHalfAway(x.v)); if (n === null) throw castOverflow('###'); put(R, base + ins.a, n); }
+            else if (isInt(x)) put(R, base + ins.a, x);
             else throw typeMsg(castRefusal('###', x));
             break;
           }
           case 35: { // FloatToIntTrunc
             const x = R[base + ins.b];
-            if (isFloat(x)) { const n = fromF64(Math.trunc(x.v)); if (n === null) throw castOverflow('##!'); put(R, base + ins.a, n); }
-            else if (typeof x === 'number') put(R, base + ins.a, x);
+            if (isFloat(x)) { const n = intFromFloat(Math.trunc(x.v)); if (n === null) throw castOverflow('##!'); put(R, base + ins.a, n); }
+            else if (isInt(x)) put(R, base + ins.a, x);
             // `##!` does not take a Char: its code is `#|c|` (D-25).
             else if (tagOf(x) === T_CHAR) throw typeMsg("##! requires a numeric value, got Char: a character's code is #|c|");
             else throw typeMsg(castRefusal('##!', x));
@@ -1158,9 +1166,9 @@ export class Machine {
             if (typeof sv === 'string') s = sv;
             else if (tagOf(sv) === T_CHAR) s = String.fromCodePoint(sv.cp);
             else throw typeMsg(`$* requires a string or char, got ${typeLabel(sv)}`);
-            if (typeof nv !== 'number') throw typeMsg(`$* repetition count must be an integer, got ${typeLabel(nv)}`);
+            if (!isInt(nv)) throw typeMsg(`$* repetition count must be an integer, got ${typeLabel(nv)}`);
             if (nv < 0) throw indexMsg(`$* repetition count must be non-negative, got ${nv}`);
-            put(R, base + ins.a, s.repeat(nv)); break;
+            put(R, base + ins.a, s.repeat(Number(nv))); break;
           }
           case 41: { // StrSplit
             const sv = R[base + ins.b], sep = R[base + ins.c];
@@ -1225,7 +1233,7 @@ export class Machine {
             if (typeof x !== 'boolean') throw typeMsg(`logical NOT requires boolean operand, got ${typeName(x)}`);
             put(R, base + ins.a, !x); break;
           }
-          case 61: put(R, base + ins.a, typeof R[base + ins.b] === 'number'); break; // IsInt
+          case 61: put(R, base + ins.a, isInt(R[base + ins.b])); break; // IsInt
           case 62: { // AsLoopCond
             const x = R[base + ins.b];
             if (typeof x !== 'boolean') throw generic(`loop expects a count or a condition, got ${typeWord(x)}`);
@@ -1244,10 +1252,12 @@ export class Machine {
           }
           case 67: { // RangeStep
             const c = R[base + ins.a], e = R[base + ins.b], s = R[base + ins.c];
-            if (typeof c !== 'number' || typeof e !== 'number' || typeof s !== 'number')
+            if (!isInt(c) || !isInt(e) || !isInt(s))
               throw typeMsg(`range bounds must be integers, got ${typeLabel(c)} and ${typeLabel(e)}`);
-            if (R[base + ins.d] === true) { const n = c + s; if (n <= e) { R[base + ins.a] = n; ip = ins.e; } }
-            else { const n = c - s; if (n >= e) { R[base + ins.a] = n; ip = ins.e; } }
+            const up = R[base + ins.d] === true;
+            // `null`: a step that leaves the integers has left the range too.
+            const n = up ? addInt(c, s) : subInt(c, s);
+            if (n !== null && (up ? n <= e : n >= e)) { R[base + ins.a] = n; ip = ins.e; }
             break;
           }
           case 68: { // IterStep
@@ -1296,7 +1306,7 @@ export class Machine {
             R[base + ins.a] = UNIT;
             if (frames.length === 0) {
               if (tagOf(result) === T_ERROR) throw generic(result.s);
-              this.exitCode = typeof result === 'number' ? result : result === UNIT ? 0 : 1;
+              this.exitCode = isInt(result) ? Number(typeof result === 'bigint' ? BigInt.asIntN(32, result) : result) : result === UNIT ? 0 : 1;
               release(result);
               return DONE;
             }
@@ -1360,7 +1370,7 @@ export class Machine {
             if (this.tuiCaptured > 0) { this.term().write(this.numeralRepr(v)); break; }
             switch (typeof v) {
               case 'string': this.out.push(v); break;
-              case 'number': this.out.push(numeralInt(v, mode)); break;
+              case 'number': case 'bigint': this.out.push(numeralInt(v, mode)); break;
               case 'boolean': this.out.push(numeralBool(v, mode)); break;
               default:
                 if (v === UNIT) break;
@@ -1495,13 +1505,13 @@ export class Machine {
           }
           case 101: { // LoopStepCheck
             const v = R[base + ins.a];
-            if (typeof v !== 'number') throw typeMsg(`step must be an integer, got ${typeLabel(v)}`);
+            if (!isInt(v)) throw typeMsg(`step must be an integer, got ${typeLabel(v)}`);
             if (v <= 0) throw generic(`step must be positive, got ${v}`);
             break;
           }
           case 102: { // LoopBoundsCheck
             const a = R[base + ins.a], b = R[base + ins.b];
-            if (typeof a !== 'number' || typeof b !== 'number')
+            if (!isInt(a) || !isInt(b))
               throw typeMsg(`range bounds must be integers, got ${typeLabel(a)} and ${typeLabel(b)}`);
             break;
           }
@@ -1518,16 +1528,16 @@ export class Machine {
           }
           case 105: { // NavRangeCheck
             const a = R[base + ins.a], b = R[base + ins.a + 1];
-            if (typeof a !== 'number') throw typeMsg(`index must be an integer, got ${typeLabel(a)}`);
-            if (typeof b !== 'number') throw typeMsg(`index must be an integer, got ${typeLabel(b)}`);
+            if (!isInt(a)) throw typeMsg(`index must be an integer, got ${typeLabel(a)}`);
+            if (!isInt(b)) throw typeMsg(`index must be an integer, got ${typeLabel(b)}`);
             if (a < 0 || b < 0) throw indexMsg('range indices in nav path must be positive integers');
             if (a < 1 || b < 1) throw indexMsg(`invalid nav range ${a}..${b} — indices are 1-based`);
             break;
           }
           case 106: { // NavStepCheck
             const coll = R[base + ins.a], idx = R[base + ins.b];
-            if (tagOf(coll) === T_DICT && typeof idx === 'number') throw typeMsg(dictNotPositional('d[n>…]', firstKey(coll)));
-            if (typeof idx !== 'number' && typeof idx !== 'string')
+            if (tagOf(coll) === T_DICT && isInt(idx)) throw typeMsg(dictNotPositional('d[n>…]', firstKey(coll)));
+            if (!isInt(idx) && typeof idx !== 'string')
               throw typeMsg(`a navigation step is a position (Int) or a dictionary key (String), got ${typeLabel(idx)}`);
             break;
           }
@@ -1559,28 +1569,10 @@ export class Machine {
             if (typeof s !== 'string') throw typeMsg(`cannot slice ${typeLabel(s)} - only arrays, tuples, named tuples, and strings support slice`);
             put(R, base + ins.a, strSlice(s, lo, hi)); break;
           }
-          case 46: { // StrFindPos
-            const s = R[base + ins.b], pv = R[base + ins.c];
-            const found = [];
-            if (typeof s === 'string') {
-              if (tagOf(pv) === T_CHAR) codePoints(s).forEach((c, i) => { if (c === pv.cp) found.push(i + 1); });
-              else if (typeof pv === 'string') {
-                if (pv === '') throw indexMsg('$?? pattern must not be empty');
-                const sc = codePoints(s), pc = codePoints(pv);
-                for (let i = 0; i + pc.length <= sc.length; i++) {
-                  let ok = true;
-                  for (let j = 0; j < pc.length; j++) if (sc[i + j] !== pc[j]) { ok = false; break; }
-                  if (ok) found.push(i + 1);
-                }
-              } else throw typeMsg(`$?? on string requires char or string value, got ${typeLabel(pv)}`);
-            } else if (tagOf(s) === T_ARRAY || tagOf(s) === T_TUPLE) s.items.forEach((v, i) => { if (equals(v, pv)) found.push(i + 1); });
-            else throw typeMsg(`$?? requires an array, tuple, or string, got ${typeLabel(s)}`);
-            put(R, base + ins.a, new ZArray(found)); break;
-          }
           case 47: { // StrInsert
             const s = R[base + ins.b];
             if (typeof s !== 'string') throw typeError('String', typeName(s));
-            const pos = ri(R, base + ins.c);
+            const pos = Number(ri(R, base + ins.c));
             const t = R[base + ins.d];
             if (typeof t !== 'string') throw typeError('String', typeName(t));
             const at = cpOffset(s, Math.max(pos <= 0 ? 0 : pos - 1, 0));
@@ -1589,39 +1581,10 @@ export class Machine {
           case 48: { // StrRemove
             const s = R[base + ins.b];
             if (typeof s !== 'string') throw typeError('String', typeName(s));
-            const posRaw = ri(R, base + ins.c);
+            const posRaw = Number(ri(R, base + ins.c));
             const pos = posRaw <= 0 ? 0 : posRaw - 1;
-            const count = Math.max(ri(R, base + ins.d), 0);
+            const count = Math.max(Number(ri(R, base + ins.d)), 0);
             put(R, base + ins.a, s.slice(0, cpOffset(s, pos)) + s.slice(cpOffset(s, pos + count))); break;
-          }
-          case 49: case 50: { // StrReplace StrReplaceN
-            const s = R[base + ins.b];
-            if (typeof s !== 'string') throw typeMsg(`$~~ requires a string, got ${typeLabel(s)}`);
-            const rep = R[base + ins.d];
-            if (typeof rep !== 'string') throw typeMsg(`$~~ replacement must be a string, got ${typeLabel(rep)}`);
-            let max = 0;
-            if (ins.op === 50) {
-              max = intFor(R, base + ins.e, '$~~ count');
-              if (max < 0) throw indexMsg(`replacement count must be non-negative, got ${max}`);
-            }
-            const pv = R[base + ins.c];
-            let pat;
-            if (typeof pv === 'string') { if (pv === '') throw indexMsg('$~~ pattern must not be empty'); pat = pv; }
-            else if (tagOf(pv) === T_CHAR) pat = String.fromCodePoint(pv.cp);
-            else throw typeMsg(`$~~ pattern must be a string or char, got ${typeLabel(pv)}`);
-            let r;
-            if (max === 0) r = s.split(pat).join(rep);
-            else {
-              r = ''; let rest = s;
-              for (let n = 0; n < max; n++) {
-                const at = rest.indexOf(pat);
-                if (at < 0) break;
-                r += rest.slice(0, at) + rep;
-                rest = rest.slice(at + pat.length);
-              }
-              r += rest;
-            }
-            put(R, base + ins.a, r); break;
           }
 
           // ── Collections: remove, insert, slice ──────────────────────────
@@ -1643,173 +1606,23 @@ export class Machine {
             else if (t === T_DICT) throw typeMsg(dictNotPositional('d$-[n]', firstKey(coll)));
             else throw typeMsg(`cannot remove from ${typeLabel(coll)} - only arrays, tuples, and strings support $-[i]`);
             if (idx === 0) throw indexZero();
-            const i = idx < 0 ? len + idx : idx - 1;
+            const i = offsetOf(idx, len);
             if (i < 0 || i >= len)
               throw indexMsg(`index out of bounds: index ${idx} for ${t === T_ARRAY ? 'array' : t === T_TUPLE ? 'tuple' : 'string'} of length ${len}`);
             if (t === T_STR) R[base + ins.a] = coll.slice(0, cpOffset(coll, i)) + coll.slice(cpOffset(coll, i + 1));
             else { const own = this.mutAt(R, base + ins.a); release(own.items.splice(i, 1)[0]); }
             break;
           }
-          case 83: { // ArrayRemoveValue — a copy made without make_mut, so not counted, as in Rust
-            const val = R[base + ins.b], coll = R[base + ins.a];
-            switch (tagOf(coll)) {
-              case T_ARRAY: {
-                const items = cloneItems(coll.items);
-                const pos = items.findIndex(v => equals(v, val));
-                if (pos >= 0) release(items.splice(pos, 1)[0]);
-                put(R, base + ins.a, new ZArray(items)); break;
-              }
-              case T_STR: {
-                let cps = codePoints(coll), out = null;
-                if (tagOf(val) === T_CHAR) { const pos = cps.indexOf(val.cp); if (pos >= 0) { cps.splice(pos, 1); out = cps; } }
-                else if (typeof val === 'string') {
-                  const pc = codePoints(val);
-                  if (pc.length > 0) {
-                    for (let i = 0; i + pc.length <= cps.length; i++) {
-                      if (pc.every((c, j) => cps[i + j] === c)) { cps.splice(i, pc.length); out = cps; break; }
-                    }
-                  }
-                } else throw typeMsg(`$- on string requires char or string value, got ${typeLabel(val)}`);
-                if (out !== null) R[base + ins.a] = fromCps(out);
-                break;
-              }
-              case T_DICT: {
-                // `make_mut` on a clone of the register's dictionary: it always has another owner, so it copies, counted.
-                let foundKey, hit = false;
-                for (const [k, v] of coll.map) if (equals(v, val)) { foundKey = k; hit = true; break; }
-                if (hit) {
-                  this.count.copied += coll.map.size;
-                  const map = cloneMap(coll.map);
-                  const removed = map.get(foundKey);
-                  map.delete(foundKey);
-                  release(removed);
-                  put(R, base + ins.a, new ZDict(map));
-                }
-                break;
-              }
-              default: throw typeMsg(`$- requires an array, tuple, or string, got ${typeLabel(coll)}`);
-            }
-            break;
-          }
-          case 84: { // ArrayRemoveAll
-            const val = R[base + ins.b], coll = R[base + ins.a];
-            switch (tagOf(coll)) {
-              case T_ARRAY: case T_TUPLE: {
-                const kept = coll.items.filter(v => !equals(v, val)).map(retain);
-                put(R, base + ins.a, coll.t === T_ARRAY ? new ZArray(kept) : new ZTuple(kept)); break;
-              }
-              case T_STR: {
-                let r;
-                if (tagOf(val) === T_CHAR) r = fromCps(codePoints(coll).filter(c => c !== val.cp));
-                else if (typeof val === 'string') r = val === '' ? coll : coll.split(val).join('');
-                else throw typeMsg(`$-- on string requires char or string value, got ${typeLabel(val)}`);
-                R[base + ins.a] = r; break;
-              }
-              case T_DICT: {
-                const map = new Map();
-                for (const [k, v] of coll.map) if (!equals(v, val)) map.set(k, retain(v));
-                put(R, base + ins.a, new ZDict(map)); break;
-              }
-              default: throw typeMsg(`$-- requires an array, tuple, or string, got ${typeLabel(coll)}`);
-            }
-            break;
-          }
-          case 85: { // ArrayInsert
-            const iv = R[base + ins.b];
-            if (typeof iv !== 'number') throw typeMsg(`$+[i] index must be an integer, got ${typeLabel(iv)}`);
-            if (iv <= 0) throw indexMsg(`$+[i] index must be positive (1-based, use 1 to insert at the beginning), got ${iv}`);
-            const val = R[base + ins.c], coll = R[base + ins.a];
-            switch (tagOf(coll)) {
-              case T_ARRAY: case T_TUPLE: {
-                const what = coll.t === T_ARRAY ? 'array' : 'tuple';
-                if (iv - 1 > coll.items.length) throw indexMsg(`$+[${iv}] index out of bounds for ${what} of length ${coll.items.length}`);
-                // In place when the register is the only owner, as `$-[i]` (BUG-ZYE-014).
-                this.mutAt(R, base + ins.a).items.splice(iv - 1, 0, retain(val)); break;
-              }
-              case T_STR: {
-                const cps = codePoints(coll);
-                if (iv - 1 > cps.length) throw indexMsg(`$+[${iv}] index out of bounds for string of length ${cps.length}`);
-                let piece;
-                if (tagOf(val) === T_CHAR) piece = [val.cp];
-                else if (typeof val === 'string') piece = codePoints(val);
-                else throw typeMsg(`$+[i] on string requires char or string element, got ${typeLabel(val)}`);
-                cps.splice(iv - 1, 0, ...piece);
-                R[base + ins.a] = fromCps(cps); break;
-              }
-              case T_DICT: throw typeMsg('$+[i] is not supported on named tuples — no field name available');
-              default: throw typeMsg(`$+[i] requires an array, tuple, or string, got ${typeLabel(coll)}`);
-            }
-            break;
-          }
-          case 86: case 87: { // ArrayRemoveRange ArrayRemoveCount
-            const lo = intFor(R, base + ins.b, '$-[..] start');
-            const hiOrN = intFor(R, base + ins.b + 1, ins.op === 86 ? '$-[..] end' : '$-[..] count');
-            if (lo <= 0) throw indexMsg(`$-[start..] start must be positive (1-based), got ${lo}`);
-            if (ins.op === 86 && hiOrN <= 0) throw indexMsg(`$-[..end] end must be positive (1-based), got ${hiOrN}`);
-            if (ins.op === 87 && hiOrN < 0) throw indexMsg(`$-[..] count must be non-negative, got ${hiOrN}`);
-            const coll = R[base + ins.a], t = tagOf(coll);
-            const len = t === T_ARRAY || t === T_TUPLE ? coll.items.length : t === T_STR ? charLen(coll) : null;
-            let a = 0, b = 0;
-            if (len !== null) {
-              if (ins.op === 86) [a, b] = rangeBounds(lo, hiOrN, len, false);
-              else {
-                a = lo - 1; b = a + hiOrN;
-                if (a > len || b > len) throw indexMsg(`$-[${lo}:${hiOrN}] out of bounds for collection of length ${len}`);
-              }
-            }
-            switch (t) {
-              case T_ARRAY: case T_TUPLE: {
-                // In place when the register is the only owner (BUG-ZYE-014).
-                if (a < b && b <= coll.items.length) for (const v of this.mutAt(R, base + ins.a).items.splice(a, b - a)) release(v);
-                break;
-              }
-              case T_DICT: throw typeMsg(dictNotPositional('d$-[a..b]', firstKey(coll)));
-              case T_STR: { const cps = codePoints(coll); if (a <= b && b <= cps.length) cps.splice(a, b - a); R[base + ins.a] = fromCps(cps); break; }
-              default: throw typeMsg(`$-[..] requires an array, tuple, or string, got ${typeLabel(coll)}`);
-            }
-            break;
-          }
-          case 89: { // ArraySlice
-            const lo = intFor(R, base + ins.c, 'slice start'), hi = intFor(R, base + ins.c + 1, 'slice end');
-            const coll = R[base + ins.b];
-            let r;
-            switch (tagOf(coll)) {
-              case T_ARRAY: case T_TUPLE: {
-                const sp = sliceSpan(lo, hi, coll.items.length);
-                const items = [];
-                if (sp.up) for (let i = sp.a; i < sp.b; i++) items.push(retain(coll.items[i]));
-                else for (let p = sp.a; p >= sp.b; p--) items.push(retain(coll.items[p - 1]));
-                r = coll.t === T_ARRAY ? new ZArray(items) : new ZTuple(items); break;
-              }
-              case T_DICT: throw typeMsg(dictNotPositional('d$[a..b]', firstKey(coll)));
-              case T_STR: r = strSlice(coll, lo, hi); break;
-              default: throw typeMsg(`cannot slice ${typeLabel(coll)} - only arrays, tuples, named tuples, and strings support slice`);
-            }
-            put(R, base + ins.a, r); break;
-          }
-          case 90: case 91: { // ArraySliceCount StrSliceCount
-            const lo = intFor(R, base + ins.c, 'slice start'), n = intFor(R, base + ins.c + 1, 'slice count');
-            const coll = R[base + ins.b], t = tagOf(coll);
-            let r;
-            if (ins.op === 90 && (t === T_ARRAY || t === T_TUPLE)) {
-              const [a, b] = countSpan(lo, n, coll.items.length);
-              const items = coll.items.slice(a, b).map(retain);
-              r = t === T_ARRAY ? new ZArray(items) : new ZTuple(items);
-            } else if (ins.op === 90 && t === T_DICT) throw typeMsg(dictNotPositional('d$[a..b]', firstKey(coll)));
-            else if (t === T_STR) { const [a, b] = countSpan(lo, n, charLen(coll)); r = coll.slice(cpOffset(coll, a), cpOffset(coll, b)); }
-            else throw typeMsg(`cannot slice ${typeLabel(coll)} - only arrays, tuples, named tuples, and strings support slice`);
-            put(R, base + ins.a, r); break;
-          }
 
           // ── Destructuring the rest, and `\` ─────────────────────────────
           case 107: { // OutputSlotCheck
             const v = R[base + ins.a];
-            if (typeof v !== 'number' && !(ins.b && tagOf(v) === T_TUPLE)) throw typeMsg(`>>~ slot expects Int, got ${typeName(v)}`);
+            if (!isInt(v) && !(ins.b && tagOf(v) === T_TUPLE)) throw typeMsg(`>>~ slot expects Int, got ${typeName(v)}`);
             break;
           }
           case 108: { // Pos
             const v = R[base + ins.b];
-            if (typeof v !== 'number' && !isFloat(v)) throw typeMsg(`unary plus requires numeric operand, got ${typeName(v)}`);
+            if (!isInt(v) && !isFloat(v)) throw typeMsg(`unary plus requires numeric operand, got ${typeName(v)}`);
             put(R, base + ins.a, v); break;
           }
           case 109: { // DestroyLocal
@@ -1833,15 +1646,6 @@ export class Machine {
             }
             put(R, base + ins.a, v); break;
           }
-          case 113: { // DestructureRest
-            const src = R[base + ins.b], t = tagOf(src), trailing = ins.d;
-            const coll = t === T_ARRAY || t === T_TUPLE;
-            const len = coll ? src.items.length : 0;
-            const lo = Math.min(ins.c - 1, len);
-            const end = trailing > 0 && len > lo + trailing ? len - trailing : len;
-            const slice = coll && lo <= end ? src.items.slice(lo, end).map(retain) : [];
-            put(R, base + ins.a, t === T_TUPLE ? new ZTuple(slice) : new ZArray(slice)); break;
-          }
           case 114: { // DestructureTail
             const src = R[base + ins.b], t = tagOf(src), k = ins.c, trailing = ins.e;
             const coll = t === T_ARRAY || t === T_TUPLE;
@@ -1859,61 +1663,24 @@ export class Machine {
           }
 
           // ── Numbers: `#|…|`, bases, formats, precision ──────────────────
-          case 125: { // NumericEval
-            const v = R[base + ins.b];
-            let r;
-            if (typeof v === 'string' && parsePrefixed(v) !== null) {
-              r = parsePrefixed(v); // a text that names its base (D-25)
-            } else if (typeof v === 'string') {
-              const t = v.trim();
-              let n = parseNum(t);
-              if (n === null) { const a = asciiNumber(t); if (a !== null) n = parseNum(a); }
-              r = n === null ? v : 'int' in n ? n.int : new ZFloat(n.float);
-            } else if (typeof v === 'number' || isFloat(v)) r = v;
-            else if (tagOf(v) === T_CHAR) r = v.cp; // a character is its code (D-25)
-            else r = retain(v);
-            put(R, base + ins.a, r); break;
-          }
           case 128: // BaseConvert
             put(R, base + ins.a, baseConvert(R[base + ins.b], ins.c)); break;
           case 137: case 138: { // FmtThousands FmtScientific
             const v = R[base + ins.b];
-            let f;
-            if (typeof v === 'number') f = v;
-            else if (isFloat(v)) f = v.v;
-            else { f = parseF64(asciiDigits(display(v).trim())); if (f === null) throw typeMsg(`format expressions only work with numbers, got ${typeLabel(v)}`); }
+            const f = writtenFrom(v);
+            if (f === null) throw typeMsg(`format expressions only work with numbers, got ${typeLabel(v)}`);
             const s = ins.op === 137 ? fmtThousands(f, ins.c, ins.d) : fmtScientific(f, ins.c, ins.d);
             put(R, base + ins.a, mapNumeralNumber(s, this.mode)); break;
           }
-          case 139: case 144: { // RoundFloat TruncFloat
-            const v = R[base + ins.b], round = ins.op === 139;
-            let f;
-            if (typeof v === 'number') f = v;
-            else if (isFloat(v)) f = v.v;
-            else if (typeof v === 'string') {
-              f = parseF64(asciiDigits(v.trim()));
-              if (f === null) throw parseMsg(`cannot convert string '${v}' to number for ${round ? 'rounding' : 'truncation'}`);
-            } else throw typeMsg(`${round ? 'round' : 'truncate'} expressions only work with numbers or numeric strings, got ${typeLabel(v)}`);
-            put(R, base + ins.a, new ZFloat((round ? roundWritten : truncWritten)(f, ins.c))); break;
-          }
-          case 140: case 141: case 142: case 143: { // FmtThousandsDyn FmtScientificDyn RoundFloatDyn TruncFloatDyn
-            const n = precisionFrom(R[base + (ins.op <= 141 ? ins.d : ins.c)]);
-            const f = numberFrom(R[base + ins.b]);
-            let r;
-            if (ins.op === 140) r = mapNumeralNumber(fmtThousands(f, ins.c, n), this.mode);
-            else if (ins.op === 141) r = mapNumeralNumber(fmtScientific(f, ins.c, n), this.mode);
-            else r = new ZFloat((ins.op === 142 ? roundWritten : truncWritten)(f, n));
-            put(R, base + ins.a, r); break;
-          }
           case 155: { // Sleep
             const v = R[base + ins.a];
-            if (typeof v !== 'number') throw typeMsg(`@~ requires integer milliseconds, got ${typeLabel(v)}`);
+            if (!isInt(v)) throw typeMsg(`@~ requires integer milliseconds, got ${typeLabel(v)}`);
             if (v < 0) throw generic(`@~ requires non-negative duration, got ${v}`);
             frame.ip = ip;
             this.flush();
-            if (!this.host.sleep(v)) {
+            if (!this.host.sleep(Number(v))) {
               if (floor > 0) throw new NotYet('a `@~` that has to wait, inside a sort comparator');
-              this.sleepMs = v;
+              this.sleepMs = Number(v);
               return SLEEP;
             }
             break;
@@ -1922,13 +1689,13 @@ export class Machine {
           // ── Patterns of `??` ────────────────────────────────────────────
           case 120: { // MatchInt
             const v = R[base + ins.a];
-            if (typeof v !== 'number') throw typeError('Int', typeName(v));
+            if (!isInt(v)) throw typeError('Int', typeName(v));
             if (v === ins.b) ip = ins.c;
             break;
           }
           case 121: { // MatchRange
             const v = R[base + ins.a];
-            if (typeof v !== 'number') throw typeMsg('range pattern type mismatch');
+            if (!isInt(v)) throw typeMsg('range pattern type mismatch');
             if (v >= ins.b && v <= ins.c) ip = ins.d;
             break;
           }
@@ -2106,17 +1873,6 @@ export class Machine {
             catch (e) { release(val); throw e; }
             break;
           }
-          case 169: { // IterPairs
-            const x = R[base + ins.b];
-            let v;
-            switch (tagOf(x)) {
-              case T_DICT: v = new ZArray([...x.map].map(([k, y]) => new ZTuple([k, retain(y)]))); break;
-              case T_STR: v = new ZArray(codePoints(x).map(mkChar)); break;
-              case T_ARRAY: case T_TUPLE: v = retain(x); break;
-              default: throw typeMsg(`can only iterate over ranges, arrays, strings, tuples and dictionaries, got ${typeLabel(x)}`);
-            }
-            put(R, base + ins.a, v); break;
-          }
           case 170: // AssertMutable
             if (tagOf(R[base + ins.a]) === T_TUPLE) throw generic(tupleImmutableMsg(strings[ins.b]));
             break;
@@ -2187,19 +1943,6 @@ export class Machine {
             put(R, base + ins.a, mkChar(typeof k === 'number' ? k : k.codePointAt(0)));
             put(R, base + ins.b, this.term().mods?.() ?? 0); break;
           }
-          case 172: { // ShowCursor — `>>~ (row, col)` with nothing to print (D-16)
-            const v = R[base + ins.a];
-            let place;
-            if (tagOf(v) === T_TUPLE && v.items.length === 2) {
-              for (const it of v.items) if (typeof it !== 'number') throw typeMsg(`>>~ slot expects Int, got ${typeName(it)}`);
-              place = v.items;
-            } else throw typeMsg(`${CARET_SHAPE}, got ${typeName(v)}`);
-            const caret = caretOf(place[0], place[1]);
-            if (caret === undefined) throw generic(CARET_RANGE);
-            if (this.tuiOpen === 0) throw generic(CARET_OUTSIDE);
-            this.term().setCaret?.(caret);
-            break;
-          }
           case 160: { // PrintAt
             const { at, style } = extractPos(R[base + ins.a]);
             let text = '';
@@ -2258,6 +2001,11 @@ export class Machine {
             put(R, base + ins.a, r.code === 0 ? r.printed : new ZError(`##IO(${exitFailureMessage(r.code, r.printed)})`)); break;
           }
 
+          // ── Work over a whole value, and the forms written now and then ──
+          case 46: case 49: case 50: case 83: case 84: case 85: case 86: case 87: case 89: case 90: case 91:
+          case 113: case 125: case 139: case 140: case 141: case 142: case 143: case 144: case 169: case 172:
+            this.rare(ins, R, base); break;
+
           default:
             throw new NotYet(`instruction ${ins.op} is not implemented yet`);
         }
@@ -2276,6 +2024,286 @@ export class Machine {
         if (!this.raise(e, kind, floor)) throw e;
         frame = frames[frames.length - 1];
         base = frame.base; ip = frame.ip; ci = frame.ci; code = frame.chunk.code;
+      }
+    }
+  }
+
+  /**
+   * The instructions that walk a whole value, or that a program runs now and then.
+   *
+   * They are out of `exec` for its size: V8 compiles a function only up to 61 440
+   * bytes of bytecode, and one byte past it `exec` runs interpreted, up to eight
+   * times slower (measured 2026-12-25). `tests/test_vm_size.mjs` keeps the room.
+   * One that reads or moves `ip` or the frame cannot live here.
+   */
+  rare(ins, R, base) {
+    switch (ins.op) {
+      case 46: { // StrFindPos
+        const s = R[base + ins.b], pv = R[base + ins.c];
+        const found = [];
+        if (typeof s === 'string') {
+          if (tagOf(pv) === T_CHAR) codePoints(s).forEach((c, i) => { if (c === pv.cp) found.push(i + 1); });
+          else if (typeof pv === 'string') {
+            if (pv === '') throw indexMsg('$?? pattern must not be empty');
+            const sc = codePoints(s), pc = codePoints(pv);
+            for (let i = 0; i + pc.length <= sc.length; i++) {
+              let ok = true;
+              for (let j = 0; j < pc.length; j++) if (sc[i + j] !== pc[j]) { ok = false; break; }
+              if (ok) found.push(i + 1);
+            }
+          } else throw typeMsg(`$?? on string requires char or string value, got ${typeLabel(pv)}`);
+        } else if (tagOf(s) === T_ARRAY || tagOf(s) === T_TUPLE) s.items.forEach((v, i) => { if (equals(v, pv)) found.push(i + 1); });
+        else throw typeMsg(`$?? requires an array, tuple, or string, got ${typeLabel(s)}`);
+        put(R, base + ins.a, new ZArray(found)); break;
+      }
+      case 49: case 50: { // StrReplace StrReplaceN
+        const s = R[base + ins.b];
+        if (typeof s !== 'string') throw typeMsg(`$~~ requires a string, got ${typeLabel(s)}`);
+        const rep = R[base + ins.d];
+        if (typeof rep !== 'string') throw typeMsg(`$~~ replacement must be a string, got ${typeLabel(rep)}`);
+        let max = 0;
+        if (ins.op === 50) {
+          max = intFor(R, base + ins.e, '$~~ count');
+          if (max < 0) throw indexMsg(`replacement count must be non-negative, got ${max}`);
+        }
+        const pv = R[base + ins.c];
+        let pat;
+        if (typeof pv === 'string') { if (pv === '') throw indexMsg('$~~ pattern must not be empty'); pat = pv; }
+        else if (tagOf(pv) === T_CHAR) pat = String.fromCodePoint(pv.cp);
+        else throw typeMsg(`$~~ pattern must be a string or char, got ${typeLabel(pv)}`);
+        let r;
+        if (max === 0) r = s.split(pat).join(rep);
+        else {
+          r = ''; let rest = s;
+          for (let n = 0; n < max; n++) {
+            const at = rest.indexOf(pat);
+            if (at < 0) break;
+            r += rest.slice(0, at) + rep;
+            rest = rest.slice(at + pat.length);
+          }
+          r += rest;
+        }
+        put(R, base + ins.a, r); break;
+      }
+      case 83: { // ArrayRemoveValue — a copy made without make_mut, so not counted, as in Rust
+        const val = R[base + ins.b], coll = R[base + ins.a];
+        switch (tagOf(coll)) {
+          case T_ARRAY: {
+            const items = cloneItems(coll.items);
+            const pos = items.findIndex(v => equals(v, val));
+            if (pos >= 0) release(items.splice(pos, 1)[0]);
+            put(R, base + ins.a, new ZArray(items)); break;
+          }
+          case T_STR: {
+            let cps = codePoints(coll), out = null;
+            if (tagOf(val) === T_CHAR) { const pos = cps.indexOf(val.cp); if (pos >= 0) { cps.splice(pos, 1); out = cps; } }
+            else if (typeof val === 'string') {
+              const pc = codePoints(val);
+              if (pc.length > 0) {
+                for (let i = 0; i + pc.length <= cps.length; i++) {
+                  if (pc.every((c, j) => cps[i + j] === c)) { cps.splice(i, pc.length); out = cps; break; }
+                }
+              }
+            } else throw typeMsg(`$- on string requires char or string value, got ${typeLabel(val)}`);
+            if (out !== null) R[base + ins.a] = fromCps(out);
+            break;
+          }
+          case T_DICT: {
+            // `make_mut` on a clone of the register's dictionary: it always has another owner, so it copies, counted.
+            let foundKey, hit = false;
+            for (const [k, v] of coll.map) if (equals(v, val)) { foundKey = k; hit = true; break; }
+            if (hit) {
+              this.count.copied += coll.map.size;
+              const map = cloneMap(coll.map);
+              const removed = map.get(foundKey);
+              map.delete(foundKey);
+              release(removed);
+              put(R, base + ins.a, new ZDict(map));
+            }
+            break;
+          }
+          default: throw typeMsg(`$- requires an array, tuple, or string, got ${typeLabel(coll)}`);
+        }
+        break;
+      }
+      case 84: { // ArrayRemoveAll
+        const val = R[base + ins.b], coll = R[base + ins.a];
+        switch (tagOf(coll)) {
+          case T_ARRAY: case T_TUPLE: {
+            const kept = coll.items.filter(v => !equals(v, val)).map(retain);
+            put(R, base + ins.a, coll.t === T_ARRAY ? new ZArray(kept) : new ZTuple(kept)); break;
+          }
+          case T_STR: {
+            let r;
+            if (tagOf(val) === T_CHAR) r = fromCps(codePoints(coll).filter(c => c !== val.cp));
+            else if (typeof val === 'string') r = val === '' ? coll : coll.split(val).join('');
+            else throw typeMsg(`$-- on string requires char or string value, got ${typeLabel(val)}`);
+            R[base + ins.a] = r; break;
+          }
+          case T_DICT: {
+            const map = new Map();
+            for (const [k, v] of coll.map) if (!equals(v, val)) map.set(k, retain(v));
+            put(R, base + ins.a, new ZDict(map)); break;
+          }
+          default: throw typeMsg(`$-- requires an array, tuple, or string, got ${typeLabel(coll)}`);
+        }
+        break;
+      }
+      case 85: { // ArrayInsert
+        const iv = R[base + ins.b];
+        if (!isInt(iv)) throw typeMsg(`$+[i] index must be an integer, got ${typeLabel(iv)}`);
+        if (iv <= 0) throw indexMsg(`$+[i] index must be positive (1-based, use 1 to insert at the beginning), got ${iv}`);
+        const val = R[base + ins.c], coll = R[base + ins.a];
+        switch (tagOf(coll)) {
+          case T_ARRAY: case T_TUPLE: {
+            const what = coll.t === T_ARRAY ? 'array' : 'tuple';
+            if (iv > coll.items.length + 1) throw indexMsg(`$+[${iv}] index out of bounds for ${what} of length ${coll.items.length}`);
+            // In place when the register is the only owner, as `$-[i]` (BUG-ZYE-014).
+            this.mutAt(R, base + ins.a).items.splice(iv - 1, 0, retain(val)); break;
+          }
+          case T_STR: {
+            const cps = codePoints(coll);
+            if (iv > cps.length + 1) throw indexMsg(`$+[${iv}] index out of bounds for string of length ${cps.length}`);
+            let piece;
+            if (tagOf(val) === T_CHAR) piece = [val.cp];
+            else if (typeof val === 'string') piece = codePoints(val);
+            else throw typeMsg(`$+[i] on string requires char or string element, got ${typeLabel(val)}`);
+            cps.splice(iv - 1, 0, ...piece);
+            R[base + ins.a] = fromCps(cps); break;
+          }
+          case T_DICT: throw typeMsg('$+[i] is not supported on named tuples — no field name available');
+          default: throw typeMsg(`$+[i] requires an array, tuple, or string, got ${typeLabel(coll)}`);
+        }
+        break;
+      }
+      case 86: case 87: { // ArrayRemoveRange ArrayRemoveCount
+        const lo = intFor(R, base + ins.b, '$-[..] start');
+        const hiOrN = intFor(R, base + ins.b + 1, ins.op === 86 ? '$-[..] end' : '$-[..] count');
+        if (lo <= 0) throw indexMsg(`$-[start..] start must be positive (1-based), got ${lo}`);
+        if (ins.op === 86 && hiOrN <= 0) throw indexMsg(`$-[..end] end must be positive (1-based), got ${hiOrN}`);
+        if (ins.op === 87 && hiOrN < 0) throw indexMsg(`$-[..] count must be non-negative, got ${hiOrN}`);
+        const coll = R[base + ins.a], t = tagOf(coll);
+        const len = t === T_ARRAY || t === T_TUPLE ? coll.items.length : t === T_STR ? charLen(coll) : null;
+        let a = 0, b = 0;
+        if (len !== null) {
+          if (ins.op === 86) [a, b] = rangeBounds(lo, hiOrN, len, false);
+          else {
+            a = Number(lo) - 1; b = a + Number(hiOrN);
+            if (a > len || b > len) throw indexMsg(`$-[${lo}:${hiOrN}] out of bounds for collection of length ${len}`);
+          }
+        }
+        switch (t) {
+          case T_ARRAY: case T_TUPLE: {
+            // In place when the register is the only owner (BUG-ZYE-014).
+            if (a < b && b <= coll.items.length) for (const v of this.mutAt(R, base + ins.a).items.splice(a, b - a)) release(v);
+            break;
+          }
+          case T_DICT: throw typeMsg(dictNotPositional('d$-[a..b]', firstKey(coll)));
+          case T_STR: { const cps = codePoints(coll); if (a <= b && b <= cps.length) cps.splice(a, b - a); R[base + ins.a] = fromCps(cps); break; }
+          default: throw typeMsg(`$-[..] requires an array, tuple, or string, got ${typeLabel(coll)}`);
+        }
+        break;
+      }
+      case 89: { // ArraySlice
+        const lo = intFor(R, base + ins.c, 'slice start'), hi = intFor(R, base + ins.c + 1, 'slice end');
+        const coll = R[base + ins.b];
+        let r;
+        switch (tagOf(coll)) {
+          case T_ARRAY: case T_TUPLE: {
+            const sp = sliceSpan(lo, hi, coll.items.length);
+            const items = [];
+            if (sp.up) for (let i = sp.a; i < sp.b; i++) items.push(retain(coll.items[i]));
+            else for (let p = sp.a; p >= sp.b; p--) items.push(retain(coll.items[p - 1]));
+            r = coll.t === T_ARRAY ? new ZArray(items) : new ZTuple(items); break;
+          }
+          case T_DICT: throw typeMsg(dictNotPositional('d$[a..b]', firstKey(coll)));
+          case T_STR: r = strSlice(coll, lo, hi); break;
+          default: throw typeMsg(`cannot slice ${typeLabel(coll)} - only arrays, tuples, named tuples, and strings support slice`);
+        }
+        put(R, base + ins.a, r); break;
+      }
+      case 90: case 91: { // ArraySliceCount StrSliceCount
+        const lo = intFor(R, base + ins.c, 'slice start'), n = intFor(R, base + ins.c + 1, 'slice count');
+        const coll = R[base + ins.b], t = tagOf(coll);
+        let r;
+        if (ins.op === 90 && (t === T_ARRAY || t === T_TUPLE)) {
+          const [a, b] = countSpan(lo, n, coll.items.length);
+          const items = coll.items.slice(a, b).map(retain);
+          r = t === T_ARRAY ? new ZArray(items) : new ZTuple(items);
+        } else if (ins.op === 90 && t === T_DICT) throw typeMsg(dictNotPositional('d$[a..b]', firstKey(coll)));
+        else if (t === T_STR) { const [a, b] = countSpan(lo, n, charLen(coll)); r = coll.slice(cpOffset(coll, a), cpOffset(coll, b)); }
+        else throw typeMsg(`cannot slice ${typeLabel(coll)} - only arrays, tuples, named tuples, and strings support slice`);
+        put(R, base + ins.a, r); break;
+      }
+      case 113: { // DestructureRest
+        const src = R[base + ins.b], t = tagOf(src), trailing = ins.d;
+        const coll = t === T_ARRAY || t === T_TUPLE;
+        const len = coll ? src.items.length : 0;
+        const lo = Math.min(ins.c - 1, len);
+        const end = trailing > 0 && len > lo + trailing ? len - trailing : len;
+        const slice = coll && lo <= end ? src.items.slice(lo, end).map(retain) : [];
+        put(R, base + ins.a, t === T_TUPLE ? new ZTuple(slice) : new ZArray(slice)); break;
+      }
+      case 125: { // NumericEval
+        const v = R[base + ins.b];
+        let r;
+        if (typeof v === 'string' && parsePrefixed(v) !== null) {
+          r = parsePrefixed(v); // a text that names its base (D-25)
+        } else if (typeof v === 'string') {
+          const t = v.trim();
+          let n = parseNum(t);
+          if (n === null) { const a = asciiNumber(t); if (a !== null) n = parseNum(a); }
+          r = n === null ? v : 'int' in n ? n.int : new ZFloat(n.float);
+        } else if (isInt(v) || isFloat(v)) r = v;
+        else if (tagOf(v) === T_CHAR) r = v.cp; // a character is its code (D-25)
+        else r = retain(v);
+        put(R, base + ins.a, r); break;
+      }
+      case 139: case 144: { // RoundFloat TruncFloat
+        const v = R[base + ins.b], round = ins.op === 139;
+        let f;
+        if (isInt(v)) f = Number(v);
+        else if (isFloat(v)) f = v.v;
+        else if (typeof v === 'string') {
+          f = parseF64(asciiDigits(v.trim()));
+          if (f === null) throw parseMsg(`cannot convert string '${v}' to number for ${round ? 'rounding' : 'truncation'}`);
+        } else throw typeMsg(`${round ? 'round' : 'truncate'} expressions only work with numbers or numeric strings, got ${typeLabel(v)}`);
+        put(R, base + ins.a, new ZFloat((round ? roundWritten : truncWritten)(f, ins.c))); break;
+      }
+      case 140: case 141: case 142: case 143: { // FmtThousandsDyn FmtScientificDyn RoundFloatDyn TruncFloatDyn
+        const n = precisionFrom(R[base + (ins.op <= 141 ? ins.d : ins.c)]);
+        const src = R[base + ins.b];
+        const f = ins.op <= 141 ? writtenFrom(src) : numberFrom(src);
+        if (f === null) throw typeMsg(`format expressions only work with numbers, got ${typeLabel(src)}`);
+        let r;
+        if (ins.op === 140) r = mapNumeralNumber(fmtThousands(f, ins.c, n), this.mode);
+        else if (ins.op === 141) r = mapNumeralNumber(fmtScientific(f, ins.c, n), this.mode);
+        else r = new ZFloat((ins.op === 142 ? roundWritten : truncWritten)(f, n));
+        put(R, base + ins.a, r); break;
+      }
+      case 169: { // IterPairs
+        const x = R[base + ins.b];
+        let v;
+        switch (tagOf(x)) {
+          case T_DICT: v = new ZArray([...x.map].map(([k, y]) => new ZTuple([k, retain(y)]))); break;
+          case T_STR: v = new ZArray(codePoints(x).map(mkChar)); break;
+          case T_ARRAY: case T_TUPLE: v = retain(x); break;
+          default: throw typeMsg(`can only iterate over ranges, arrays, strings, tuples and dictionaries, got ${typeLabel(x)}`);
+        }
+        put(R, base + ins.a, v); break;
+      }
+      case 172: { // ShowCursor — `>>~ (row, col)` with nothing to print (D-16)
+        const v = R[base + ins.a];
+        let place;
+        if (tagOf(v) === T_TUPLE && v.items.length === 2) {
+          for (const it of v.items) if (!isInt(it)) throw typeMsg(`>>~ slot expects Int, got ${typeName(it)}`);
+          place = v.items;
+        } else throw typeMsg(`${CARET_SHAPE}, got ${typeName(v)}`);
+        const caret = caretOf(Number(place[0]), Number(place[1]));
+        if (caret === undefined) throw generic(CARET_RANGE);
+        if (this.tuiOpen === 0) throw generic(CARET_OUTSIDE);
+        this.term().setCaret?.(caret);
+        break;
       }
     }
   }
@@ -2353,7 +2381,7 @@ export class Machine {
           this.mutAt(holder, key).map.set(step, val);
           return;
         }
-        if (typeof step === 'number' && !single) throw typeMsg(dictNotPositional('d[n>…]$~ value', firstKey(col)));
+        if (isInt(step) && !single) throw typeMsg(dictNotPositional('d[n>…]$~ value', firstKey(col)));
         if (!single) throw typeMsg(`a navigation step is a position (Int) or a dictionary key (String), got ${typeLabel(step)}`);
         throw typeMsg(dictNotPositional('d[n]$~ value', firstKey(col)));
       }
@@ -2365,7 +2393,7 @@ export class Machine {
   // ── std/ natives (stdlib_builtins.rs) ─────────────────────────────────────
 
   builtin(id, args) {
-    const f = i => (typeof args[i] === 'number' ? args[i] : isFloat(args[i]) ? args[i].v : null);
+    const f = i => (isInt(args[i]) ? Number(args[i]) : isFloat(args[i]) ? args[i].v : null);
     const typeErr = name => generic(`mat::${name}: incompatible argument type(s) ${args.map(typeLabel).join(', ')}`);
     const unary = (name, fn) => { const x = f(0); if (x === null) throw typeErr(name); return new ZFloat(fn(x)); };
     switch (id) {
@@ -2393,7 +2421,7 @@ export class Machine {
       case 15: return unary('sigmoid', x => 1 / (1 + Math.exp(-x)));
       case 16: {
         const x = args[0];
-        if (typeof x === 'number') return Math.abs(x);
+        if (isInt(x)) return absInt(x);
         if (isFloat(x)) return new ZFloat(Math.abs(x.v));
         throw typeErr('abs');
       }
@@ -2401,7 +2429,7 @@ export class Machine {
         const name = id === 17 ? 'max' : 'min';
         if (args.length < 2) throw typeErr(name);
         const a = args[0], b = args[1];
-        if (typeof a === 'number' && typeof b === 'number') return id === 17 ? Math.max(a, b) : Math.min(a, b);
+        if (isInt(a) && isInt(b)) return id === 17 ? (b > a ? b : a) : (b < a ? b : a);
         const x = f(0), y = f(1);
         if (x === null || y === null) throw typeErr(name);
         return new ZFloat(id === 17 ? rustMax(x, y) : rustMin(x, y));
@@ -2411,19 +2439,19 @@ export class Machine {
       case 21: return unary('round', roundHalfAway);
       case 100: { // random::entero
         const lo = args[0], hi = args[1];
-        if (typeof lo !== 'number' || typeof hi !== 'number' || hi < lo) throw generic('random::entero: expected (###, ###) with max >= min');
-        const range = BigInt(hi - lo + 1);
-        return lo + Number(this.rngNext() % range);
+        if (!isInt(lo) || !isInt(hi) || hi < lo) throw generic('random::entero: expected (###, ###) with max >= min');
+        const range = BigInt(hi) - BigInt(lo) + 1n;
+        return fit(BigInt(lo) + this.rngNext() % range);
       }
       case 101: { // random::rango
         const n = args[0];
-        if (typeof n !== 'number' || n <= 0) throw generic('random::rango: expected positive ###');
-        return Number(this.rngNext() % BigInt(n));
+        if (!isInt(n) || n <= 0) throw generic('random::rango: expected positive ###');
+        return fit(this.rngNext() % BigInt(n));
       }
       case 102: return new ZFloat((Number(this.rngNext() % 201n) - 100) / 1000); // random::peso_f64
       case 103: { // random::semilla
         const n = args[0];
-        if (typeof n !== 'number') throw generic('random::semilla: expected ###');
+        if (!isInt(n)) throw generic('random::semilla: expected ###');
         this.rng = rngState(BigInt.asUintN(64, BigInt(n)));
         return UNIT;
       }
@@ -2482,14 +2510,14 @@ function truthy(v) {
 // comes back through `rf2b` so the hot path allocates nothing.
 let rf2b = 0;
 function rf2(x, y, op) {
-  const a = typeof x === 'number' ? x : isFloat(x) ? x.v : null;
-  const b = typeof y === 'number' ? y : isFloat(y) ? y.v : null;
+  const a = typeof x === 'number' ? x : isFloat(x) ? x.v : typeof x === 'bigint' ? Number(x) : null;
+  const b = typeof y === 'number' ? y : isFloat(y) ? y.v : typeof y === 'bigint' ? Number(y) : null;
   if (a === null || b === null) throw typeMsg(arithTypeError(op, x, y));
   rf2b = b;
   return a;
 }
 function rf(x) {
-  if (typeof x === 'number') return x;
+  if (isInt(x)) return Number(x);
   if (isFloat(x)) return x.v;
   throw typeError('Float', typeName(x));
 }
@@ -2545,7 +2573,7 @@ function validateInput(s, kind) {
     case 'Float': {
       const n = parseNum(asciiDigits(s));
       if (n === null) return bad();
-      return { ok: true, value: new ZFloat('int' in n ? n.int : n.float) };
+      return { ok: true, value: new ZFloat('int' in n ? Number(n.int) : n.float) };
     }
     case 'Decimal': {
       const t = asciiDigits(s);
@@ -2559,13 +2587,13 @@ function validateInput(s, kind) {
         else return bad();
       }
       if (fracD > kind.decimals || intD + fracD > kind.total) return bad();
-      return { ok: true, value: new ZFloat('int' in n ? n.int : n.float) };
+      return { ok: true, value: new ZFloat('int' in n ? Number(n.int) : n.float) };
     }
     case 'Int': {
       const t = asciiDigits(s);
       if (!/^[+-]?[0-9]+$/.test(t)) return bad();
-      const n = Number(t) + 0;
-      if (!Number.isSafeInteger(n)) return bad();
+      const n = readInt(t);
+      if (n === null) return bad();
       if (kind.maxDigits != null && t.replace(/[^0-9]/g, '').length > kind.maxDigits) return bad();
       return { ok: true, value: n };
     }

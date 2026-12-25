@@ -11,6 +11,7 @@
 // keeps every operand read in the dispatch loop monomorphic.
 
 import { OP, OPS } from './isa.js';
+import { isInt, parseJson, readInt } from '../int64.js';
 
 class Ins {
   constructor(op) { this.op = op; this.a = 0; this.b = 0; this.c = 0; this.d = 0; this.e = 0; this.f = 0; this.g = 0; }
@@ -30,7 +31,7 @@ function operand(type, raw, where) {
   switch (type) {
     case 'f64': return floatOf(raw, where);
     case 'i64':
-      if (!Number.isSafeInteger(raw)) throw new Error(`${where}: integer constant ${raw} is outside ±(2^53−1)`);
+      if (!isInt(raw)) throw new Error(`${where}: not an integer constant: ${String(raw)}`);
       return raw;
     case 'char': return raw.codePointAt(0);
     case 'Option<Reg>': return raw === null ? -1 : raw;
@@ -85,7 +86,8 @@ function globalInit(g) {
 
 /** Load a CompiledProgram from the JSON `zyb_dump` writes. */
 export function loadProgram(json) {
-  const p = typeof json === 'string' ? JSON.parse(json) : json;
+  // An integer constant past 2^53 has to arrive exact.
+  const p = typeof json === 'string' ? parseJson(json, t => readInt(t) ?? Number(t)) : json;
   return {
     main: chunk(p.main, -1),
     functions: p.functions.map((c, i) => chunk(c, i)),

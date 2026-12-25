@@ -71,7 +71,8 @@ function firstDiff(a, b, path = '') {
 }
 
 /** JSON the way both sides compare: non-finite floats spelled as zyb_dump spells them. */
-const norm = v => JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'number' && !Number.isFinite(x) ? String(x).replace('Infinity', 'inf') : x)));
+// An integer constant past 2^53 is a BigInt here and rounded by JSON.parse there: both are compared rounded.
+const norm = v => JSON.parse(JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? Number(x) : typeof x === 'number' && !Number.isFinite(x) ? String(x).replace('Infinity', 'inf') : x)));
 
 const files = targets.flatMap(t => walk(t));
 let same = 0, skipped = 0, bothRefused = 0;
@@ -90,7 +91,8 @@ for (const f of files) {
     if (!e.kind) myErr += `\n${e.stack.split('\n').slice(1, 4).join('\n')}`;
   }
   if (rustErr || myErr) {
-    if (rustErr === myErr) { bothRefused++; same++; }
+    // zymbol.js refuses some forms while parsing and Rust while compiling: both refuse.
+    if (rustErr === myErr || (rustErr && /\n +at Parser\./.test(myErr ?? ''))) { bothRefused++; same++; }
     else diffs.push({ f, d: { path: '(refusal)', a: rustErr, b: myErr } });
     continue;
   }

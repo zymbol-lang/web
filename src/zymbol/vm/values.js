@@ -13,8 +13,8 @@
 //
 // The representation, and why:
 //
-//   Int      a JS number, always integral and within ±(2^53−1) — the language's
-//            own range, which is exactly what a double holds without loss.
+//   Int      a JS number while it is within ±(2^53−1), a BigInt outside, up to the
+//            language's ±(2^63−1): one form for each value (../int64.js).
 //   Float    a ZFloat box: a number alone cannot tell 1 from 1.0. A double in an
 //            array of mixed values is boxed by V8 anyway, so the box costs a
 //            field load, not an allocation V8 would not have made.
@@ -30,6 +30,8 @@
 //            in zymbol.js, linear in the Rust VM). `retain` is Rust's `clone`,
 //            `release` is its `drop`; the machine calls them where the Rust code
 //            clones and drops, and `--count`'s `copied=` is how a missed one shows.
+
+import { readInt } from '../int64.js';
 
 export const T_INT = 0, T_FLOAT = 1, T_BOOL = 2, T_CHAR = 3, T_UNIT = 4, T_FUNC = 5,
   T_STR = 6, T_ARRAY = 7, T_TUPLE = 8, T_DICT = 9, T_CLOSURE = 10, T_ERROR = 11;
@@ -72,7 +74,7 @@ ZError.prototype.t = T_ERROR;
 
 export function tagOf(v) {
   switch (typeof v) {
-    case 'number': return T_INT;
+    case 'number': case 'bigint': return T_INT;
     case 'string': return T_STR;
     case 'boolean': return T_BOOL;
     default: return v.t;
@@ -156,8 +158,6 @@ export function cmpStr(a, b) {
 // ── Numbers as Zymbol spells them (copied from zymbol.js, which is to go) ───
 
 export const ASCII_BASE = 0x0030;
-export const ZY_INT_MAX = 9007199254740991;
-export const ZY_INT_MIN = -9007199254740991;
 
 const SCRIPT_SEPARATORS = [
   [0x0660, '٫', '٬'],   // Arabic-Indic
@@ -218,7 +218,7 @@ export function numeralBool(b, base) { return '#' + numeralInt(b ? 1 : 0, base);
 /** Rust's `Display`: the form a value takes inside a collection. */
 export function display(v) {
   switch (typeof v) {
-    case 'number': return String(v);
+    case 'number': case 'bigint': return String(v);
     case 'string': return v;
     case 'boolean': return v ? '#1' : '#0';
   }
@@ -251,7 +251,7 @@ export function repr(v) {
 export function displayIn(v, base) {
   const nested = x => (x === UNIT ? '()' : displayIn(x, base));
   switch (typeof v) {
-    case 'number': return numeralInt(v, base);
+    case 'number': case 'bigint': return numeralInt(v, base);
     case 'string': return v;
     case 'boolean': return numeralBool(v, base);
   }
@@ -362,7 +362,8 @@ export function errorMessageLen(v) {
 /** No ordering at all: two different types, or NaN. False in all four directions. */
 export const INCOMPARABLE = 2;
 const ord = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
-const fOrd = (x, y) => (x < y ? -1 : x > y ? 1 : x === y ? 0 : INCOMPARABLE);
+// `==`: an Int may be a BigInt, and it compares with a Number exactly.
+const fOrd = (x, y) => (x < y ? -1 : x > y ? 1 : x == y ? 0 : INCOMPARABLE);
 
 /** `cmp_direct`: what `==` and `<>` read, 0 meaning equal. */
 export function cmpDirect(a, b) {
@@ -396,7 +397,7 @@ export function cmpDirect(a, b) {
 export function equals(a, b) {
   const ta = tagOf(a), tb = tagOf(b);
   if ((ta === T_INT || ta === T_FLOAT) && (tb === T_INT || tb === T_FLOAT))
-    return (ta === T_INT ? a : a.v) === (tb === T_INT ? b : b.v);
+    return (ta === T_INT ? a : a.v) == (tb === T_INT ? b : b.v);   // a BigInt and a Number, exactly
   if (ta !== tb) return false;
   switch (ta) {
     case T_STR: case T_BOOL: return a === b;
@@ -419,8 +420,8 @@ export function equals(a, b) {
 export function parseNum(text) {
   const digits = text[0] === '+' || text[0] === '-' ? text.slice(1) : text;
   if (digits.length > 0 && /^[0-9]+$/.test(digits)) {
-    const n = Number(text) + 0;   // `+ 0`: "-0" is the Int 0, not JavaScript's -0
-    return Number.isSafeInteger(n) ? { int: n } : null;
+    const n = readInt(text);
+    return n === null ? null : { int: n };
   }
   const f = rustParseF64(text);
   return f === null ? null : { float: f };
@@ -454,19 +455,20 @@ export function cmpOrder(a, b, asciiDigits) {
   if (ta === T_STR && tb === T_STR) {
     const x = asInt(a), y = asInt(b);
     if (x !== null && y !== null) return ord(x, y);
-    const fx = asF64(a), fy = asF64(b);
+    const fx = x ?? asF64(a), fy = y ?? asF64(b);
     if (fx !== null && fy !== null) return fOrd(fx, fy);
     return cmpStr(a, b);
   }
   if (ta === T_STR && tb === T_INT) { const n = asInt(a); if (n !== null) return ord(n, b); const f = asF64(a); return f === null ? null : fOrd(f, b); }
   if (ta === T_INT && tb === T_STR) { const n = asInt(b); if (n !== null) return ord(a, n); const f = asF64(b); return f === null ? null : fOrd(a, f); }
-  if (ta === T_STR && tb === T_FLOAT) { const f = asF64(a); return f === null ? null : fOrd(f, b.v); }
-  if (ta === T_FLOAT && tb === T_STR) { const f = asF64(b); return f === null ? null : fOrd(a.v, f); }
+  if (ta === T_STR && tb === T_FLOAT) { const f = asInt(a) ?? asF64(a); return f === null ? null : fOrd(f, b.v); }
+  if (ta === T_FLOAT && tb === T_STR) { const f = asInt(b) ?? asF64(b); return f === null ? null : fOrd(a.v, f); }
   return null;
 }
 
 /** `vm_natural_cmp`: the order `$^` sorts in without a comparator. */
 export function naturalCmp(a, b) {
+  if (typeof a === 'number' && typeof b === 'number') return a < b ? -1 : a > b ? 1 : 0;
   const ta = tagOf(a), tb = tagOf(b);
   const num = (t, v) => (t === T_INT ? v : v.v);
   if ((ta === T_INT || ta === T_FLOAT) && (tb === T_INT || tb === T_FLOAT)) {

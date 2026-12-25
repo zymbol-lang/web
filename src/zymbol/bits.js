@@ -6,11 +6,11 @@
 // module, and the VM reaches them through that module.
 //
 // An integer of Zymbol has no width: the bits are those of a NON-NEGATIVE
-// integer up to 2⁵³ − 1, and `not` and `signed` take the width they need. A
+// integer up to 2⁶³ − 1, and `not` and `signed` take the width they need. A
 // Char is its code (D-25). JavaScript's bitwise operators work on 32 bits, so
 // everything goes through BigInt.
 
-const MAX = 9007199254740991n;
+import { ZY_INT_MAX as MAX, fit } from './int64.js';
 
 /** The functions and their arities. */
 export const FUNCTIONS = new Map([
@@ -32,45 +32,45 @@ export function call(f, args) {
   };
   const bitsOf = a => {
     const n = int(a);
-    if (n < 0n) fail(`bits::${f}: ${n} is out of range: bits are taken of integers from 0 to 9007199254740991`);
+    if (n < 0n) fail(`bits::${f}: ${n} is out of range: bits are taken of integers from 0 to 9223372036854775807`);
     return n;
   };
   const width = a => {
     const w = int(a);
-    if (w < 1n || w > 53n) fail(`bits::${f}: a width of ${w} bits is out of range: it goes from 1 to 53`);
+    if (w < 1n || w > 63n) fail(`bits::${f}: a width of ${w} bits is out of range: it goes from 1 to 63`);
     return w;
   };
   const size = k => {
-    if (k < 1n || k > 6n) fail(`bits::${f}: ${k} bytes is out of range: a word goes from 1 to 6`);
+    if (k < 1n || k > 8n) fail(`bits::${f}: ${k} bytes is out of range: a word goes from 1 to 8`);
     return k;
   };
   const [a, b] = args;
   switch (f) {
-    case 'and': return { int: Number(bitsOf(a) & bitsOf(b)) };
-    case 'or': return { int: Number(bitsOf(a) | bitsOf(b)) };
-    case 'xor': return { int: Number(bitsOf(a) ^ bitsOf(b)) };
+    case 'and': return { int: fit(bitsOf(a) & bitsOf(b)) };
+    case 'or': return { int: fit(bitsOf(a) | bitsOf(b)) };
+    case 'xor': return { int: fit(bitsOf(a) ^ bitsOf(b)) };
     case 'shl': case 'shr': {
       const n = bitsOf(a);
       const k = int(b);
       if (k < 0n) fail(`bits::${f}: a shift of ${k} is out of range: it goes from 0`);
-      if (f === 'shr') return { int: Number(k >= 63n ? 0n : n >> k) };
+      if (f === 'shr') return { int: fit(k >= 63n ? 0n : n >> k) };
       if (n === 0n) return { int: 0 };
-      if (k >= 53n || (n << k) > MAX) fail(`integer overflow: bits::shl(${n}, ${k})`);
-      return { int: Number(n << k) };
+      if (k >= 63n || (n << k) > MAX) fail(`integer overflow: bits::shl(${n}, ${k})`);
+      return { int: fit(n << k) };
     }
     case 'not': {
       const n = bitsOf(a);
       const w = width(b);
       const mask = (1n << w) - 1n;
       if (n > mask) fail(`bits::${f}: ${n} is out of range for ${w} bits`);
-      return { int: Number(mask ^ n) };
+      return { int: fit(mask ^ n) };
     }
     case 'signed': {
       const n = bitsOf(a);
       const w = width(b);
       const top = 1n << w;
       if (n >= top) fail(`bits::${f}: ${n} is out of range for ${w} bits`);
-      return { int: Number(n >= top / 2n ? n - top : n) };
+      return { int: fit(n >= top / 2n ? n - top : n) };
     }
     case 'to_le': case 'to_be': {
       const n = bitsOf(a);
@@ -95,7 +95,9 @@ export function call(f, args) {
       }
       size(BigInt(bytes.length));
       if (f === 'from_le') bytes.reverse();
-      return { int: Number(bytes.reduce((acc, byte) => acc * 256n + byte, 0n)) };
+      const n = fit(bytes.reduce((acc, byte) => acc * 256n + byte, 0n));
+      if (n === null) fail(`bits::${f}: those 8 bytes are out of range: they name a number past 9223372036854775807`);
+      return { int: n };
     }
   }
   return fail(`bits::${f}: no such function`);
