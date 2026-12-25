@@ -51,7 +51,7 @@ ucieczka(cr, ci) {
     // jest tym skalowany, żeby zbiór wyszedł okrągły.
     szerokość = 2.7
     wysokość  = wiersze * szerokość * 2.5 / kolumny
-    środek    = wiersze / 2 + 1
+    środek    = wiersze /! 2 + 1
 
     @ y:1..środek {
         lustro = wiersze + 1 - y
@@ -62,7 +62,7 @@ ucieczka(cr, ci) {
             znak = '@'
             barwa = 231
             ? n <> 0 {
-                krok = n / 4 + 1
+                krok = n /! 4 + 1
                 ? krok > 9 { krok = 9 }
                 znak  = rampa[krok]
                 barwa = barwy[krok]

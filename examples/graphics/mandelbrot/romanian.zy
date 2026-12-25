@@ -52,7 +52,7 @@ evadare(cr, ci) {
     // verticală se scalează cu asta, ca mulțimea să iasă rotundă.
     lățime   = 2.7
     înălțime = rânduri * lățime * 2.5 / coloane
-    mijloc   = rânduri / 2 + 1
+    mijloc   = rânduri /! 2 + 1
 
     @ y:1..mijloc {
         oglindă = rânduri + 1 - y
@@ -63,7 +63,7 @@ evadare(cr, ci) {
             semn  = '@'
             nuanță = 231
             ? n <> 0 {
-                pas = n / 4 + 1
+                pas = n /! 4 + 1
                 ? pas > 9 { pas = 9 }
                 semn   = rampă[pas]
                 nuanță = nuanțe[pas]

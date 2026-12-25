@@ -54,7 +54,7 @@ waripo(cr, ci) {
     // hwei thë hɨpɨ pëhëtëo thë morayoma.
     patapë   = 2.7
     hɨramapë = mãyõ * patapë * 2.5 / hetupë
-    pei      = mãyõ / 2 + 1
+    pei      = mãyõ /! 2 + 1
 
     @ y:1..pei {
         mãyõmɨ = mãyõ + 1 - y
@@ -65,7 +65,7 @@ waripo(cr, ci) {
             mesi = '@'
             ũxi  = 231
             ? n <> 0 {
-                nahi = n / 4 + 1
+                nahi = n /! 4 + 1
                 ? nahi > 9 { nahi = 9 }
                 mesi = mesipë[nahi]
                 ũxi  = ũxipë[nahi]

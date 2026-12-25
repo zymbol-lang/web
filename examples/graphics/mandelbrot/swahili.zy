@@ -51,7 +51,7 @@ toroka(cr, ci) {
     // hupunguzwa kwa hiyo ili seti itoke duara.
     upanaRamani = 2.7
     kimoRamani  = mistari * upanaRamani * 2.5 / safu
-    katikati    = mistari / 2 + 1
+    katikati    = mistari /! 2 + 1
 
     @ y:1..katikati {
         kioo = mistari + 1 - y
@@ -62,7 +62,7 @@ toroka(cr, ci) {
             alama = '@'
             rangi = 231
             ? n <> 0 {
-                hatua = n / 4 + 1
+                hatua = n /! 4 + 1
                 ? hatua > 9 { hatua = 9 }
                 alama = mteremko[hatua]
                 rangi = rangiZote[hatua]

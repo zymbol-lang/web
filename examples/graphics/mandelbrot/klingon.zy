@@ -49,7 +49,7 @@ nargh(cr, ci) {
     // ghomvam moQ rurmeH.
     Dop_chuq = 2.7
     ab_chuq  = tlheghmey * Dop_chuq * 2.5 / naQmey
-    botlh    = tlheghmey / 2 + 1
+    botlh    = tlheghmey /! 2 + 1
 
     @ y:1..botlh {
         leghwI = tlheghmey + 1 - y
@@ -60,7 +60,7 @@ nargh(cr, ci) {
             Degh  = '@'
             rItlh = 231
             ? n <> 0 {
-                qam = n / 4 + 1
+                qam = n /! 4 + 1
                 ? qam > 9 { qam = 9 }
                 Degh  = Deghmey[qam]
                 rItlh = rItlhmey[qam]

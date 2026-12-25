@@ -53,7 +53,7 @@ dogde(cr, ci) {
     // dariindi ndii ina ɓettiree ɗum ngam dental ngal yaltude ko taariingal.
     yaajolNokku = 2.7
     juutolNokku = diide * yaajolNokku * 2.5 / tuggorɗe
-    hakkunde    = diide / 2 + 1
+    hakkunde    = diide /! 2 + 1
 
     @ y:1..hakkunde {
         daarorgal = diide + 1 - y
@@ -64,7 +64,7 @@ dogde(cr, ci) {
             maande = '@'
             noone  = 231
             ? n <> 0 {
-                tappol = n / 4 + 1
+                tappol = n /! 4 + 1
                 ? tappol > 9 { tappol = 9 }
                 maande = maandeeji[tappol]
                 noone  = nooneeji[tappol]

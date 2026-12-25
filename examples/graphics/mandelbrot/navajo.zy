@@ -55,7 +55,7 @@ dilwo(cr, ci) {
     // hááhwiidoo'ááł éí bee áltso, áko ałhąąh nímazgo hazlį́į́'.
     niteelí = 2.7
     nineezí = ałhąąh * niteelí * 2.5 / ałnááná
-    ałníi'  = ałhąąh / 2 + 1
+    ałníi'  = ałhąąh /! 2 + 1
 
     @ y:1..ałníi' {
         aganitsoos = ałhąąh + 1 - y
@@ -66,7 +66,7 @@ dilwo(cr, ci) {
             naaltsoos = '@'
             bikédzoí  = 231
             ? n <> 0 {
-                nináltsood = n / 4 + 1
+                nináltsood = n /! 4 + 1
                 ? nináltsood > 9 { nináltsood = 9 }
                 naaltsoos = bee'ak'e'elchi[nináltsood]
                 bikédzoí  = bikédzo[nináltsood]

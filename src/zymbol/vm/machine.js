@@ -25,6 +25,7 @@ import {
 } from './values.js';
 import { asciiDigits, asciiNumber } from './digits.js';
 import { baseString, parseBaseText, parsePrefixed, isCharCode } from '../bases.js';
+import { intDiv, intDivRefusal } from '../intdiv.js';
 import { roundHalfAway, roundWritten, truncWritten, fmtThousands, fmtScientific } from './format.js';
 import { makeStdlib, BRIDGED } from './stdlib.js';
 import { caretOf, CARET_RANGE, CARET_SHAPE, CARET_OUTSIDE } from '../screen.js';
@@ -94,6 +95,7 @@ function arithTypeError(op, a, b) {
   if (op === '+' && text)
     return `+ is arithmetic only — use juxtaposition to concatenate strings: "a" b "c"${num(a) || num(b) ? TEXT_AS_NUMBER_HELP : ''}`;
   if (op === '/' && text) return '/ requires numeric operands — use $/ to split strings';
+  if (op === '/!' && num(a) && num(b)) return intDivRefusal(typeName(a), typeName(b));
   if (op === '^') return `power operator requires numeric operands: ${typeName(a)}, ${typeName(b)}`;
   return `arithmetic requires numeric operands: ${typeName(a)}, ${typeName(b)}`;
 }
@@ -1010,12 +1012,11 @@ export class Machine {
             else throw typeMsg(arithTypeError('*', x, y));
             break;
           }
-          case 14: { // DivInt
+          case 14: { // DivInt — `/!`: two Ints and nothing else (D-02, D-11)
             const x = R[base + ins.b], y = R[base + ins.c];
-            if (isFloat(x) || isFloat(y)) { const a = rf2(x, y, '/', 0); put(R, base + ins.a, new ZFloat(a / rf2b)); break; }
-            if (typeof x !== 'number' || typeof y !== 'number') throw typeMsg(arithTypeError('/', x, y));
+            if (typeof x !== 'number' || typeof y !== 'number') throw typeMsg(arithTypeError('/!', x, y));
             if (y === 0) throw divZero();
-            put(R, base + ins.a, Math.trunc(x / y) + 0); break;
+            put(R, base + ins.a, intDiv(x, y)); break;
           }
           case 15: { // ModInt
             const x = R[base + ins.b], y = R[base + ins.c];
@@ -1076,9 +1077,9 @@ export class Machine {
           case 28: { const a = rf2(R[base + ins.b], R[base + ins.c], '-'); put(R, base + ins.a, new ZFloat(a - rf2b)); break; } // SubFloat
           case 29: { const a = rf2(R[base + ins.b], R[base + ins.c], '*'); put(R, base + ins.a, new ZFloat(a * rf2b)); break; } // MulFloat
           case 30: { // DivFloat
-            const a = rf(R[base + ins.b]), b = rf(R[base + ins.c]);
-            if (b === 0) throw divZero();
-            put(R, base + ins.a, new ZFloat(a / b)); break;
+            const a = rf2(R[base + ins.b], R[base + ins.c], '/');   // a Float whatever they are (D-01)
+            if (rf2b === 0) throw divZero();
+            put(R, base + ins.a, new ZFloat(a / rf2b)); break;
           }
           case 31: { const a = rf2(R[base + ins.b], R[base + ins.c], '^'); put(R, base + ins.a, new ZFloat(powf(a, rf2b))); break; } // PowFloat
           case 32: { // NegFloat

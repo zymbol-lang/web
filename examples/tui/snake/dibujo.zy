@@ -46,7 +46,7 @@
     }
 
     _marcador(puntos, AN) {
-        col_m = AN / 2 - 7
+        col_m = AN /! 2 - 7
         >>~ (1, col_m, 0,      8) > "┤"
         >>~ (1, col_m + 1, 0, 14) > " ✦ PUNTOS "
         >>~ (1, col_m + 10, 0, 11) > puntos
@@ -56,8 +56,8 @@
 
     menu_velocidad(AN, AL) {
         >>!
-        fila_c = AL / 2 - 5
-        col_c  = AN / 2 - 15
+        fila_c = AL /! 2 - 5
+        col_c  = AN /! 2 - 15
         sel = 1
 
         @:sel {
@@ -98,8 +98,8 @@
 
     _ayuda(AN, AL) {
         >>!
-        fila_c = AL / 2 - 7
-        col_c  = AN / 2 - 15
+        fila_c = AL /! 2 - 7
+        col_c  = AN /! 2 - 15
         >>~ (fila_c,    col_c, 0, 2)  > "╭──────────────────────────────╮"
         >>~ (fila_c+1,  col_c, 0, 2)  > "│         A Y U D A            │"
         >>~ (fila_c+2,  col_c, 0, 2)  > "├──────────────────────────────┤"
@@ -120,8 +120,8 @@
     }
 
     pausa(AN, AL) {
-        fila_c = AL / 2 - 2
-        col_c  = AN / 2 - 10
+        fila_c = AL /! 2 - 2
+        col_c  = AN /! 2 - 10
         >>~ (fila_c,   col_c, 0, TEXTO) > "╭───────────────────╮"
         >>~ (fila_c+1, col_c, 0, TEXTO) > "│                   │"
         >>~ (fila_c+2, col_c, 0, TEXTO) > "│    P A U S A      │"
@@ -207,8 +207,8 @@
     }
 
     fin_juego(puntos, AN, AL) {
-        fila_c = AL / 2 - 4
-        col_c  = AN / 2 - 10
+        fila_c = AL /! 2 - 4
+        col_c  = AN /! 2 - 10
         sel = 1
         @:menu {
             >>!

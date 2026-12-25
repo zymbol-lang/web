@@ -50,7 +50,7 @@ barvy = [22, 28, 34, 40, 46, 82, 118, 154, 191]
     // škáluje, aby množina vyšla kulatá.
     šířka = 2.7
     výška = řádky * šířka * 2.5 / sloupce
-    střed = řádky / 2 + 1
+    střed = řádky /! 2 + 1
 
     @ y:1..střed {
         zrcadlo = řádky + 1 - y
@@ -61,7 +61,7 @@ barvy = [22, 28, 34, 40, 46, 82, 118, 154, 191]
             značka = '@'
             barva  = 231
             ? n <> 0 {
-                krok = n / 4 + 1
+                krok = n /! 4 + 1
                 ? krok > 9 { krok = 9 }
                 značka = rampa[krok]
                 barva  = barvy[krok]

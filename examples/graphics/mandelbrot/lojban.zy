@@ -50,7 +50,7 @@ cliva(cr, ci) {
     // mapti ta ja'e lo nu le girzu cu cukla
     ganra_pixra = 2.7
     clani_pixra = pinta * ganra_pixra * 2.5 / sraji
-    midju       = pinta / 2 + 1
+    midju       = pinta /! 2 + 1
 
     @ y:1..midju {
         minra = pinta + 1 - y
@@ -61,7 +61,7 @@ cliva(cr, ci) {
             sinxa = '@'
             skari = 231
             ? n <> 0 {
-                stapa = n / 4 + 1
+                stapa = n /! 4 + 1
                 ? stapa > 9 { stapa = 9 }
                 sinxa = salpo[stapa]
                 skari = roskari[stapa]

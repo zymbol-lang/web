@@ -37,7 +37,9 @@ behaves wrong.
    a Bool and nothing else: `? xs { … }` over an array, a number or a string is
    the error `a condition must be a Bool`, not a truthiness test.
 7. **Slices include both ends.** `arr$[1..3]` is three elements.
-8. **`/` is division; `$/` splits a string.** They look alike and do not overlap.
+8. **`/` always gives a Float; `/!` divides two Ints and gives an Int; `$/` splits a
+   string.** `7 / 2` is `3.5` and `7 /! 2` is `3`. An index, a range or a count needs an Int:
+   `arr[arr$# /! 2]`.
 9. **A named function in a HOF slot takes no parentheses.** `nums$> double` is right;
    `nums$> (double)` is a parse error, because `(` opens a lambda.
 10. **`<~` on a parameter is written twice** — in the signature *and* at every call site,

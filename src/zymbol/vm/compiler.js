@@ -1785,7 +1785,7 @@ export class Compiler {
 
     // IMM fast path: an i32 literal on the right, for the operators that have one (GLB-085).
     let leftDone;   // the left operand, when the fast path compiled it and gave up
-    const immOp = ['Add', 'Sub', 'Mul', 'Div', 'Mod', 'Pow', 'Eq', 'Neq', 'Lt', 'Le', 'Gt', 'Ge'].includes(bin.op);
+    const immOp = ['Add', 'Sub', 'Mul', 'Div', 'IntDiv', 'Mod', 'Pow', 'Eq', 'Neq', 'Lt', 'Le', 'Gt', 'Ge'].includes(bin.op);
     const right = unwrapGroup(bin.right);
     if (immOp && right.k === 'Literal' && right.value.t === 'Int') {
       const imm = right.value.v;
@@ -1804,7 +1804,8 @@ export class Compiler {
           }
           ctx.emit(['LoadInt', dst, imm]);
           const dst2 = ctx.allocTemp();
-          ctx.emit([{ Div: 'DivInt', Mod: 'ModInt', Pow: 'PowInt' }[bin.op], dst2, rL, dst]);
+          if (bin.op === 'Div') ctx.setRegType(dst2, T.Float);
+          ctx.emit([{ Div: 'DivFloat', IntDiv: 'DivInt', Mod: 'ModInt', Pow: 'PowInt' }[bin.op], dst2, rL, dst]);
           return dst2;
         }
         // The general path below reuses it: compiled twice is run twice (BUG-VMJS-005).
@@ -1842,7 +1843,8 @@ export class Compiler {
       case 'Sub': if (isFloat) { ctx.setRegType(dst, T.Float); ins = ['SubFloat', dst, rL, rR]; } else ins = ['SubInt', dst, rL, rR]; break;
       case 'Mul': if (isFloat) { ctx.setRegType(dst, T.Float); ins = ['MulFloat', dst, rL, rR]; } else ins = ['MulInt', dst, rL, rR]; break;
       // ZYVM-001: `/` never splits; `$/` does.
-      case 'Div': if (isFloat) { ctx.setRegType(dst, T.Float); ins = ['DivFloat', dst, rL, rR]; } else ins = ['DivInt', dst, rL, rR]; break;
+      case 'Div': ctx.setRegType(dst, T.Float); ins = ['DivFloat', dst, rL, rR]; break;
+      case 'IntDiv': ins = ['DivInt', dst, rL, rR]; break;
       case 'Mod': ins = ['ModInt', dst, rL, rR]; break;
       case 'Pow': if (isFloat) { ctx.setRegType(dst, T.Float); ins = ['PowFloat', dst, rL, rR]; } else ins = ['PowInt', dst, rL, rR]; break;
       case 'Eq': ins = ['CmpEq', dst, rL, rR]; break;
@@ -3078,7 +3080,7 @@ function hotNeutralInstr(value, varName, dst) {
   if (value.k === 'Binary') {
     if (value.op === 'Concat') return ['HotInit', dst, 'String'];
     const id = unwrapGroup(value.left);
-    if (id.k === 'Identifier' && id.name === varName && (value.op === 'Mul' || value.op === 'Div')) return ['HotInit', dst, 'IntOne'];
+    if (id.k === 'Identifier' && id.name === varName && (value.op === 'Mul' || value.op === 'Div' || value.op === 'IntDiv')) return ['HotInit', dst, 'IntOne'];
   }
   if (value.k === 'ConcatBuild') {
     const id = unwrapGroup(value.base);

@@ -55,7 +55,7 @@ phatiña(cr, ci) {
     // tupuxa ukampi tupt'ata tantachawi muyu mistuñapataki.
     jach'awi = 2.7
     patxawi  = siqi * jach'awi * 2.5 / sayt'ata
-    taypi    = siqi / 2 + 1
+    taypi    = siqi /! 2 + 1
 
     @ y:1..taypi {
         lirphu = siqi + 1 - y
@@ -66,7 +66,7 @@ phatiña(cr, ci) {
             unancha = '@'
             sami    = 231
             ? n <> 0 {
-                sarawi = n / 4 + 1
+                sarawi = n /! 4 + 1
                 ? sarawi > 9 { sarawi = 9 }
                 unancha = unanchanaka[sarawi]
                 sami    = saminaka[sarawi]

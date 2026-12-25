@@ -52,7 +52,7 @@ ontsnap(cr, ci) {
     // wordt daarmee geschaald zodat de verzameling rond uitkomt.
     breedte = 2.7
     hoogte  = rijen * breedte * 2.5 / kolommen
-    midden  = rijen / 2 + 1
+    midden  = rijen /! 2 + 1
 
     @ y:1..midden {
         spiegel = rijen + 1 - y
@@ -63,7 +63,7 @@ ontsnap(cr, ci) {
             teken = '@'
             tint  = 231
             ? n <> 0 {
-                stap = n / 4 + 1
+                stap = n /! 4 + 1
                 ? stap > 9 { stap = 9 }
                 teken = verloop[stap]
                 tint  = tinten[stap]

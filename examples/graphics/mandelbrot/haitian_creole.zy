@@ -52,7 +52,7 @@ chape(cr, ci) {
     // mete nan echèl pa sa pou ansanm nan soti won.
     lajè = 2.7
     wotè = liy * lajè * 2.5 / kolòn
-    mitan = liy / 2 + 1
+    mitan = liy /! 2 + 1
 
     @ y:1..mitan {
         miwa = liy + 1 - y
@@ -63,7 +63,7 @@ chape(cr, ci) {
             mak = '@'
             koulè = 231
             ? n <> 0 {
-                pa = n / 4 + 1
+                pa = n /! 4 + 1
                 ? pa > 9 { pa = 9 }
                 mak = ranp[pa]
                 koulè = tent[pa]

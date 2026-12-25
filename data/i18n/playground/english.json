@@ -96,6 +96,9 @@
     "E_MODULE_VALUE": "'{name}' is a module, not a value",
     "E_MODULE_VALUE_help": "a module is reached through its members: {name}::name(…) calls a function, {name}.NAME reads a constant",
     "W_LOGIC_TYPE": "logical operation on non-boolean type: {type}",
+    "E_INT_DIV_FLOAT": "/! requires Int operands, got Float",
+    "W_RANGE_FLOAT": "a range counts in Int, got Float",
+    "W_LOOP_FLOAT": "loop expects a count or a condition, got Float",
     "W_RANGE_DIR": "range direction is decided at runtime: if the end turns out to be lower than the start, this loop counts down instead of not running. Guard the empty case.",
     "W_OUTPUT_EDIT": "this line continues the `>>` above: an edit here is printed, not made — end the output with ¶ to make it a statement",
     "W_TYPE_CHANGE": "type mismatch: '{name}' was {was} but assigned {now}",
@@ -286,7 +289,11 @@
     },
     "arith": {
       "concept": "Arithmetic",
-      "summary": "Add, subtract, multiply, divide, remainder and power: + - * / % ^."
+      "summary": "Add, subtract, multiply, divide, remainder and power: + - * / % ^. Division always gives decimals."
+    },
+    "int_div": {
+      "concept": "Integer division",
+      "summary": "Divides two whole numbers and gives a whole number, without decimals. A position, a range or a count needs this one."
     },
     "len": {
       "concept": "Length",

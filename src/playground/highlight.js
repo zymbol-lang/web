@@ -338,6 +338,11 @@ export function highlightLine(line, inBlockComment) {
         two === '/=' || two === '%=' || two === '^=') {
       out += op('t-op', two, '+='); i+=2; continue;
     }
+    // `/!` and its compound `/!=`, before `/` and `!` take their halves.
+    if (two === '/!') {
+      if (s[i+2] === '=') { out += op('t-op', '/!=', '+='); i+=3; continue; }
+      out += op('t-op', '/!'); i+=2; continue;
+    }
 
     const one = s[i];
     if (one === '?') { out += op('t-kw', '?');  i++; continue; }

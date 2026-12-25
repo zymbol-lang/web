@@ -52,7 +52,7 @@ baqachuu(cr, ci) {
     // dhaabbataan sanaan safarama akka tuutichi geengoo ta'ee ba'uuf.
     bal'inaBakka  = 2.7
     dheerinaBakka = tarreewwan * bal'inaBakka * 2.5 / utubaawwan
-    giddu         = tarreewwan / 2 + 1
+    giddu         = tarreewwan /! 2 + 1
 
     @ y:1..giddu {
         daawwitii = tarreewwan + 1 - y
@@ -63,7 +63,7 @@ baqachuu(cr, ci) {
             mallattoo = '@'
             halluu    = 231
             ? n <> 0 {
-                tarkaanfii = n / 4 + 1
+                tarkaanfii = n /! 4 + 1
                 ? tarkaanfii > 9 { tarkaanfii = 9 }
                 mallattoo = gulantaa[tarkaanfii]
                 halluu    = halluuwwan[tarkaanfii]

@@ -52,7 +52,7 @@ weka(cr, ci) {
     // ni la mi ante e suli sewi. kulupu li kama sike pona.
     pokaLipu = 2.7
     suliLipu = linja * pokaLipu * 2.5 / palisa
-    insa     = linja / 2 + 1
+    insa     = linja /! 2 + 1
 
     @ y:1..insa {
         supaLukin = linja + 1 - y
@@ -63,7 +63,7 @@ weka(cr, ci) {
             sitelen = '@'
             kule    = 231
             ? n <> 0 {
-                noka = n / 4 + 1
+                noka = n /! 4 + 1
                 ? noka > 9 { noka = 9 }
                 sitelen = sitelenMute[noka]
                 kule    = kuleMute[noka]

@@ -6,7 +6,7 @@
       "type": "skill-md",
       "description": "Write, read and run Zymbol: a language with no words in its grammar, where every construct is a symbol (? if, @ loop, <~ return, #1 true) and identifiers may be in any human language. Covers syntax, the traps that parse but behave wrong, modules, errors and the CLI.",
       "url": "https://zymbol-lang.org/.well-known/agent-skills/write-zymbol/SKILL.md",
-      "digest": "sha256:a821d872054711ce12d189dae1323005a02d47cfe27785972b2f16b97202b776",
+      "digest": "sha256:ed0333ee0d2e18dcf1337baf99bfb64e79ae0abaf9aef9698ff446c202bb2bb1",
       "license": "CC-BY-SA-4.0",
       "version": "0.0.12"
     }

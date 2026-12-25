@@ -50,7 +50,7 @@ qaçış(cr, ci) {
     // görə miqyaslanır ki, çoxluq dairəvi çıxsın.
     genişlik = 2.7
     uzunluq  = sətirlər * genişlik * 2.5 / sütunlar
-    orta     = sətirlər / 2 + 1
+    orta     = sətirlər /! 2 + 1
 
     @ y:1..orta {
         güzgü = sətirlər + 1 - y
@@ -61,7 +61,7 @@ qaçış(cr, ci) {
             işarə = '@'
             rəng  = 231
             ? n <> 0 {
-                addım = n / 4 + 1
+                addım = n /! 4 + 1
                 ? addım > 9 { addım = 9 }
                 işarə = pillə[addım]
                 rəng  = rənglər[addım]

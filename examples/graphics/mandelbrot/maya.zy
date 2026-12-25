@@ -58,7 +58,7 @@ púuts'ul(cr, ci) {
     // le ka'anal p'iiso' ku p'isbil yéetel ti'al le much' u wóolis.
     kóochil   = 2.7
     ka'analil = tsóol * kóochil * 2.5 / wa'al
-    chúumuk   = tsóol / 2 + 1
+    chúumuk   = tsóol /! 2 + 1
 
     @ y:1..chúumuk {
         néen = tsóol + 1 - y
@@ -69,7 +69,7 @@ púuts'ul(cr, ci) {
             chíikul = '@'
             boonil  = 231
             ? n <> 0 {
-                xíimbal = n / 4 + 1
+                xíimbal = n /! 4 + 1
                 ? xíimbal > 9 { xíimbal = 9 }
                 chíikul = chíikulo'ob[xíimbal]
                 boonil  = boonilo'ob[xíimbal]

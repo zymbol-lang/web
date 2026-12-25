@@ -51,7 +51,7 @@ rev(cr, ci) {
     // sertîk li gorî wê tê pîvandin da ku kom gilover derkeve.
     firehiyaRû   = 2.7
     bilindahiyaRû = rêz * firehiyaRû * 2.5 / stûn
-    navîn        = rêz / 2 + 1
+    navîn        = rêz /! 2 + 1
 
     @ y:1..navîn {
         neynik = rêz + 1 - y
@@ -62,7 +62,7 @@ rev(cr, ci) {
             nîşan = '@'
             rengek = 231
             ? n <> 0 {
-                gav = n / 4 + 1
+                gav = n /! 4 + 1
                 ? gav > 9 { gav = 9 }
                 nîşan  = hilkêş[gav]
                 rengek = reng[gav]

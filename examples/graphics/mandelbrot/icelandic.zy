@@ -52,7 +52,7 @@ flótti(cr, ci) {
     // bilið er kvarðað með því svo mengið komi hringlaga út.
     breidd = 2.7
     hæð    = raðir * breidd * 2.5 / dálkar
-    miðja  = raðir / 2 + 1
+    miðja  = raðir /! 2 + 1
 
     @ y:1..miðja {
         spegill = raðir + 1 - y
@@ -63,7 +63,7 @@ flótti(cr, ci) {
             tákn = '@'
             litur = 231
             ? n <> 0 {
-                skref = n / 4 + 1
+                skref = n /! 4 + 1
                 ? skref > 9 { skref = 9 }
                 tákn  = rampi[skref]
                 litur = litir[skref]

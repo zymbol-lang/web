@@ -57,7 +57,7 @@ choloa(cr, ci) {
     // tlacpac tlamachiotl ic motamachīhua inic in centiliztli ololtic quīza.
     patlahualiztli = 2.7
     cuauhticayotl  = pantli * patlahualiztli * 2.5 / temimilli
-    tlanepantla    = pantli / 2 + 1
+    tlanepantla    = pantli /! 2 + 1
 
     @ y:1..tlanepantla {
         tezcatl = pantli + 1 - y
@@ -68,7 +68,7 @@ choloa(cr, ci) {
             machiyotl = '@'
             tlapalli  = 231
             ? n <> 0 {
-                tlamantli = n / 4 + 1
+                tlamantli = n /! 4 + 1
                 ? tlamantli > 9 { tlamantli = 9 }
                 machiyotl = machiyotin[tlamantli]
                 tlapalli  = tlapaltin[tlamantli]

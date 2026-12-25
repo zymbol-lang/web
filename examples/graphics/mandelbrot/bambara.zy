@@ -51,7 +51,7 @@ boli(cr, ci) {
     // sumani ni o ye walisa jɛkulu ka bɔ kɛrɛnkɛrɛnnen.
     bonyaYɔrɔ = 2.7
     janyaYɔrɔ = layiniw * bonyaYɔrɔ * 2.5 / jɔyɔrɔw
-    cɛmancɛ   = layiniw / 2 + 1
+    cɛmancɛ   = layiniw /! 2 + 1
 
     @ y:1..cɛmancɛ {
         gilasi = layiniw + 1 - y
@@ -62,7 +62,7 @@ boli(cr, ci) {
             taamasiɲɛn = '@'
             kulɛri     = 231
             ? n <> 0 {
-                sen = n / 4 + 1
+                sen = n /! 4 + 1
                 ? sen > 9 { sen = 9 }
                 taamasiɲɛn = taamasiɲɛnw[sen]
                 kulɛri     = kulɛriw[sen]

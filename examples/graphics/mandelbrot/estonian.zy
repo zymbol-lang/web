@@ -50,7 +50,7 @@ põgenemine(cr, ci) {
     // skaleeritakse sellega, et hulk tuleks ümar.
     laius  = 2.7
     kõrgus = read * laius * 2.5 / veerud
-    kesk   = read / 2 + 1
+    kesk   = read /! 2 + 1
 
     @ y:1..kesk {
         peegel = read + 1 - y
@@ -61,7 +61,7 @@ põgenemine(cr, ci) {
             märk = '@'
             toon = 231
             ? n <> 0 {
-                samm = n / 4 + 1
+                samm = n /! 4 + 1
                 ? samm > 9 { samm = 9 }
                 märk = ramp[samm]
                 toon = toonid[samm]

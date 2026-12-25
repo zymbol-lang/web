@@ -52,7 +52,7 @@ daw(cr, ci) {
     // yoonu kaw wi ñu koy natt ci loolu ngir mbooloo mi génn mu ne kurr.
     yaatuwaayBerab = 2.7
     guddayBerab    = rëdd * yaatuwaayBerab * 2.5 / samp
-    digg           = rëdd / 2 + 1
+    digg           = rëdd /! 2 + 1
 
     @ y:1..digg {
         seetu = rëdd + 1 - y
@@ -63,7 +63,7 @@ daw(cr, ci) {
             màndarga = '@'
             melo     = 231
             ? n <> 0 {
-                pas = n / 4 + 1
+                pas = n /! 4 + 1
                 ? pas > 9 { pas = 9 }
                 màndarga = màndargaYi[pas]
                 melo     = meloYi[pas]

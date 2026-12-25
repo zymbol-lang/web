@@ -57,7 +57,7 @@ anim(cr, ci) {
     // q'axanik kaq'axax ruk' ri' rech ri molaj kel setet.
     nimal   = 2.7
     paqalil = cholaj * nimal * 2.5 / wa'alik
-    unik'ajal = cholaj / 2 + 1
+    unik'ajal = cholaj /! 2 + 1
 
     @ y:1..unik'ajal {
         lemo' = cholaj + 1 - y
@@ -68,7 +68,7 @@ anim(cr, ci) {
             retal = '@'
             b'onil = 231
             ? n <> 0 {
-                b'inem = n / 4 + 1
+                b'inem = n /! 4 + 1
                 ? b'inem > 9 { b'inem = 9 }
                 retal  = retalil[b'inem]
                 b'onil = b'onilal[b'inem]

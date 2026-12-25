@@ -50,7 +50,7 @@ eskapi(cr, ci) {
     // estas skalita per tio, por ke la aro eliru ronda.
     larĝeco = 2.7
     alteco  = linioj * larĝeco * 2.5 / kolumnoj
-    mezo    = linioj / 2 + 1
+    mezo    = linioj /! 2 + 1
 
     @ y:1..mezo {
         spegulo = linioj + 1 - y
@@ -61,7 +61,7 @@ eskapi(cr, ci) {
             marko  = '@'
             koloro = 231
             ? n <> 0 {
-                paŝo = n / 4 + 1
+                paŝo = n /! 4 + 1
                 ? paŝo > 9 { paŝo = 9 }
                 marko  = deklivo[paŝo]
                 koloro = koloroj[paŝo]

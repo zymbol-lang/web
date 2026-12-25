@@ -50,7 +50,7 @@ bēgšana(cr, ci) {
     // plašums tiek mērogots ar to, lai kopa iznāktu apaļa.
     platums  = 2.7
     augstums = rindas * platums * 2.5 / kolonnas
-    vidus    = rindas / 2 + 1
+    vidus    = rindas /! 2 + 1
 
     @ y:1..vidus {
         spogulis = rindas + 1 - y
@@ -61,7 +61,7 @@ bēgšana(cr, ci) {
             zīme = '@'
             tonis = 231
             ? n <> 0 {
-                solis = n / 4 + 1
+                solis = n /! 4 + 1
                 ? solis > 9 { solis = 9 }
                 zīme  = rampa[solis]
                 tonis = toņi[solis]

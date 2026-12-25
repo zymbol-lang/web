@@ -52,7 +52,7 @@ flugt(cr, ci) {
     // skaleres med det, så mængden kommer ud rund.
     bredde = 2.7
     højde  = rækker * bredde * 2.5 / kolonner
-    midte  = rækker / 2 + 1
+    midte  = rækker /! 2 + 1
 
     @ y:1..midte {
         spejl = rækker + 1 - y
@@ -63,7 +63,7 @@ flugt(cr, ci) {
             tegn = '@'
             tone = 231
             ? n <> 0 {
-                trin = n / 4 + 1
+                trin = n /! 4 + 1
                 ? trin > 9 { trin = 9 }
                 tegn = rampe[trin]
                 tone = toner[trin]

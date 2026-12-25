@@ -52,7 +52,7 @@ teintes = [22, 28, 34, 40, 46, 82, 118, 154, 191]
     // verticale est mise à l'échelle pour que l'ensemble soit rond.
     largeur = 2.7
     hauteur = lignes * largeur * 2.5 / colonnes
-    milieu  = lignes / 2 + 1
+    milieu  = lignes /! 2 + 1
 
     @ y:1..milieu {
         miroir = lignes + 1 - y
@@ -63,7 +63,7 @@ teintes = [22, 28, 34, 40, 46, 82, 118, 154, 191]
             marque = '@'
             teinte = 231
             ? n <> 0 {
-                pas = n / 4 + 1
+                pas = n /! 4 + 1
                 ? pas > 9 { pas = 9 }
                 marque = rampe[pas]
                 teinte = teintes[pas]

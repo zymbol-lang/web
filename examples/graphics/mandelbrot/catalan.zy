@@ -52,7 +52,7 @@ fuga(cr, ci) {
     // vertical s'escala amb això perquè el conjunt surti rodó.
     amplada = 2.7
     alçada  = files * amplada * 2.5 / columnes
-    mig     = files / 2 + 1
+    mig     = files /! 2 + 1
 
     @ y:1..mig {
         mirall = files + 1 - y
@@ -63,7 +63,7 @@ fuga(cr, ci) {
             marca = '@'
             to    = 231
             ? n <> 0 {
-                pas = n / 4 + 1
+                pas = n /! 4 + 1
                 ? pas > 9 { pas = 9 }
                 marca = rampa[pas]
                 to    = tons[pas]

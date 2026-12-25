@@ -160,7 +160,7 @@ fuga(cr, ci) {
     // scaled by that so the set comes out round.
     anchura = 2.7
     altura  = filas * anchura * 2.5 / cols
-    medio   = filas / 2 + 1
+    medio   = filas /! 2 + 1
 
     @ y:1..medio {
         espejo = filas + 1 - y
@@ -171,7 +171,7 @@ fuga(cr, ci) {
             marca = '@'
             tinte = 231
             ? n <> 0 {
-                paso = n / 4 + 1
+                paso = n /! 4 + 1
                 ? paso > 9 { paso = 9 }
                 marca = trazo[paso]
                 tinte = tintes[paso]

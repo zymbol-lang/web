@@ -83,6 +83,7 @@ function highlightLine(line) {
     if (oneChar === '_' && (i+1 >= len || !/\w/.test(s[i+1]))) {
       out += `<span class="t-kw">_</span>`; i++; continue;
     }
+    if (twoChar === '/!') { out += `<span class="t-op">/!</span>`; i += 2; continue; }
     if (oneChar === '%') { out += `<span class="t-op">%</span>`; i++; continue; }
     if (oneChar === '+') { out += `<span class="t-op">+</span>`; i++; continue; }
     if (oneChar === '-' && (i+1 < len && /\d/.test(s[i+1]) && (i===0 || /[\s(,]/.test(s[i-1])))) {

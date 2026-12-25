@@ -57,7 +57,7 @@ montun(cr, ci) {
     // püle trürüm feymew trürümngey ti trokiñ ñi chodkülen tripayal.
     fütalen = 2.7
     alülen  = wirin * fütalen * 2.5 / witran
-    rangiñ  = wirin / 2 + 1
+    rangiñ  = wirin /! 2 + 1
 
     @ y:1..rangiñ {
         komütuwe = wirin + 1 - y
@@ -68,7 +68,7 @@ montun(cr, ci) {
             wirintun = '@'
             ad       = 231
             ? n <> 0 {
-                trekan = n / 4 + 1
+                trekan = n /! 4 + 1
                 ? trekan > 9 { trekan = 9 }
                 wirintun = chillka[trekan]
                 ad       = adkan[trekan]

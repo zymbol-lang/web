@@ -52,7 +52,7 @@ thoát(cr, ci) {
     // theo đó để tập hợp ra tròn.
     chiềuRộng = 2.7
     chiềuCao  = hàng * chiềuRộng * 2.5 / cột
-    giữa      = hàng / 2 + 1
+    giữa      = hàng /! 2 + 1
 
     @ y:1..giữa {
         gương = hàng + 1 - y
@@ -63,7 +63,7 @@ thoát(cr, ci) {
             dấu = '@'
             màu = 231
             ? n <> 0 {
-                bước = n / 4 + 1
+                bước = n /! 4 + 1
                 ? bước > 9 { bước = 9 }
                 dấu = thang[bước]
                 màu = màuSắc[bước]

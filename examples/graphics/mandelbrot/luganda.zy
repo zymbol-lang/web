@@ -54,7 +54,7 @@ dduka(cr, ci) {
     // obuwanvu obuyimiridde bupimibwa n'ekyo ekibiina kiryoke kifulume nga kyekulungirivu.
     obugaziKifo   = 2.7
     obuwanvuKifo  = ennyiriri * obugaziKifo * 2.5 / empagi
-    wakati        = ennyiriri / 2 + 1
+    wakati        = ennyiriri /! 2 + 1
 
     @ y:1..wakati {
         endabirwamu = ennyiriri + 1 - y
@@ -65,7 +65,7 @@ dduka(cr, ci) {
             akabonero = '@'
             ebbala    = 231
             ? n <> 0 {
-                omutendera = n / 4 + 1
+                omutendera = n /! 4 + 1
                 ? omutendera > 9 { omutendera = 9 }
                 akabonero = obubonero[omutendera]
                 ebbala    = amabala[omutendera]

@@ -50,7 +50,7 @@ kaçış(cr, ci) {
     // göre ölçeklenir ki küme yuvarlak çıksın.
     en   = 2.7
     boy  = satırlar * en * 2.5 / sütunlar
-    orta = satırlar / 2 + 1
+    orta = satırlar /! 2 + 1
 
     @ y:1..orta {
         ayna = satırlar + 1 - y
@@ -61,7 +61,7 @@ kaçış(cr, ci) {
             im  = '@'
             renk = 231
             ? n <> 0 {
-                adım = n / 4 + 1
+                adım = n /! 4 + 1
                 ? adım > 9 { adım = 9 }
                 im   = rampa[adım]
                 renk = renkler[adım]

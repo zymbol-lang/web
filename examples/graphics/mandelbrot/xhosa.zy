@@ -54,7 +54,7 @@ baleka(cr, ci) {
     // obumileyo bulinganiswa ngoko ukuze ingqokelela iphume isisangqa.
     ububanziBendawo = 2.7
     ubudeBendawo    = imigca * ububanziBendawo * 2.5 / iintsika
-    phakathi        = imigca / 2 + 1
+    phakathi        = imigca /! 2 + 1
 
     @ y:1..phakathi {
         isipili = imigca + 1 - y
@@ -65,7 +65,7 @@ baleka(cr, ci) {
             uphawu = '@'
             umbala = 231
             ? n <> 0 {
-                inyathelo = n / 4 + 1
+                inyathelo = n /! 4 + 1
                 ? inyathelo > 9 { inyathelo = 9 }
                 uphawu = umthambeka[inyathelo]
                 umbala = imibala[inyathelo]

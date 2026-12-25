@@ -51,7 +51,7 @@ bijeg(cr, ci) {
     // time skalira da skup ispadne okrugao.
     širina  = 2.7
     visina  = redci * širina * 2.5 / stupci
-    sredina = redci / 2 + 1
+    sredina = redci /! 2 + 1
 
     @ y:1..sredina {
         zrcalo = redci + 1 - y
@@ -62,7 +62,7 @@ bijeg(cr, ci) {
             znak = '@'
             boja = 231
             ? n <> 0 {
-                korak = n / 4 + 1
+                korak = n /! 4 + 1
                 ? korak > 9 { korak = 9 }
                 znak = rampa[korak]
                 boja = boje[korak]

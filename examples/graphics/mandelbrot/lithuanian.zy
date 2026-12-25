@@ -51,7 +51,7 @@ pabėgimas(cr, ci) {
     // apimtis tuo keičiama, kad aibė išeitų apvali.
     plotis = 2.7
     aukštis = eilutės * plotis * 2.5 / stulpeliai
-    vidurys = eilutės / 2 + 1
+    vidurys = eilutės /! 2 + 1
 
     @ y:1..vidurys {
         veidrodis = eilutės + 1 - y
@@ -62,7 +62,7 @@ pabėgimas(cr, ci) {
             ženklas   = '@'
             atspalvis = 231
             ? n <> 0 {
-                žingsnis = n / 4 + 1
+                žingsnis = n /! 4 + 1
                 ? žingsnis > 9 { žingsnis = 9 }
                 ženklas   = rampa[žingsnis]
                 atspalvis = atspalviai[žingsnis]

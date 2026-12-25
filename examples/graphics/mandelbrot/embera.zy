@@ -54,7 +54,7 @@ wãbʉa(cr, ci) {
     // maʉ̃ba oda dach'ida k'ururu odai.
     bĩgua  = 2.7
     borroa = kirak'ai * bĩgua * 2.5 / wãrĩ
-    dach'ia = kirak'ai / 2 + 1
+    dach'ia = kirak'ai /! 2 + 1
 
     @ y:1..dach'ia {
         unubia = kirak'ai + 1 - y
@@ -65,7 +65,7 @@ wãbʉa(cr, ci) {
             kirak'ada = '@'
             pak'uada  = 231
             ? n <> 0 {
-                mĩrũ = n / 4 + 1
+                mĩrũ = n /! 4 + 1
                 ? mĩrũ > 9 { mĩrũ = 9 }
                 kirak'ada = kirak'a[mĩrũ]
                 pak'uada  = pak'ua[mĩrũ]

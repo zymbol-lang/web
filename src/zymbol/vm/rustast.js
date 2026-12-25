@@ -13,7 +13,7 @@
 // bytecode.
 
 const BIN = {
-  '+': 'Add', '-': 'Sub', '*': 'Mul', '/': 'Div', '%': 'Mod', '^': 'Pow',
+  '+': 'Add', '-': 'Sub', '*': 'Mul', '/': 'Div', '/!': 'IntDiv', '%': 'Mod', '^': 'Pow',
   '==': 'Eq', '<>': 'Neq', '<': 'Lt', '>': 'Gt', '<=': 'Le', '>=': 'Ge',
   '&&': 'And', '||': 'Or', '|>': 'Pipe',
 };

@@ -51,7 +51,7 @@ pobeg(cr, ci) {
     // se s tem umeri, da množica izpade okrogla.
     širina  = 2.7
     višina  = vrstice * širina * 2.5 / stolpci
-    sredina = vrstice / 2 + 1
+    sredina = vrstice /! 2 + 1
 
     @ y:1..sredina {
         zrcalo = vrstice + 1 - y
@@ -62,7 +62,7 @@ pobeg(cr, ci) {
             znak  = '@'
             barva = 231
             ? n <> 0 {
-                korak = n / 4 + 1
+                korak = n /! 4 + 1
                 ? korak > 9 { korak = 9 }
                 znak  = rampa[korak]
                 barva = barve[korak]

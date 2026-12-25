@@ -52,7 +52,7 @@ oncat(cr, ci) {
     // jembar jejeg diskala nganggo iku supaya himpunane metu bunder.
     ambane   = 2.7
     dhuwure  = larik * ambane * 2.5 / kolom
-    tengah   = larik / 2 + 1
+    tengah   = larik /! 2 + 1
 
     @ y:1..tengah {
         pangilon = larik + 1 - y
@@ -63,7 +63,7 @@ oncat(cr, ci) {
             tandha = '@'
             werna  = 231
             ? n <> 0 {
-                jangkah = n / 4 + 1
+                jangkah = n /! 4 + 1
                 ? jangkah > 9 { jangkah = 9 }
                 tandha = undhak[jangkah]
                 werna  = warna[jangkah]

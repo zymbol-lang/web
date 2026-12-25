@@ -54,7 +54,7 @@ ayqiy(cr, ci) {
     // tupuqa chaywan tupachisqa huñu muyu lluqsinanpaq.
     kinraynin = 2.7
     sayaynin  = siqi * kinraynin * 2.5 / sayaq
-    chawpi    = siqi / 2 + 1
+    chawpi    = siqi /! 2 + 1
 
     @ y:1..chawpi {
         rirpu = siqi + 1 - y
@@ -65,7 +65,7 @@ ayqiy(cr, ci) {
             unancha = '@'
             llimpi  = 231
             ? n <> 0 {
-                thaskiy = n / 4 + 1
+                thaskiy = n /! 4 + 1
                 ? thaskiy > 9 { thaskiy = 9 }
                 unancha = siqikuna[thaskiy]
                 llimpi  = llimpikuna[thaskiy]

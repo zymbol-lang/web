@@ -52,7 +52,7 @@ rømme(cr, ci) {
     // skaleres med det, så mengden kommer ut rund.
     bredde = 2.7
     høyde  = rader * bredde * 2.5 / kolonner
-    midt   = rader / 2 + 1
+    midt   = rader /! 2 + 1
 
     @ y:1..midt {
         speil = rader + 1 - y
@@ -63,7 +63,7 @@ rømme(cr, ci) {
             tegn = '@'
             tone = 231
             ? n <> 0 {
-                steg = n / 4 + 1
+                steg = n /! 4 + 1
                 ? steg > 9 { steg = 9 }
                 tegn = rampe[steg]
                 tone = toner[steg]

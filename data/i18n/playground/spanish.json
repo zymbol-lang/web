@@ -95,6 +95,9 @@
     "E_MODULE_VALUE": "'{name}' es un módulo, no un valor",
     "E_MODULE_VALUE_help": "a un módulo se llega por sus miembros: {name}::nombre(…) llama a una función, {name}.NOMBRE lee una constante",
     "W_LOGIC_TYPE": "operación lógica sobre un tipo no booleano: {type}",
+    "E_INT_DIV_FLOAT": "/! divide dos Int, y aquí hay un Float",
+    "W_RANGE_FLOAT": "un rango cuenta en Int, y aquí hay un Float",
+    "W_LOOP_FLOAT": "un bucle espera una cuenta o una condición, y aquí hay un Float",
     "W_RANGE_DIR": "la dirección del rango se decide al ejecutar: si el final resulta menor que el inicio, el bucle cuenta hacia atrás en vez de no correr. Protege el caso vacío.",
     "W_OUTPUT_EDIT": "esta línea sigue el `>>` de arriba: la edición se imprime, no se hace — termina la salida con ¶ para que sea una sentencia",
     "W_TYPE_CHANGE": "tipos distintos: '{name}' era {was} y se le asigna {now}",
@@ -285,7 +288,11 @@
     },
     "arith": {
       "concept": "Aritmética",
-      "summary": "Sumar, restar, multiplicar, dividir, resto y potencia: + - * / % ^."
+      "summary": "Sumar, restar, multiplicar, dividir, resto y potencia: + - * / % ^. La división siempre da decimales."
+    },
+    "int_div": {
+      "concept": "División entera",
+      "summary": "Divide dos enteros y da un entero, sin decimales. Es la que piden una posición, un rango o una cuenta."
     },
     "len": {
       "concept": "Longitud",

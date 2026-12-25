@@ -54,7 +54,7 @@ thawa(cr, ci) {
     // koyimirira kumayezedwa ndi kumeneko kuti mulu utuluke wozungulira.
     mulifupiMalo = 2.7
     msinkhuMalo  = mizere * mulifupiMalo * 2.5 / mizati
-    pakati       = mizere / 2 + 1
+    pakati       = mizere /! 2 + 1
 
     @ y:1..pakati {
         galasi = mizere + 1 - y
@@ -65,7 +65,7 @@ thawa(cr, ci) {
             chizindikiro = '@'
             mtundu       = 231
             ? n <> 0 {
-                gawo = n / 4 + 1
+                gawo = n /! 4 + 1
                 ? gawo > 9 { gawo = 9 }
                 chizindikiro = zizindikiro[gawo]
                 mtundu       = mitundu[gawo]

@@ -52,7 +52,7 @@ lolos(cr, ci) {
     // tegak diskalakan dengan itu agar himpunan keluar bulat.
     lebar  = 2.7
     tinggi = baris * lebar * 2.5 / kolom
-    tengah = baris / 2 + 1
+    tengah = baris /! 2 + 1
 
     @ y:1..tengah {
         cermin = baris + 1 - y
@@ -63,7 +63,7 @@ lolos(cr, ci) {
             tanda = '@'
             rona  = 231
             ? n <> 0 {
-                langkah = n / 4 + 1
+                langkah = n /! 4 + 1
                 ? langkah > 9 { langkah = 9 }
                 tanda = gradasi[langkah]
                 rona  = warna[langkah]

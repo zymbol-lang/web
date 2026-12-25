@@ -52,7 +52,7 @@ gbapụ(cr, ci) {
     // na-atụ ogologo kwụ ọtọ site na nke ahụ ka mkpokọta ahụ pụta okirikiri.
     obosaraOhere = 2.7
     ogologoOhere = ahịrị * obosaraOhere * 2.5 / ogidi
-    etiti        = ahịrị / 2 + 1
+    etiti        = ahịrị /! 2 + 1
 
     @ y:1..etiti {
         enyo = ahịrị + 1 - y
@@ -63,7 +63,7 @@ gbapụ(cr, ci) {
             akara = '@'
             agba  = 231
             ? n <> 0 {
-                nzọụkwụ = n / 4 + 1
+                nzọụkwụ = n /! 4 + 1
                 ? nzọụkwụ > 9 { nzọụkwụ = 9 }
                 akara = mkpọda[nzọụkwụ]
                 agba  = agbaNiile[nzọụkwụ]

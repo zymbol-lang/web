@@ -52,7 +52,7 @@ fuga(cr, ci) {
     // verticale è scalata di conseguenza perché l'insieme venga rotondo.
     larghezza = 2.7
     altezza   = righe * larghezza * 2.5 / colonne
-    mezzo     = righe / 2 + 1
+    mezzo     = righe /! 2 + 1
 
     @ y:1..mezzo {
         specchio = righe + 1 - y
@@ -63,7 +63,7 @@ fuga(cr, ci) {
             segno = '@'
             tinta = 231
             ? n <> 0 {
-                passo = n / 4 + 1
+                passo = n /! 4 + 1
                 ? passo > 9 { passo = 9 }
                 segno = rampa[passo]
                 tinta = tinte[passo]

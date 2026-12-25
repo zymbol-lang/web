@@ -52,7 +52,7 @@ tiza(cr, ci) {
     // kwakamira kunoyerwa nekwo kuitira kuti boka ribude rakatenderera.
     upamhiNzvimbo = 2.7
     kurebaNzvimbo = mitsara * upamhiNzvimbo * 2.5 / mbiru
-    pakati        = mitsara / 2 + 1
+    pakati        = mitsara /! 2 + 1
 
     @ y:1..pakati {
         chionioni = mitsara + 1 - y
@@ -63,7 +63,7 @@ tiza(cr, ci) {
             chiratidzo = '@'
             ruvara     = 231
             ? n <> 0 {
-                danho = n / 4 + 1
+                danho = n /! 4 + 1
                 ? danho > 9 { danho = 9 }
                 chiratidzo = materu[danho]
                 ruvara     = mavara[danho]

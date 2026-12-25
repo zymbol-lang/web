@@ -55,7 +55,7 @@ takas(cr, ci) {
     // lumabas na bilog ang tipon.
     luwang = 2.7
     taas   = hanay * luwang * 2.5 / haligi
-    gitna  = hanay / 2 + 1
+    gitna  = hanay /! 2 + 1
 
     @ y:1..gitna {
         salamin = hanay + 1 - y
@@ -66,7 +66,7 @@ takas(cr, ci) {
             tanda = '@'
             kulay = 231
             ? n <> 0 {
-                hakbang = n / 4 + 1
+                hakbang = n /! 4 + 1
                 ? hakbang > 9 { hakbang = 9 }
                 tanda = dalisdis[hakbang]
                 kulay = mgaKulay[hakbang]

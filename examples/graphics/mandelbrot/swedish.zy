@@ -51,7 +51,7 @@ fly(cr, ci) {
     // skalas med det så att mängden blir rund.
     bredd = 2.7
     höjd  = rader * bredd * 2.5 / kolumner
-    mitt  = rader / 2 + 1
+    mitt  = rader /! 2 + 1
 
     @ y:1..mitt {
         spegel = rader + 1 - y
@@ -62,7 +62,7 @@ fly(cr, ci) {
             tecken = '@'
             ton    = 231
             ? n <> 0 {
-                steg = n / 4 + 1
+                steg = n /! 4 + 1
                 ? steg > 9 { steg = 9 }
                 tecken = ramp[steg]
                 ton    = toner[steg]

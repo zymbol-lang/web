@@ -58,7 +58,7 @@ awataa(cr, ci) {
     // ayaawatiakat ayaawatünüsü tia süpüla tü outkajaakat mataʼalain.
     miyoʼukuaa  = 2.7
     iipünaakuaa = ashajuushii * miyoʼukuaa * 2.5 / atchinjaa
-    paʼata      = ashajuushii / 2 + 1
+    paʼata      = ashajuushii /! 2 + 1
 
     @ y:1..paʼata {
         eraajia = ashajuushii + 1 - y
@@ -69,7 +69,7 @@ awataa(cr, ci) {
             ayaawaa = '@'
             ayaakua = 231
             ? n <> 0 {
-                wanaa = n / 4 + 1
+                wanaa = n /! 4 + 1
                 ? wanaa > 9 { wanaa = 9 }
                 ayaawaa = ayaawase[wanaa]
                 ayaakua = ayaakuaa[wanaa]

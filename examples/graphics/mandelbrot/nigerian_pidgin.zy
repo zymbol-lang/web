@@ -51,7 +51,7 @@ ranawe(cr, ci) {
     // span wit dat wan so di set go kom aut raund.
     waidPles = 2.7
     haitPles = layn * waidPles * 2.5 / kolom
-    midul    = layn / 2 + 1
+    midul    = layn /! 2 + 1
 
     @ y:1..midul {
         lukinglas = layn + 1 - y
@@ -62,7 +62,7 @@ ranawe(cr, ci) {
             mak  = '@'
             kala = 231
             ? n <> 0 {
-                step = n / 4 + 1
+                step = n /! 4 + 1
                 ? step > 9 { step = 9 }
                 mak  = ladda[step]
                 kala = kalas[step]

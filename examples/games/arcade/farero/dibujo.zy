@@ -23,7 +23,7 @@
     esquina() {
         (altura, anchura) = >>?
         ? altura < ALTO || anchura < ANCHO { <~ (0, 0) }
-        <~ ((altura - ALTO) / 2 + 1, (anchura - ANCHO) / 2 + 1)
+        <~ ((altura - ALTO) /! 2 + 1, (anchura - ANCHO) /! 2 + 1)
     }
 
     _pequeña() {
@@ -36,7 +36,7 @@
     }
 
     _barra(aceite) {
-        llenas = aceite / 6
+        llenas = aceite /! 6
         <~ ("█" $* llenas) $++ ("░" $* (10 - llenas))
     }
 
@@ -47,7 +47,7 @@
         c = 0
         @ r.COLUMNAS {
             c = c + 1
-            ? (c + reloj / 6 + fila * 5) % 13 == 0 { fila_texto = fila_texto "~" } _ { fila_texto = fila_texto " " }
+            ? (c + reloj /! 6 + fila * 5) % 13 == 0 { fila_texto = fila_texto "~" } _ { fila_texto = fila_texto " " }
         }
         <~ fila_texto
     }

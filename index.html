@@ -419,7 +419,7 @@ escape(cr, ci) {
     // scaled by that so the set comes out round.
     width  = 2.7
     height = rows * width * 2.5 / cols
-    middle = rows / 2 + 1
+    middle = rows /! 2 + 1
 
     @ y:1..middle {
         mirror = rows + 1 - y
@@ -430,7 +430,7 @@ escape(cr, ci) {
             mark = '@'
             tint = 231
             ? n &lt;&gt; 0 {
-                step = n / 4 + 1
+                step = n /! 4 + 1
                 ? step &gt; 9 { step = 9 }
                 mark = ramp[step]
                 tint = tints[step]

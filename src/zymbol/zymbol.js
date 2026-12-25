@@ -223,6 +223,8 @@ import { skeleton } from './skeleton.js';
 // `#^` written as Rust writes it: an exact tie rounds to even, and `{:.0e}`
 // has no point (BUG-VMJS-001). zymbol_vm.js's port, shared rather than copied.
 import { fmtScientific, fmtThousands, roundWritten, truncWritten } from './vm/format.js';
+// `/!` and what it refuses, one rule for both engines.
+import { intDiv, intDivRefusal } from './intdiv.js';
 
 // ─── Unicode digit blocks (mirrors DIGIT_BLOCKS in zymbol-lexer) ─────────────
 const DIGIT_BLOCKS = [
@@ -1002,6 +1004,12 @@ export class Lexer {
         tok('KEY_BLOCK', '<<|'); continue;
       }
 
+      // `/!=`, the compound of `/!` (D-02), before the two-char table takes its head.
+      if (this.ch(0) === '/' && this.ch(1) === '!' && this.ch(2) === '=') {
+        this.consume(); this.consume(); this.consume();
+        tok('IDIV_EQ', '/!='); continue;
+      }
+
       // two-char operators
       const two = this.ch(0) + this.ch(1);
       const twoMap = {
@@ -1013,7 +1021,7 @@ export class Lexer {
         '<=': 'LTE',    '>=': 'GTE',    '&&': 'AND',
         '||': 'OR',     '++': 'INC',    '--': 'DEC',
         '+=': 'PLUS_EQ',  '-=': 'MINUS_EQ', '*=': 'TIMES_EQ',
-        '/=': 'DIV_EQ',   '%=': 'MOD_EQ',   '^=': 'POW_EQ',
+        '/=': 'DIV_EQ',   '%=': 'MOD_EQ',   '^=': 'POW_EQ', '/!': 'IDIV',
         '->': 'ARROW',  '=>': 'FAT_ARROW',  '|>': 'PIPE',
         '!?': 'TRY',    ':!': 'CATCH',  ':>': 'FINALLY',
         '::': 'SCOPE',
@@ -1800,7 +1808,7 @@ export class Parser {
     // with a "does nothing" warning (step P4.4). A `[` goes through: `°x[1] = 5`
     // is refused for what it is, like `x[1] = 5` (GLB-035).
     if (t.type === 'IDENT' && t.hot === true && t.value === '' && this.peek(1)?.type === 'IDENT') {
-      const ASSIGNING = new Set(['ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ',
+      const ASSIGNING = new Set(['ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ', 'IDIV_EQ',
                                  'MOD_EQ', 'POW_EQ', 'INC', 'DEC', 'LBRACKET']);
       if (!ASSIGNING.has(this.peek(2)?.type)) {
         throw new ZyStaticError("'°name' is only valid as an assignment target", t,
@@ -1814,7 +1822,7 @@ export class Parser {
     // an assignment that opens a statement was consumed by the statement before
     // it, so say that, in `Parser::parse_statement`'s words (GLB-111). It used
     // to be `expected expression, found '='`, which named the token only.
-    const JOINING = new Set(['ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ',
+    const JOINING = new Set(['ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ', 'IDIV_EQ',
                              'MOD_EQ', 'POW_EQ', 'INC', 'DEC']);
     const before = this.pos > 0 ? this.toks[this.pos - 1] : null;
     if (JOINING.has(t.type) && before?.type === 'IDENT' && !before.hot) {
@@ -2014,7 +2022,7 @@ export class Parser {
   // The rest are the statement initiators, spelled as `parse_output` spells
   // them: a statement that begins on the same line ends the output.
   // The operators after a name that make it the start of an assignment.
-  static ASSIGNING = new Set(['ASSIGN', 'CONST_ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ',
+  static ASSIGNING = new Set(['ASSIGN', 'CONST_ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ', 'IDIV_EQ',
                               'MOD_EQ', 'POW_EQ', 'INC', 'DEC']);
 
   static OUTPUT_END = new Set([
@@ -2833,7 +2841,7 @@ export class Parser {
       return { type: 'ConstAssign', name, value: this.parseRHS(), line };
     }
 
-    const compound = { PLUS_EQ:'+', MINUS_EQ:'-', TIMES_EQ:'*', DIV_EQ:'/', MOD_EQ:'%', POW_EQ:'^' };
+    const compound = { PLUS_EQ:'+', MINUS_EQ:'-', TIMES_EQ:'*', DIV_EQ:'/', IDIV_EQ:'/!', MOD_EQ:'%', POW_EQ:'^' };
     const cop = compound[this.peek().type];
     if (cop) { this.adv(); return { type: 'CompoundAssign', name, hot, op: cop, value: this.parseExpr(), line }; }
 
@@ -2986,7 +2994,7 @@ export class Parser {
     // `parse_function_call_statement` requires. `f(1) + 2` used to end at the
     // `)` and leave `+ 2` for a statement of its own (ZYJS-021). On the next
     // line too, as Rust reads it: no binary operator starts a statement.
-    const BINARY = ['PLUS', 'MINUS', 'TIMES', 'DIV', 'MOD', 'POW', 'EQ', 'NEQ', 'LT', 'GT', 'LTE', 'GTE', 'AND', 'OR'];
+    const BINARY = ['PLUS', 'MINUS', 'TIMES', 'DIV', 'IDIV', 'MOD', 'POW', 'EQ', 'NEQ', 'LT', 'GT', 'LTE', 'GTE', 'AND', 'OR'];
     if ((stmtExpr?.type === 'Call' || stmtExpr?.type === 'CallExpr')
         && BINARY.includes(this.peek().type)) {
       throw new ZyStaticError('expected function call', line, 'only function calls can be used as statements');
@@ -3003,7 +3011,7 @@ export class Parser {
   // across a line break too, as Rust does: no binary operator starts a
   // statement, so nothing that follows could have been one.
   static STMT_CONTINUES = new Set([
-    'PLUS', 'MINUS', 'TIMES', 'DIV', 'MOD', 'POW',
+    'PLUS', 'MINUS', 'TIMES', 'DIV', 'IDIV', 'MOD', 'POW',
     'EQ', 'NEQ', 'LT', 'GT', 'LTE', 'GTE', 'AND', 'OR', 'PIPE',
   ]);
 
@@ -3299,7 +3307,7 @@ export class Parser {
     return left;
   }
   parseAdditive()       { return this.parseBinLeft(['PLUS','MINUS'], () => this.parseMultiplicative()); }
-  parseMultiplicative() { return this.parseBinLeft(['TIMES','DIV','MOD'], () => this.parseExponent()); }
+  parseMultiplicative() { return this.parseBinLeft(['TIMES','DIV','IDIV','MOD'], () => this.parseExponent()); }
   // `^` is right-associative, so `2 ^ 3 ^ 2` is 2^(3^2) = 512, not (2^3)^2 = 64.
   // Recursing on the right is what makes that so; the `if` this replaced parsed
   // exactly one `^` and then failed on the second ("Expected RPAREN, got '^'").
@@ -3311,7 +3319,7 @@ export class Parser {
   }
 
   parseBinLeft(tokenTypes, sub) {
-    const opMap = { OR:'||', AND:'&&', PLUS:'+', MINUS:'-', TIMES:'*', DIV:'/', MOD:'%' };
+    const opMap = { OR:'||', AND:'&&', PLUS:'+', MINUS:'-', TIMES:'*', DIV:'/', IDIV:'/!', MOD:'%' };
     // The line the LEFT operand starts on. The node had no line at all, so
     // `warnBinaryOperandType` had none to report and its warnings arrived
     // positionless — the same defect ZYJS-002 fixed for the lexer, one layer up.
@@ -5241,7 +5249,7 @@ export class Checker {
    * `type_check.rs` does — `+` is silent and so is every comparison.
    */
   warnBinaryOperandType(expr) {
-    const ARITH   = new Set(['-', '*', '/', '%', '^']);
+    const ARITH   = new Set(['-', '*', '/', '/!', '%', '^']);
     const LOGICAL = new Set(['&&', '||']);
     if (!ARITH.has(expr.op) && !LOGICAL.has(expr.op)) return;
     const name = this.operandTypeName(expr.left);
@@ -5320,7 +5328,9 @@ export class Checker {
             // nothing outside a lambda's body changes.
             if (isNum(l) && isNum(r)) return l === 'Float' || r === 'Float' ? 'Float' : 'Int';
             return l === 'Any' || r === 'Any' ? 'Any' : null;
-          case '-': case '*': case '/': case '%': case '^':
+          case '/': return 'Float';   // two Ints included (D-01)
+          case '/!': return 'Int';
+          case '-': case '*': case '%': case '^':
             return l === 'Float' || r === 'Float' ? 'Float' : 'Int';
           case '==': case '<>': case '<': case '<=': case '>': case '>=':
           case '&&': case '||':
@@ -5747,7 +5757,7 @@ export class Checker {
       case 'BinOp': {
         const l = paramOf(e.left), r = paramOf(e.right);
         switch (e.op) {
-          case '+': case '-': case '*': case '/': case '%': case '^':
+          case '+': case '-': case '*': case '/': case '/!': case '%': case '^':
             add(l, { k: 'num' }); add(r, { k: 'num' }); break;
           // The left side only: the right one runs when the left does not
           // decide, so it is not on every path (TYP-2, GLB-103).
@@ -6558,7 +6568,7 @@ export class Checker {
 
   // The operator of a statement that computes a value out of names and
   // literals alone — `x > 1`, `a + b * 2` — or null. Rust's `pure_statement_op`.
-  static PURE_OPS = new Set(['+', '-', '*', '/', '%', '^',
+  static PURE_OPS = new Set(['+', '-', '*', '/', '/!', '%', '^',
     '==', '<>', '<', '>', '<=', '>=', '&&', '||']);
 
   static pureStatementOp(expr) {
@@ -7059,6 +7069,10 @@ export class Checker {
               'Guard the empty case.',
               stmt.rangeAt ?? stmt.line ?? null);
           }
+          for (const bound of [stmt.from, stmt.to, stmt.step]) {
+            if (bound && this.inferType(bound) === 'Float')
+              this.warn('W_RANGE_FLOAT', 'a range counts in Int, got Float', bound.line ?? stmt.line ?? null, null, INT_DIVISION_HELP);
+          }
           this.push(false, false, true);
           if (stmt.var && preexisting) {
             this.assignIterator(stmt.var, 'Int', stmt);
@@ -7071,6 +7085,9 @@ export class Checker {
           }
         } else if (stmt.cond) {
           this.checkExpr(stmt.cond);
+          const got = this.inferType(stmt.cond);
+          if (got === 'Float')
+            this.warn('W_LOOP_FLOAT', `loop expects a count or a condition, got ${got}`, stmt.cond.line ?? stmt.line ?? null, null, INT_DIVISION_HELP);
           this.push(false, false, true);
         } else {
           this.push(false, false, true);
@@ -7413,6 +7430,13 @@ export class Checker {
         this.checkExpr(expr.left);
         this.checkExpr(expr.right);
         this.warnBinaryOperandType(expr);
+        // `/!` takes two Ints: a Float the inference reaches is refused here (D-11).
+        if (expr.op === '/!') {
+          const side = [expr.left, expr.right].find(e => this.inferType(e) === 'Float');
+          if (side) this.error('E_INT_DIV_FLOAT', '/! requires Int operands, got Float',
+            { line: side.line ?? expr.line ?? null, col: side.col ?? null }, null,
+            'use / to divide a Float, or ##! to truncate it first');
+        }
         return;
       }
 
@@ -7965,6 +7989,10 @@ const LOOP_TYPE_WORDS = {
   int: 'integer', float: 'float', bool: 'bool', str: 'string', char: 'char',
   arr: 'array', tuple: 'tuple', func: 'function', error: 'error', unit: 'unit',
 };
+// Where an Int is expected and a Float came: since `/` always gives a Float
+// (D-01), the likeliest cause is a division meant to be whole.
+const INT_DIVISION_HELP = '/ gives a Float; /! divides two Ints and gives an Int';
+
 function loopCond(val) {
   if (val.type === 'bool') return val.v;
   const got = LOOP_TYPE_WORDS[val.type] ?? val.type;
@@ -9850,7 +9878,7 @@ export class Interpreter {
         try { cur = env.get(stmt.name); }
         catch (e) {
           if (!stmt.hot) throw e;
-          cur = (stmt.op === '*' || stmt.op === '/') ? mkInt(1) : mkInt(0);
+          cur = (stmt.op === '*' || stmt.op === '/' || stmt.op === '/!') ? mkInt(1) : mkInt(0);
           env.hotDef(stmt.name, cur);
         }
         const rhs = await this.eval(stmt.value, env);
@@ -11446,7 +11474,7 @@ export class Interpreter {
   // Return the neutral value for the first use of a hot-def variable (2-stmt prefix form)
   _hotNeutralForStmt(stmt) {
     if (!stmt) return mkInt(0);
-    if (stmt.type === 'CompoundAssign' && (stmt.op === '*' || stmt.op === '/')) return mkInt(1);
+    if (stmt.type === 'CompoundAssign' && (stmt.op === '*' || stmt.op === '/' || stmt.op === '/!')) return mkInt(1);
     if (stmt.type === 'ExprStmt' && stmt.expr?.type === 'CollectionOp' && stmt.expr.op === '$+')
       return mkArr([]);
     if (stmt.type === 'VarAssign' && this._exprContainsOp(stmt.value, '$+')) return mkArr([]);
@@ -12462,7 +12490,7 @@ export class Interpreter {
   applyOp(op, l, r) {
     const isNum = v => v.type === 'int' || v.type === 'float';
 
-    if (op === '+' || op === '-' || op === '*' || op === '/' || op === '%' || op === '^') {
+    if (op === '+' || op === '-' || op === '*' || op === '/' || op === '/!' || op === '%' || op === '^') {
       if (!isNum(l) || !isNum(r)) {
         // The refusal is spelled per operator, exactly as the two Rust engines
         // spell it (ZYVM-002 fixed the mirror-image defect there). It used to be
@@ -12539,7 +12567,11 @@ export class Interpreter {
       case '-':  return isFloat ? mkFloat(lv - rv) : intResult(lv - rv, lv, '-', rv);
       case '*':  return isFloat ? mkFloat(lv * rv) : intResult(lv * rv, lv, '*', rv);
       case '/':  if (rv === 0) throw new ZyRuntimeError('division by zero', '##Div');
-                 return isFloat ? mkFloat(lv / rv) : mkInt(Math.trunc(lv / rv));
+                 return mkFloat(lv / rv);
+      // Two Ints, an Int, cut toward zero (D-02, D-11).
+      case '/!': if (isFloat) throw new ZyRuntimeError(intDivRefusal(typeIdent(l), typeIdent(r)), '##Type');
+                 if (rv === 0) throw new ZyRuntimeError('division by zero', '##Div');
+                 return mkInt(intDiv(lv, rv));
       case '%':  if (rv === 0) throw new ZyRuntimeError('modulo by zero', '##Div');
                  return mk(lv % rv);
       // A negative exponent is a float operation, as in every other engine;

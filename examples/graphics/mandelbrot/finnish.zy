@@ -53,7 +53,7 @@ pako(cr, ci) {
     // väli skaalataan sillä, jotta joukko tulee pyöreänä.
     leveys  = 2.7
     korkeus = rivit * leveys * 2.5 / sarakkeet
-    keski   = rivit / 2 + 1
+    keski   = rivit /! 2 + 1
 
     @ y:1..keski {
         peili = rivit + 1 - y
@@ -64,7 +64,7 @@ pako(cr, ci) {
             merkki = '@'
             sävy   = 231
             ? n <> 0 {
-                askel = n / 4 + 1
+                askel = n /! 4 + 1
                 ? askel > 9 { askel = 9 }
                 merkki = rampi[askel]
                 sävy   = sävyt[askel]

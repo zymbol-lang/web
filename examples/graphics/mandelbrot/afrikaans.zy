@@ -50,7 +50,7 @@ ontsnap(cr, ci) {
     // strek word daarmee geskaal sodat die versameling rond uitkom.
     breedte = 2.7
     hoogte  = rye * breedte * 2.5 / kolomme
-    middel  = rye / 2 + 1
+    middel  = rye /! 2 + 1
 
     @ y:1..middel {
         spieël = rye + 1 - y
@@ -61,7 +61,7 @@ ontsnap(cr, ci) {
             teken = '@'
             kleur = 231
             ? n <> 0 {
-                stap = n / 4 + 1
+                stap = n /! 4 + 1
                 ? stap > 9 { stap = 9 }
                 teken = helling[stap]
                 kleur = kleure[stap]

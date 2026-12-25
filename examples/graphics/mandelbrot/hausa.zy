@@ -52,7 +52,7 @@ tsere(cr, ci) {
     // tsaye da wannan don tarin ya fito zagaye.
     faɗinFili = 2.7
     tsayinFili = layuka * faɗinFili * 2.5 / ginshiƙai
-    tsakiya    = layuka / 2 + 1
+    tsakiya    = layuka /! 2 + 1
 
     @ y:1..tsakiya {
         madubi = layuka + 1 - y
@@ -63,7 +63,7 @@ tsere(cr, ci) {
             alama = '@'
             launi = 231
             ? n <> 0 {
-                mataki = n / 4 + 1
+                mataki = n /! 4 + 1
                 ? mataki > 9 { mataki = 9 }
                 alama = gangara[mataki]
                 launi = launuka[mataki]

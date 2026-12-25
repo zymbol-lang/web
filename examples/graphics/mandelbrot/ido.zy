@@ -50,7 +50,7 @@ eskapar(cr, ci) {
     // esas skalita per to, por ke la ensemblo aparas ronda.
     larjo = 2.7
     alto  = linei * larjo * 2.5 / kolumni
-    mezo  = linei / 2 + 1
+    mezo  = linei /! 2 + 1
 
     @ y:1..mezo {
         spegulo = linei + 1 - y
@@ -61,7 +61,7 @@ eskapar(cr, ci) {
             marko  = '@'
             koloro = 231
             ? n <> 0 {
-                pazo = n / 4 + 1
+                pazo = n /! 4 + 1
                 ? pazo > 9 { pazo = 9 }
                 marko  = deklivo[pazo]
                 koloro = kolori[pazo]
