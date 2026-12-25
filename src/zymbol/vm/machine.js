@@ -64,6 +64,7 @@ function errorKindOfMessage(message) {
   if (m.includes('type')) return 'Type';
   if (m.includes('division') || m.includes('divide by zero') || m.includes('modulo')) return 'Div';
   if (m.includes('parse')) return 'Parse';
+  if (m.includes(': expected ')) return 'Type';   // a function of std/ called with the wrong types (D-15)
   return '_';
 }
 const kindOf = e => e.kind ?? errorKindOfMessage(e.message);
@@ -2439,13 +2440,15 @@ export class Machine {
       case 21: return unary('round', roundHalfAway);
       case 100: { // random::entero
         const lo = args[0], hi = args[1];
-        if (!isInt(lo) || !isInt(hi) || hi < lo) throw generic('random::entero: expected (###, ###) with max >= min');
+        if (!isInt(lo) || !isInt(hi)) throw generic('random::entero: expected (###, ###)');
+        if (hi < lo) throw generic(`random::entero: ${lo} to ${hi} is out of range: the first is the lower one`);
         const range = BigInt(hi) - BigInt(lo) + 1n;
         return fit(BigInt(lo) + this.rngNext() % range);
       }
       case 101: { // random::rango
         const n = args[0];
-        if (!isInt(n) || n <= 0) throw generic('random::rango: expected positive ###');
+        if (!isInt(n)) throw generic('random::rango: expected ###');
+        if (n <= 0) throw generic(`random::rango: ${n} is out of range: it goes from 1`);
         return fit(this.rngNext() % BigInt(n));
       }
       case 102: return new ZFloat((Number(this.rngNext() % 201n) - 100) / 1000); // random::peso_f64

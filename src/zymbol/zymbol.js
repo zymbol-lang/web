@@ -549,6 +549,7 @@ function errorKindOfMessage(message) {
   if (m.includes('type')) return '##Type';
   if (m.includes('division') || m.includes('divide by zero') || m.includes('modulo')) return '##Div';
   if (m.includes('parse')) return '##Parse';
+  if (m.includes(': expected ')) return '##Type';   // a function of std/ called with the wrong types (D-15)
   return '##_';
 }
 export class ZyRuntimeError extends ZyError {
@@ -8528,6 +8529,13 @@ const TIME_PART_NAMES = ['year', 'month', 'day', 'hour', 'minute', 'second', 'mi
 // The functions themselves are built below by `buildStdlibModule`; this table is
 // only about how many arguments each takes, so adding a function means touching
 // both. `web/tests/test_check.mjs` compares this table against the Rust one.
+/** Why this engine refuses a module, for those a browser cannot have, or null.
+ *  `absent_in_a_browser` in crates/zymbol-common/src/stdlib.rs has the reasons too. */
+export function absentInABrowser(path) {
+  const why = { 'std/db': 'requires ODBC', 'std/proc': 'a browser cannot start a program' }[path];
+  return why === undefined ? null : `standard library module '${path}' is not available in the web playground (${why})`;
+}
+
 // The constants `std/` exports, read with `.` — `constants` in
 // crates/zymbol-common/src/stdlib.rs. Only `std/math` has any.
 export const STDLIB_CONSTANTS = new Map([
@@ -8547,6 +8555,7 @@ export const STDLIB_ARITIES = new Map([
   ['std/term',   new Map([['width',1],['pad_left',2],['pad_right',2],['center',2],['truncate',2]])],
   ['std/text',   new Map([['upper',1],['lower',1],['fold',1],['graphemes',1],['utf8',1],['from_utf8',1]])],
   ['std/bits',   bitsRules.FUNCTIONS],
+  ['std/proc',   new Map([['start',3],['write',2],['read',2],['read_err',2],['close_input',1],['wait',2],['stop',1]])],
   ['std/mem',    new Map([['available',0],['reserve',0],['used',0],['total',0]])],
   // Everything but `now` takes an optional trailing zone, so everything but
   // `now` is variadic.
@@ -8760,14 +8769,16 @@ export function buildStdlibModule(name, vfs = null) {
     // seed could reach it.
     const exports = new Map();
     exports.set('entero', { type: 'func', name: 'entero', native: true, call: args => {
-      if (args[0]?.type !== 'int' || args[1]?.type !== 'int' || args[1].v < args[0].v)
-        throw new ZyError('random::entero: expected (###, ###) with max >= min');
+      if (args[0]?.type !== 'int' || args[1]?.type !== 'int')
+        throw new ZyError('random::entero: expected (###, ###)');
+      if (args[1].v < args[0].v)
+        throw new ZyError(`random::entero: ${args[0].v} to ${args[1].v} is out of range: the first is the lower one`);
       const lo = BigInt(args[0].v), range = BigInt(args[1].v) - lo + 1n;
       return mkInt(fit(lo + ZyRandom.next() % range));
     }});
     exports.set('rango', { type: 'func', name: 'rango', native: true, call: args => {
-      if (args[0]?.type !== 'int' || args[0].v <= 0)
-        throw new ZyError('random::rango: expected positive ###');
+      if (args[0]?.type !== 'int') throw new ZyError('random::rango: expected ###');
+      if (args[0].v <= 0) throw new ZyError(`random::rango: ${args[0].v} is out of range: it goes from 1`);
       return mkInt(fit(ZyRandom.next() % BigInt(args[0].v)));
     }});
     exports.set('peso_f64', { type: 'func', name: 'peso_f64', native: true, call: () =>
@@ -9506,8 +9517,8 @@ export class Interpreter {
     // Intercept stdlib modules (std/math, std/random, …)
     if (path.startsWith('std/')) {
       if (this.moduleCache.has(path)) return this.moduleCache.get(path);
-      if (path === 'std/db')
-        throw new ZyError(`standard library module 'std/db' is not available in the web playground (requires ODBC)`);
+      const absent = absentInABrowser(path);
+      if (absent !== null) throw new ZyError(absent);
       const modVal = buildStdlibModule(path, this.vfs);
       if (!modVal) throw new ZyError(`standard library module '${path}' not found`);
       this.moduleCache.set(path, modVal);

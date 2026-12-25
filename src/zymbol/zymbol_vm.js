@@ -17,6 +17,7 @@
 import {
   Lexer, Parser, Checker, ZyRandom, ZyNet, formatDiagnostic,
   moduleAritiesFor, moduleOutSlotsFor, moduleExportsFor, moduleDeclErrors,
+  absentInABrowser,
 } from './zymbol.js';
 import { toRustAst } from './vm/rustast.js';
 import { compile, CompileError } from './vm/compiler.js';
@@ -46,9 +47,11 @@ export function compileSource(source, opts = {}) {
     return { error: `warning: '${displayName}' is a module file and cannot be run directly\n`
       + `  = help: module '${ast.module_decl.name}' is meant to be imported with <# ./${stem(path) ?? 'module'} => alias` };
   }
-  // std/db is ODBC, and a browser has none: zyjs's words.
-  if (!features.db && ast.imports.some(i => i.path.components.join('/') === 'std/db' && !i.path.is_relative && !i.path.is_absolute)) {
-    return { error: "Runtime error: standard library module 'std/db' is not available in the web playground (requires ODBC)" };
+  // The modules a browser cannot have, in zyjs's words.
+  for (const { path: p } of ast.imports) {
+    const name = p.components.join('/');
+    const absent = p.is_relative || p.is_absolute || (name === 'std/db' && features.db) ? null : absentInABrowser(name);
+    if (absent !== null) return { error: `Runtime error: ${absent}` };
   }
   const host = makeHost({ readFile: opts.readFile ?? (() => null), realpath: opts.realpath, cwd: opts.cwd ?? null, home: opts.home ?? '/' });
   try {
