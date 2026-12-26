@@ -8965,7 +8965,10 @@ export function buildStdlibModule(name, vfs = null) {
       try {
         const headers = new Headers();
         for (const [k, v] of headerPairs) headers.append(k, v);
-        const resp = await fetch(url, { method, headers, signal: lim.signal, ...(body === null ? {} : { body }) });
+        // A Blob, and not the bytes: a redirection may send them again, and Node 22 has
+        // given its only copy away by then (GLB-172).
+        const sent = body === null ? {} : { body: new Blob([body]) };
+        const resp = await fetch(url, { method, headers, signal: lim.signal, ...sent });
         return { status: resp.status, headers: resp.headers, body: new Uint8Array(await resp.arrayBuffer()) };
       } catch (e) {
         return { failed: netErr(lim.signal?.aborted ? timeoutMsg(secs) : e.message ?? String(e)) };
