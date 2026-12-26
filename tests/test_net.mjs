@@ -147,6 +147,16 @@ r = net::request_bytes("POST", "{u}/b", [], "Aÿ")
   check('get gives a body or a failure', r.out === ['##Network(http status: 404)',
     '##Network(net::get: the body is not UTF-8 after 128 valid bytes)', '12000000', '#0#1',
     'POST /p text/plain ñ', 'POST /p application/json 1', '#1'].join('\n'), r.out);
+  // GLB-170: the Rust engines sent it as it was written. The rule is tested there
+  // address by address, against what `new URL` gives here.
+  r = await go(`<# std/net => net\n${u}@ path:["/नमस्ते", "/a b", "/x?q=ñ&r=1", "/%C3%A9", "/x#é"] { >> net::get((u path)) ¶ }
+>> net::request("PUT", "{u}/café", [], "1").body ¶
+>> net::head("{u}/a b") ¶
+>> net::get("{u}/a\\nb")$! ¶
+`);
+  check('an address in any script arrives', r.out === ['GET /%E0%A4%A8%E0%A4%AE%E0%A4%B8%E0%A5%8D%E0%A4%A4%E0%A5%87 none ',
+    'GET /a%20b none ', 'GET /x?q=%C3%B1&r=1 none ', 'GET /%C3%A9 none ', 'GET /x none ',
+    'PUT /caf%C3%A9 text/plain 1', '#1', '#1'].join('\n'), r.out);
 }
 answers.close();
 

@@ -8956,7 +8956,11 @@ export function buildStdlibModule(name, vfs = null) {
     };
     // Any answer, whatever its status, or the soft error that says why there is
     // none: `zymbol_common::net::fetch`. `body` is bytes, or null for none.
+    // `fetch` writes an address in ASCII by itself, and also drops a line break and a
+    // space at the end without a word: Rust refuses the one and sends the other (GLB-170).
     const ask = async (method, url, headerPairs, body, secs) => {
+      if (/[\0-\x1f\x7f]/.test(url)) return { failed: netErr('http: invalid uri character') };
+      url = url.replaceAll(' ', '%20');
       const lim = limited(secs);
       try {
         const headers = new Headers();
