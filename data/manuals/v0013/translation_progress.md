@@ -52,7 +52,7 @@ v0.0.12 todos los bloques compilan. Gate C da **una** afirmación falsa, la mism
 
 - **GLB-170**, un fallo del lenguaje: `net::request` con una dirección que no fuera ASCII
   (`/你好`) no salía de los dos motores Rust, y sí del navegador. Lo dio Gate G en el primer
-  idioma con otra escritura. Corregido. Queda abierto GLB-171: el **nombre del servidor** en otra
+  idioma con otra escritura. Corregido, y GLB-171 con él: el **nombre del servidor** en otra
   escritura.
 - **En kurdo**, la fila de Float decía «ژمارەی ئەشکەوت», «número de cueva». Es «ژمارەی دەیی».
 

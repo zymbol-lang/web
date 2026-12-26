@@ -108,6 +108,9 @@ const answers = http.createServer((req, res) => {
     else if (req.url === '/big') res.writeHead(200, two).end('a'.repeat(12000000));
     else if (req.url === '/no') res.writeHead(404, two).end('no está');
     else if (req.url === '/go') res.writeHead(302, { Location: '/no' }).end();
+    else if (/^\/30[27]$/.test(req.url)) {
+      res.writeHead(+req.url.slice(1), { Location: Buffer.from('/dónde está').toString('latin1') }).end();
+    }
     else res.writeHead(200, two).end(Buffer.concat(
       [Buffer.from(`${req.method} ${req.url} ${req.headers['content-type'] ?? 'none'} `), ...came]));
   });
@@ -157,6 +160,23 @@ r = net::request_bytes("POST", "{u}/b", [], "Aÿ")
   check('an address in any script arrives', r.out === ['GET /%E0%A4%A8%E0%A4%AE%E0%A4%B8%E0%A5%8D%E0%A4%A4%E0%A5%87 none ',
     'GET /a%20b none ', 'GET /x?q=%C3%B1&r=1 none ', 'GET /%C3%A9 none ', 'GET /x none ',
     'PUT /caf%C3%A9 text/plain 1', '#1', '#1'].join('\n'), r.out);
+  // GLB-171: and the machine's name. This is 127.0.0.1, so no resolver has to know it.
+  r = await go(`<# std/net => net
+>> net::get("http://１２７。０。０。１:${answersPort}/名") ¶
+>> net::request("PUT", "http://１２７.０.０.１:${answersPort}/a", [], "1").body ¶
+>> net::head("http://１２７。０。０。１:${answersPort}/a") ¶
+>> net::get("http://a／b.example/")$! ¶
+`);
+  const m = r.out;
+  // GLB-172: the Rust engines made a GET of the DELETE, and failed at the 307.
+  r = await go(`<# std/net => net\n${u}>> net::request("DELETE", "{u}/302", [], "x").body ¶
+>> net::request("POST", "{u}/302", [], "x").body ¶
+>> net::post("{u}/307", "x") ¶
+`);
+  check('a redirection is followed', r.out === ['DELETE /d%C3%B3nde%20est%C3%A1 text/plain x',
+    'GET /d%C3%B3nde%20est%C3%A1 none ', 'POST /d%C3%B3nde%20est%C3%A1 text/plain x'].join('\n'), r.out);
+  check('a machine named in any script is reached', m === ['GET /%E5%90%8D none ',
+    'PUT /a text/plain 1', '#1', '#1'].join('\n'), m);
 }
 answers.close();
 
