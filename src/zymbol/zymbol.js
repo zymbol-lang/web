@@ -3227,8 +3227,24 @@ export class Parser {
   // ─── Expression grammar ──────────────────────────────────────────────────
 
   parseExpr() {
-    if (this.isLambdaStart()) return this.parseLambda();
+    if (this.isLambdaStart() && !this.isGroupedLambda()) return this.parseLambda();
     return this.parsePipe();
+  }
+
+  /**
+   * `(x -> body)`: the parentheses are the group's and not the parameters', so
+   * what follows applies to the lambda. Returned as soon as it was read, a call
+   * on it was left out: `r = (b -> b + 1)(5)` joined a lambda and a 5 (ZYJS-082).
+   */
+  isGroupedLambda() {
+    if (!this.check('LPAREN')) return false;
+    let i = 1, depth = 1;
+    while (depth > 0 && this.pos + i < this.toks.length) {
+      const t = this.toks[this.pos + i++];
+      if (t.type === 'LPAREN') depth++;
+      else if (t.type === 'RPAREN') depth--;
+    }
+    return this.peek(i).type !== 'ARROW';
   }
 
   isLambdaStart() {
@@ -7031,7 +7047,10 @@ export class Checker {
         // lifetime warning below must not fire for it. Asked before push(), because after
         // it the name is defined either way. `lookup` would mark the outer name used, and
         // a variable that only appears as a loop's iterator is not "used" — hence has().
-        const preexisting = stmt.var ? this.has(stmt.var) : false;
+        // A name of the file is not in view inside a function: the iterator is the
+        // function's own (MEM-2, ZYJS-081), as for `x = …` (`defineOrKeep`).
+        const preexisting = stmt.var
+          ? this.has(stmt.var) && !this.onlyVisibleAcrossStrong(stmt.var) : false;
         // The iterator is written on every turn, so a constant refuses to be
         // one (D5). This engine left the constant alone and iterated a copy,
         // which is a third answer to a question that has one.
