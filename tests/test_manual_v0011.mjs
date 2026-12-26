@@ -4,10 +4,10 @@
 //
 //   node tests/test_manual_v0011.mjs
 //
-// The front page shows this manual to a reader whose language has no v0.0.12 one. The list
+// The front page shows this manual to a reader whose language has no newer one. The list
 // is hand-written in src/site/manual.js — for the reasons tests/test_manual_v009.mjs gives —
 // so this holds V0011_CODES to its directory in both directions, and holds manualUrlV0011 to
-// its own language. Which revision the front page picks is tests/test_manual_v0012.mjs's.
+// its own language. Which revision the front page picks is tests/test_manual_v0013.mjs's.
 //
 // Self-contained: plain Node, no npm dependency (web/ has no package.json — see CLAUDE.md).
 

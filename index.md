@@ -219,10 +219,10 @@ had to change for that.
 
 Below the sections above, the page renders the compact manual in the reader's own
 language, with every `zymbol` block coloured by the site's highlighter. It is fetched
-from `/data/manuals/v0012/manual_<code>.md`, the **v0.0.12** revision; a language without
-one would get its own v0.0.11 or v0.0.9 manual instead.
+from `/data/manuals/v0013/manual_<code>.md`, the **v0.0.13** revision; a language without
+one would get its own older manual instead: v0.0.12, v0.0.11 or v0.0.9.
 
-**It is written in 51 languages**, all of them now at v0.0.12. For every other language the section and
+**It is written in 51 languages**, all of them now at v0.0.13. For every other language the section and
 its nav item are **not shown at all**: no heading, no empty box, no English text
 under a translated title. A fallback would tell a reader their language was done
 when it is not; absent is honest where wrong is not. (The older 110-language manual, last
@@ -235,7 +235,7 @@ output compared against what the program really prints.
 ## Links
 
 - Run it in the browser: <https://zymbol-lang.org/playground.html>
-- The manual (English, v0.0.12): <https://zymbol-lang.org/data/manuals/v0012/manual_en.md>
+- The manual (English, v0.0.13): <https://zymbol-lang.org/data/manuals/v0013/manual_en.md>
 - The former front page, archived: <https://zymbol-lang.org/overview.md>
 - Download and install: <https://zymbol-lang.org/install.html>
 - Interpreter (Rust): <https://github.com/zymbol-lang/interpreter>

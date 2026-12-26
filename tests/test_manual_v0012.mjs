@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: AGPL-3.0-only
-// The v0.0.12 manual list, and which manual a reader of the front page is given.
+// The v0.0.12 manual list, and the directory it describes.
 //
 //   node tests/test_manual_v0012.mjs
 //
-// The front page shows the newest revision written in the reader's language: v0.0.12, else
-// v0.0.11, else v0.0.9. The lists are hand-written in src/site/manual.js — for the reasons
-// tests/test_manual_v009.mjs gives — so this holds V0012_CODES to its directory in both
-// directions, and holds manualUrl to its one promise: a reader is never handed another
-// language's manual. The two older lists have their own suites.
+// The front page shows this manual to a reader whose language has no v0.0.13 one. The list
+// is hand-written in src/site/manual.js — for the reasons tests/test_manual_v009.mjs gives —
+// so this holds V0012_CODES to its directory in both directions, and holds manualUrlV0012 to
+// its own language. Which revision the front page picks is tests/test_manual_v0013.mjs's.
 //
 // Self-contained: plain Node, no npm dependency (web/ has no package.json — see CLAUDE.md).
 
@@ -16,8 +15,7 @@ import { readFileSync, readdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import {
-  MANUAL_MAP, V009_CODES, V0011_CODES, V0012_CODES, MANUAL_DIR_V0012,
-  manualUrl, manualUrlV009, manualUrlV0011,
+  MANUAL_MAP, V0011_CODES, V0012_CODES, MANUAL_DIR_V0012, manualUrlV0012,
 } from '../src/site/manual.js';
 
 const WEB_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -55,33 +53,24 @@ for (const code of listed) {
   check(`${code} has a v0.0.11 manual it was revised from`, V0011_CODES.includes(code));
 }
 
-// ─── which manual a reader gets ──────────────────────────────────────────────
-section('the fallback');
+// ─── a listed code is reachable from a language ──────────────────────────────
+section('reachable from the picker');
 
 for (const code of listed) {
   const lang = Object.keys(MANUAL_MAP).find(id => MANUAL_MAP[id] === code);
   check(`${code} is some language's manual`, Boolean(lang), 'no entry in MANUAL_MAP points at it');
-  if (lang) check(`${lang} gets the v0.0.12 manual`, manualUrl(lang) === `${MANUAL_DIR_V0012}/manual_${code}.md`,
-                  String(manualUrl(lang)));
+  if (lang) check(`${lang} resolves to its v0.0.12 manual`, manualUrlV0012(lang) === `${MANUAL_DIR_V0012}/manual_${code}.md`,
+                  String(manualUrlV0012(lang)));
 }
-check('castellano gets the v0.0.12 Spanish manual (a second id for one manual)',
-      !listed.includes('es') || manualUrl('castellano') === `${MANUAL_DIR_V0012}/manual_es.md`,
-      String(manualUrl('castellano')));
+check('castellano resolves to the v0.0.12 Spanish manual (a second id for one manual)',
+      !listed.includes('es') || manualUrlV0012('castellano') === `${MANUAL_DIR_V0012}/manual_es.md`,
+      String(manualUrlV0012('castellano')));
 
 // Derived, never hand-listed — see the note in test_manual_v009.mjs about `arabic`.
-const older = [...V0011_CODES, ...V009_CODES];
-const pending = Object.keys(MANUAL_MAP).filter(id => {
-  const c = MANUAL_MAP[id];
-  return older.includes(c) && !V0012_CODES.includes(c);
-});
-for (const lang of pending) {
-  check(`${lang} falls back to its own older manual`,
-        manualUrl(lang) === (manualUrlV0011(lang) ?? manualUrlV009(lang)), String(manualUrl(lang)));
-}
-const neither = Object.keys(MANUAL_MAP).filter(id =>
-  ![...V0012_CODES, ...older].includes(MANUAL_MAP[id]));
-for (const lang of neither) {
-  check(`${lang} gets nothing (never another language)`, manualUrl(lang) === null, String(manualUrl(lang)));
+const without = Object.keys(MANUAL_MAP).filter(id => !V0012_CODES.includes(MANUAL_MAP[id]));
+for (const lang of without) {
+  check(`${lang} resolves to nothing (never another language)`, manualUrlV0012(lang) === null,
+        String(manualUrlV0012(lang)));
 }
 
 // ─── each published manual is what it says it is ─────────────────────────────
@@ -91,7 +80,7 @@ for (const code of onDisk) {
   const text = readFileSync(join(DIR, `manual_${code}.md`), 'utf8');
   check(`manual_${code}.md declares CC-BY-SA-4.0`, text.includes('SPDX-License-Identifier: CC-BY-SA-4.0'));
   // The version and the date share the header line, in the language's own word order:
-  // 「针对 v0.0.12 修订 — 2026-12-21」 puts a word between them, Hindi a whole phrase, and
+  // 「针对 v0.0.12 修订 — 2026-10-28」 puts a word between them, Hindi a whole phrase, and
   // Bengali writes the date itself in its own digits (२०२६ style), hence \p{Nd} and not \d.
   check(`manual_${code}.md is the v0.0.12 revision`, /^>.*\bv0\.0\.12\b.*\p{Nd}{4}-\p{Nd}{2}-\p{Nd}{2}/mu.test(text),
         'the header line that names the revision is missing or names another version');
@@ -105,13 +94,6 @@ for (const code of onDisk) {
   check(`manual_${code}.md closes every fence it opens`, opens === closes, `${opens} opened, ${closes} closed`);
 }
 
-// ─── the page asks for the right one ─────────────────────────────────────────
-section('the front page wires it up');
-
-const atlas = readFileSync(join(WEB_DIR, 'src/site/atlas.js'), 'utf8');
-check('atlas.js resolves the manual with manualUrl (the newest in the language)',
-      /manualUrl\(langId\)/.test(atlas) && !/manualUrlV\d+\(langId\)/.test(atlas));
-
-console.log(`\n${onDisk.length} v0.0.12 manual(s) · ${pending.length} language id(s) still on an older one`);
+console.log(`\n${onDisk.length} v0.0.12 manual(s)`);
 console.log(failures ? `\n✗ ${failures} failure(s)` : '\n✓ the v0.0.12 manual list matches the directory');
 process.exit(failures ? 1 : 0);
