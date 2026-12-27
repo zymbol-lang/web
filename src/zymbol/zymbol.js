@@ -12923,76 +12923,12 @@ export class Interpreter {
  * @returns {{diagnostics: Array, ast: object|null}}
  */
 /**
- * Extract `function → parameter count` from a module's source.
- *
- * The browser counterpart of `zymbol_semantic::arities_of_module_file`. Callers
- * that can resolve imports build one of these per alias and pass the lot to
- * `checkSource`, which is how a qualified call gets checked at all — the checker
- * itself has no filesystem and no resolver, so without a table it says nothing
- * rather than guessing.
- *
- * Every function declared in the file is listed, exported or not: a call to a
- * private one is already reported elsewhere, and leaving it out would silently
- * skip the arity check on a name that does resolve.
- *
- * Returns an empty Map for a source that does not parse — a broken module is
- * reported when it is imported, not by inventing arities for it here.
- */
-export function moduleAritiesFrom(src) {
-  const out = new Map();
-  let ast;
-  try {
-    ast = new Parser(new Lexer(src).tokenize()).parse();
-  } catch {
-    return out;
-  }
-  const walk = stmts => {
-    for (const s of (stmts ?? [])) {
-      if (!s) continue;
-      if (s.type === 'FuncDecl') out.set(s.name, (s.params ?? []).length);
-      else if (s.type === 'ModuleBlock') walk(s.body);
-    }
-  };
-  walk(ast.body);
-  return out;
-}
-
-/**
- * Which parameter slots of each function in `src` are `<~` outputs.
- *
- * The mirror of `out_slots_of_file` in crates/zymbol-semantic/src/call_arity.rs,
- * and the table `m::f(x<~)` is checked against (REFERENCE.md L36). Functions
- * without an output parameter are left out, so an empty Map means "nothing to
- * check", not "unknown".
- */
-export function moduleOutSlotsFrom(src) {
-  const out = new Map();
-  let ast;
-  try {
-    ast = new Parser(new Lexer(src).tokenize()).parse();
-  } catch {
-    return out;
-  }
-  const walk = stmts => {
-    for (const s of (stmts ?? [])) {
-      if (!s) continue;
-      if (s.type === 'FuncDecl') {
-        const slots = (s.params ?? []).map((p, i) => (p.isOut ? i : -1)).filter(i => i >= 0);
-        if (slots.length) out.set(s.name, slots);
-      } else if (s.type === 'ModuleBlock') walk(s.body);
-    }
-  };
-  walk(ast.body);
-  return out;
-}
-
-/**
  * Build the alias → arity-table map for every module `ast` imports directly.
  *
- * Only the caller's resolver can reach a module's source, so this is where the
- * two meet: `moduleAritiesFrom` knows how to read a module, the resolver knows
- * where it is. Direct imports only — a wrong argument count written in *this*
- * file can only name a module this file imports.
+ * Only the caller's resolver can reach a module's source, and without a table the
+ * checker says nothing rather than guessing. Direct imports only — a wrong
+ * argument count written in *this* file can only name a module this file imports;
+ * what that module re-exports is followed to where it is declared.
  *
  * A module that fails to resolve is skipped in silence: that is reported when
  * the import runs, with a better message than this pass could produce.
@@ -13122,6 +13058,26 @@ export async function moduleExportsFor(ast, resolver, filePath = null) {
   return out;
 }
 
+/** A module, read: what it declares, imports and exports. `null` if it cannot be. */
+async function moduleAt(path, resolver, filePath) {
+  let result, ast;
+  try { result = await resolver(path, filePath); } catch { return null; }
+  if (result == null || result.notFound) return null;
+  const src = typeof result === 'string' ? result : result.src;
+  if (typeof src !== 'string') return null;
+  try { ast = new Parser(new Lexer(src).tokenize()).parse(); } catch { return null; }
+  const block = (ast.body ?? []).find(s => s?.type === 'ModuleBlock');
+  const exportDecl = (block?.body ?? []).find(s => s?.type === 'ExportDecl');
+  if (!exportDecl) return null;
+  const decls = [...(ast.body ?? []), ...(block.body ?? [])].filter(Boolean);
+  return {
+    decls, exportDecl,
+    imports: new Map(decls.filter(s => s.type === 'Import' && s.alias).map(s => [s.alias, s.path])),
+    resolver: result.resolver ?? resolver,
+    path: result.resolvedPath ?? filePath,
+  };
+}
+
 async function exportsOfImport(path, resolver, filePath, depth) {
   if (path.startsWith('std/')) {
     const fns = STDLIB_ARITIES.get(path);
@@ -13129,24 +13085,11 @@ async function exportsOfImport(path, resolver, filePath, depth) {
     return { constants: new Set(STDLIB_CONSTANTS.get(path) ?? []), functions: new Set(fns.keys()) };
   }
   // The re-export hops Rust follows before giving up (MAX_REEXPORT_DEPTH).
-  if (depth > 8) return null;
-  let result;
-  try { result = await resolver(path, filePath); } catch { return null; }
-  if (result == null || result.notFound) return null;
-  const src = typeof result === 'string' ? result : result.src;
-  if (typeof src !== 'string') return null;
-  const inner = (typeof result === 'object' && result.resolver) ? result.resolver : resolver;
-  let ast;
-  try { ast = new Parser(new Lexer(src).tokenize()).parse(); } catch { return null; }
-  const block = (ast.body ?? []).find(s => s?.type === 'ModuleBlock');
-  const exportDecl = (block?.body ?? []).find(s => s?.type === 'ExportDecl');
-  if (!exportDecl) return null;
-  const fns = new Set(), consts = new Set(), imports = new Map();
-  for (const s of [...(ast.body ?? []), ...(block.body ?? [])]) {
-    if (s?.type === 'FuncDecl') fns.add(s.name);
-    else if (s?.type === 'ConstAssign') consts.add(s.name);
-    else if (s?.type === 'Import' && s.alias) imports.set(s.alias, s.path);
-  }
+  const mod = depth > 8 ? null : await moduleAt(path, resolver, filePath);
+  if (!mod) return null;
+  const { exportDecl, imports } = mod;
+  const fns = new Set(mod.decls.filter(s => s.type === 'FuncDecl').map(s => s.name));
+  const consts = new Set(mod.decls.filter(s => s.type === 'ConstAssign').map(s => s.name));
   const exports = { constants: new Set(), functions: new Set() };
   for (const item of exportDecl.names) {
     let from;
@@ -13157,7 +13100,7 @@ async function exportsOfImport(path, resolver, filePath, depth) {
     } else {
       const sourcePath = imports.get(item.alias);
       if (!sourcePath) return null;
-      from = await exportsOfImport(sourcePath, inner, result.resolvedPath ?? filePath, depth + 1);
+      from = await exportsOfImport(sourcePath, mod.resolver, mod.path, depth + 1);
       if (!from) return null;
       name = item.member;
     }
@@ -13170,43 +13113,69 @@ async function exportsOfImport(path, resolver, filePath, depth) {
 
 export async function moduleAritiesFor(ast, resolver, filePath = null) {
   const out = new Map();
+  for (const [alias, fns] of await moduleSignaturesFor(ast, resolver, filePath))
+    out.set(alias, new Map([...fns].map(([name, f]) => [name, f.arity])));
+  return out;
+}
+
+/**
+ * Which parameter slots of each function of each alias are `<~` outputs: the table
+ * `m::f(x<~)` is checked against (REFERENCE.md L36). A function without any is left
+ * out.
+ * @returns {Promise<Map<string, Map<string, number[]>>>}
+ */
+export async function moduleOutSlotsFor(ast, resolver, filePath = null) {
+  const out = new Map();
+  for (const [alias, fns] of await moduleSignaturesFor(ast, resolver, filePath)) {
+    const slots = [...fns].filter(([, f]) => f.outs.length).map(([name, f]) => [name, f.outs]);
+    if (slots.length) out.set(alias, new Map(slots));
+  }
+  return out;
+}
+
+/** alias → (public name → {arity, outs}) */
+async function moduleSignaturesFor(ast, resolver, filePath) {
+  const out = new Map();
   if (!resolver || !ast?.body) return out;
   for (const imp of ast.body) {
     if (imp?.type !== 'Import' || !imp.alias || !imp.path) continue;
     if (imp.path.startsWith('std/')) continue;   // shipped with the engine
-    try {
-      const result = await resolver(imp.path, filePath);
-      if (result == null || result.notFound) continue;
-      const modSrc = typeof result === 'string' ? result : result.src;
-      if (typeof modSrc === 'string') out.set(imp.alias, moduleAritiesFrom(modSrc));
-    } catch {
-      // Reported at import time; nothing useful to add here.
-    }
+    const fns = await signaturesOfImport(imp.path, resolver, filePath, 0);
+    if (fns) out.set(imp.alias, fns);
   }
   return out;
 }
 
 /**
- * The same walk as `moduleAritiesFor`, collecting output slots instead of counts.
- * @returns {Promise<Map<string, Map<string, number[]>>>}
+ * The functions a module exports, by the name each one has outside, following a
+ * re-export to the module that declares it — `arities_of_file` and
+ * `out_slots_of_file` in crates/zymbol-semantic/src/call_arity.rs. Until v0.0.13 it
+ * read the declarations and not the export block, so nothing was checked of a
+ * function re-exported or renamed (GLB-180). What cannot be resolved is left out:
+ * it is reported when the import runs.
  */
-export async function moduleOutSlotsFor(ast, resolver, filePath = null) {
-  const out = new Map();
-  if (!resolver || !ast?.body) return out;
-  for (const imp of ast.body) {
-    if (imp?.type !== 'Import' || !imp.alias || !imp.path) continue;
-    if (imp.path.startsWith('std/')) continue;   // no std/ function takes an output param
-    try {
-      const result = await resolver(imp.path, filePath);
-      if (result == null || result.notFound) continue;
-      const modSrc = typeof result === 'string' ? result : result.src;
-      if (typeof modSrc === 'string') {
-        const slots = moduleOutSlotsFrom(modSrc);
-        if (slots.size) out.set(imp.alias, slots);
-      }
-    } catch {
-      // Reported at import time.
+async function signaturesOfImport(path, resolver, filePath, depth) {
+  if (path.startsWith('std/')) {
+    const fns = STDLIB_ARITIES.get(path);
+    return fns ? new Map([...fns].map(([name, arity]) => [name, { arity, outs: [] }])) : null;
+  }
+  const mod = depth > 8 ? null : await moduleAt(path, resolver, filePath);
+  if (!mod) return null;
+  const own = new Map(mod.decls.filter(s => s.type === 'FuncDecl').map(s => [s.name, {
+    arity: (s.params ?? []).length,
+    outs: (s.params ?? []).map((p, i) => (p.isOut ? i : -1)).filter(i => i >= 0),
+  }]));
+  const from = new Map(), out = new Map();
+  for (const item of mod.exportDecl.names) {
+    let f;
+    if (item.kind === 'own') f = own.get(item.internal);
+    else {
+      const source = mod.imports.get(item.alias);
+      if (!source) continue;
+      if (!from.has(source)) from.set(source, await signaturesOfImport(source, mod.resolver, mod.path, depth + 1));
+      f = from.get(source)?.get(item.member);
     }
+    if (f) out.set(item.exported, f);
   }
   return out;
 }
@@ -13739,7 +13708,7 @@ function unreachableCode(ast) {
 /**
  * @param {string} src
  * @param {{moduleArities?: Map<string, Map<string, number>>}} [opts]
- *   `moduleArities` maps an import alias to that module's `moduleAritiesFrom`
+ *   `moduleArities` maps an import alias to that module's `moduleAritiesFor`
  *   table — build it with `moduleAritiesFor` when a resolver is available.
  *   Omitted, qualified calls to user modules go unchecked; `std/` calls are
  *   checked either way, since that table ships with the engine.
