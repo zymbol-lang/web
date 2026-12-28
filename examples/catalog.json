@@ -43,7 +43,7 @@
               "id": "pkg-serpiente",
               "icon": "🐍",
               "title": "Serpiente — Snake",
-              "desc": "Arcade snake on the TUI canvas, playable in Spanish or English — alone, or in an arena against up to three bots of five levels: pick contra_bots or versus",
+              "desc": "Arcade snake on the TUI canvas, playable in Spanish or English — alone, or in an arena against up to three bots of five levels: the first screen asks which",
               "zyp": "games/arcade/serpiente.zyp",
               "tags": [
                 "snake",
