@@ -1342,17 +1342,19 @@
       gap: .3rem;
     }
     #pg-notice ul li {
+      /* Not a flex row: every <code> and every run of text in the sentence
+         would be a column of its own. */
       font-size: .82rem;
       color: var(--text);
-      display: flex;
-      align-items: baseline;
-      gap: .5rem;
+      position: relative;
+      padding-left: .8rem;
     }
     #pg-notice ul li::before {
       content: '·';
+      position: absolute;
+      left: 0;
       color: var(--green);
       font-weight: 700;
-      flex-shrink: 0;
     }
 
     #pg-notice .notice-footer {

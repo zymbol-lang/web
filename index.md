@@ -209,6 +209,7 @@ and nothing in the grammar knows the difference.
 | --- | --- | --- |
 | 囲碁 — Go, 9×9 to 19×19, with scoring and an opponent | Japanese | <https://zymbol-lang.org/playground.html?open=games/classic/go.zyp> |
 | Serpiente — Snake, five speeds, two languages | Spanish | <https://zymbol-lang.org/playground.html?open=games/arcade/serpiente.zyp> |
+| Serpiente, the arena — you against one to three bots of five levels | Spanish | <https://zymbol-lang.org/playground.html?open=games/arcade/serpiente/versus.zy> |
 | चतुरङ्गम् — Chaturanga, historical rules, alpha-beta search | Sanskrit | <https://zymbol-lang.org/playground.html?open=games/classic/chaturanga.zyp> |
 | Hov veS — Klingon Galaxy | Klingon pIqaD | <https://zymbol-lang.org/playground.html?open=games/arcade/klingon_galaxy.zyp> |
 
