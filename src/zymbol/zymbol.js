@@ -8047,7 +8047,9 @@ function plainOperand(n) {
     case 'UnaryOp': return plainOperand(n.operand ?? n.expr ?? n.arg);
     case 'BinOp':   return plainOperand(n.left) && plainOperand(n.right);
     case 'NavIndex':
-      return n.spec?.kind === 'simple' && plainOperand(n.obj) && plainOperand(n.spec.index);
+      return plainOperand(n.obj) && (n.spec?.kind === 'simple' ? plainOperand(n.spec.index)
+        // `x[1>2]` as much as `x[1]`: without it, `x[1>2]$+ v` copied (ZYJS-090).
+        : n.spec?.kind === 'path' && n.spec.path.every(a => a.kind !== 'range' && (a.key !== undefined || plainOperand(a.expr))));
     case 'CollectionOp': return n.op === '$#' && plainOperand(n.obj);
     case 'FieldAccess': return !n.scoped && plainOperand(n.obj);
     // A collection literal runs no code of the program either, when what it
@@ -8064,7 +8066,16 @@ const editOperands = e => [e.arg, e.index, e.start, e.count, e.range?.from, e.ra
 // The value of a `$~` that runs none of the program's code: a plain operand,
 // or an edit of an element with plain operands — `d.a$+ v`, `d.t$++ "x"`.
 const plainValue = n => plainOperand(n)
-  || (n?.type === 'CollectionOp' && ELEMENT_EDITS.has(n.op) && plainOperand(n.obj) && editOperands(n).every(plainOperand));
+  || (n?.type === 'CollectionOp' && ELEMENT_EDITS.has(n.op) && editOperands(n).every(plainOperand)
+      && (plainOperand(n.obj) || (n.op === '$+' && n.obj?.op === '$+' && plainValue(n.obj))));
+
+/** The characters of a text and the keys of a dictionary, one at a time. */
+function* eachChar(text) { for (const c of text) yield mkChar(c); }
+function* eachKey(dict, pairs) {
+  const { keys, v } = dict;
+  for (let i = 0; i < keys.length; i++)
+    yield pairs ? { type: 'tuple', v: [mkStr(keys[i]), Interpreter.handedOut(v[i])], keys: null } : mkStr(keys[i]);
+}
 
 /** An array of elements read out of another one, which are now in both. */
 const partOf = v => { v.forEach(Interpreter.handedOut); return mkArr(v); };
@@ -8329,16 +8340,29 @@ function deepUpdateValue(col, indices, newVal, inPlace = false, own = false) {
   // A string is an array of characters here too: walked by position, written
   // by position, and a LEAF — there is nothing inside a character to go into.
   if (col.type === 'str') {
-    const cs = [...col.v];
-    const n  = offsetOf(i, cs.length);
-    if (n < 0 || n >= cs.length)
-      throw new ZyError(`string index out of bounds: index ${i} for string of length ${cs.length}`);
-    if (indices.length > 1)
+    // Where the text is, as `s[i]$~ c` writes it: it listed the characters of
+    // the text for each one written (ZYJS-088).
+    const len = textLen(col);
+    if (i === 0) throw new ZyRuntimeError('index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)', '##Index');
+    const n = offsetOf(i, len);
+    if (n < 0 || n >= len)
+      throw new ZyError(`string index out of bounds: index ${i} for string of length ${len}`);
+    if (inner)
       throw new ZyRuntimeError(
         `cannot index into Char — expected array, tuple, or string`, '##Type');
     if (newVal?.type !== 'char' && newVal?.type !== 'str')
       throw new ZyRuntimeError(
         `$~ on string requires char or string value, got ${typeLabel(newVal)}`, '##Type');
+    const one = newVal.type === 'char' || textLen(newVal) === 1;
+    if (own && one) {
+      // `inPlace` only when its collection holds this text and nobody else.
+      const t = inPlace && col instanceof OwnedText ? col : new OwnedText([...strChars(col)]);
+      t.own = undefined;      // a place holds it, not a variable: `by` says which
+      t.cps[n] = newVal.v;
+      t._v = null;
+      return t;
+    }
+    const cs = [...strChars(col)];
     cs[n] = newVal.v;
     return mkStr(cs.join(''));
   }
@@ -10641,46 +10665,50 @@ export class Interpreter {
     }
 
     if (loop.kind === 'foreach') {
-      const it = await this.eval(loop.iterable, env);
+      // Lent for as long as the loop lasts, as to a call: read as any other
+      // value it was marked shared, and the first edit after the loop copied it
+      // (ZYJS-086).
+      const lent = [];
+      const it = await this.evalLent(loop.iterable, env, lent);
       let items;
-      if      (it.type === 'arr')   items = it.v;
-      else if (it.type === 'str')   items = [...it.v].map(mkChar);
-      // The pattern form asks for both halves, so a dictionary is handed over as
-      // `(clave, valor)` pairs. `@ k:d` still yields keys (decision 8).
-      else if (loop.pairs && isDict(it))
-        items = it.keys.map((k, i) => ({ type:'tuple', v:[mkStr(k), it.v[i]], keys:null }));
+      if (it.type === 'arr' || (it.type === 'tuple' && !isDict(it))) items = it.v;
+      // One character or one key a turn, and none prepared: a loop that looks
+      // at the first and leaves paid for all of them (GLB-186).
+      else if (it.type === 'str') items = eachChar(it.v);
       // A DICTIONARY yields its KEYS, in insertion order — `for k in d` as
-      // Python spells it (decision 8). It used to yield the VALUES here, while
-      // the tree-walker refused to walk one at all: three engines, two answers,
-      // and neither was the decided one. With `d[k]` available the key is enough
-      // to reach the value, so no destructuring pattern has to enter `@`.
-      //
-      // A positional tuple still yields its elements (decision 21).
-      else if (isDict(it))
-        items = it.keys.map(k => mkStr(k));
-      else if (it.type === 'tuple') items = it.v;
+      // Python spells it (decision 8) — and `(key, value)` to the pattern form,
+      // which asks for both halves. With `d[k]` available the key is enough to
+      // reach the value, so no destructuring pattern has to enter `@`.
+      else if (isDict(it)) items = eachKey(it, loop.pairs);
       else throw new ZyRuntimeError(`can only iterate over ranges, arrays, strings, tuples and dictionaries, got ${typeIdent(it)}`, '##Type', loop.line);
-
-      // Same rule as the range loop above: a pre-existing name keeps the last
-      // element the loop bound to it.
-      const isState = Interpreter.isModuleState(env, loop.var);
-      let lastEnv = null;
-      for (const item of items) {
-        this.tick();
-        const iter = new Env(outer);
-        if (isState) env.set(loop.var, item);
-        else iter.def(loop.var, item);
-        lastEnv = isState ? null : iter;
-        const sig = await this.execBlock(loop.body, iter);
-        if (brk(sig)) break;
-        if (cnt(sig)) continue;
-        if (sig instanceof ZyReturn) { this.publishIter(env, loop.var, lastEnv); return sig; }
-        if (sig instanceof ZyBreak || sig instanceof ZyContinue) { this.publishIter(env, loop.var, lastEnv); return sig; }
-        await this.maybeYield();
+      try {
+        return await this.walkItems(loop, items, env, outer, brk, cnt);
+      } finally {
+        Interpreter.giveBack(lent);
       }
-      this.publishIter(env, loop.var, lastEnv);
-      return;
     }
+  }
+
+  async walkItems(loop, items, env, outer, brk, cnt) {
+    // Same rule as the range loop above: a pre-existing name keeps the last
+    // element the loop bound to it.
+    const isState = Interpreter.isModuleState(env, loop.var);
+    let lastEnv = null;
+    for (const item of items) {
+      Interpreter.handedOut(item);
+      this.tick();
+      const iter = new Env(outer);
+      if (isState) env.set(loop.var, item);
+      else iter.def(loop.var, item);
+      lastEnv = isState ? null : iter;
+      const sig = await this.execBlock(loop.body, iter);
+      if (brk(sig)) break;
+      if (cnt(sig)) continue;
+      if (sig instanceof ZyReturn) { this.publishIter(env, loop.var, lastEnv); return sig; }
+      if (sig instanceof ZyBreak || sig instanceof ZyContinue) { this.publishIter(env, loop.var, lastEnv); return sig; }
+      await this.maybeYield();
+    }
+    this.publishIter(env, loop.var, lastEnv);
   }
 
   /** Evaluate `nodes` left to right, one at a time.
@@ -11772,14 +11800,15 @@ export class Interpreter {
    * `a$+ x$+ y` for the variable `a` (GLB-182): every element, each refused
    * where its append would refuse it, and then all of them onto `a` where it
    * is. `null` when it is not that — an operand that could write `a`, or an `a`
-   * that takes no append, which the plain way says.
+   * that takes no append, which the plain way says. `inside` when what is
+   * appended to is an element: `m[1]$~ (m[1]$+ x$+ y)`.
    */
-  async evalAppends(expr, env) {
+  async evalAppends(expr, env, inside) {
     const args = [];
     let node = expr;
     for (; node.type === 'CollectionOp' && node.op === '$+'; node = node.obj) args.unshift(node.arg);
     if (!args.every(plainOperand)) return null;
-    let col = env.peek(node.name);
+    let col = inside ? inside.elem : env.peek(node.name);
     if (col?.type !== 'arr' && col?.type !== 'str') return null;
     const items = [];
     for (const arg of args) {
@@ -11792,8 +11821,8 @@ export class Interpreter {
       for (const v of items) col = textJoin(col, this.displayOutput(v));
       return col;
     }
-    if (col.own !== true) col = mkArr([...toEdit(col).v]);
-    col.own = true;
+    if (inside ? !inside.alone() : col.own !== true) col = mkArr([...toEdit(col).v]);
+    if (inside) col.by = inside.holder; else col.own = true;
     for (const v of items) col.v.push(v);
     return col;
   }
@@ -11867,7 +11896,9 @@ export class Interpreter {
    * `root` is what the statement edits, and `indices` the way to the element.
    */
   async evalElementValue(value, root, indices, own, env) {
-    if (own && root.own === true && value?.type === 'CollectionOp' && ELEMENT_EDITS.has(value.op) && editOperands(value).every(plainOperand)) {
+    let edited = value?.obj;
+    if (value?.op === '$+') while (edited?.type === 'CollectionOp' && edited.op === '$+') edited = edited.obj;
+    if (own && root.own === true && value?.type === 'CollectionOp' && ELEMENT_EDITS.has(value.op) && plainValue(value)) {
       const chain = [root];
       for (const i of indices) {
         const at = chain[chain.length - 1];
@@ -11878,7 +11909,7 @@ export class Interpreter {
         chain.push(next);
       }
       const elem = chain[chain.length - 1];
-      if (chain.length === indices.length + 1 && elem.type === 'arr' && await this.peekAt(value.obj, env) === elem) {
+      if (chain.length === indices.length + 1 && (elem.type === 'arr' || (isDict(elem) && value.op === '$-[i]')) && await this.peekAt(edited, env) === elem) {
         this._ownEdit = value;
         this._ownElem = {
           elem,
@@ -11905,7 +11936,7 @@ export class Interpreter {
     const inside = own ? this._ownElem ?? null : null;
     this._ownElem = null;
     if (own && expr.op === '$+' && expr.obj?.type === 'CollectionOp') {
-      const r = await this.evalAppends(expr, env);
+      const r = await this.evalAppends(expr, env, inside);
       if (r !== null) return r;
       return await this.evalCollectionOp(expr, env);
     }
@@ -12686,6 +12717,31 @@ export class Interpreter {
   }
 
   /**
+   * A value for somebody who reads it for a while and keeps nothing: a call's
+   * argument, what a loop walks. A collection a variable owns, or an element
+   * read out of one — `f(d.a)`, `@ v:m[1]` — is lent: noted in `lent`, and its
+   * owner's again after `giveBack`, unless it was edited or kept meanwhile.
+   */
+  async evalLent(a, env, lent) {
+    if (a?.type === 'Ident' && !a.hot) {
+      const v = env.peek(a.name);
+      if (v?.own === true) { v.own = LENT; lent.push({ v, by: null }); }
+      if (v?.own === LENT) return v;
+    } else if (a?.type === 'FieldAccess' || a?.type === 'NavIndex') {
+      const v = await this.peekAt(a, env);
+      if (v !== null) {
+        if (v.by) { lent.push({ v, by: v.by }); v.by = null; v.own = LENT; }
+        return v;
+      }
+    }
+    return this.eval(a, env);
+  }
+
+  static giveBack(lent) {
+    for (const { v, by } of lent) if (v.own === LENT) { v.own = by === null; v.by = by; }
+  }
+
+  /**
    * The arguments of a call, left to right. An output argument that is the
    * caller's own variable is LENT (GLB-117): it is read without being marked
    * shared, so an array that variable owns arrives owned, and the function
@@ -12698,23 +12754,14 @@ export class Interpreter {
     const params = fn.params;
     if (!params?.some?.(p => p.isOut)) {
       if (fn.native) return this.evalInOrder(expr.args, env);
-      const out = [];
-      for (const a of expr.args) {
-        if (a?.type === 'Ident' && !a.hot) {
-          const v = env.peek(a.name);
-          if (v?.own === true) { v.own = LENT; (out.lent ??= []).push({ v, by: null }); }
-          if (v?.own === LENT) { out.push(v); continue; }
-        } else if (a?.type === 'FieldAccess' || a?.type === 'NavIndex') {
-          // An element is lent the same way: `f(d.a)`, `f(m[1])`.
-          const v = await this.peekAt(a, env);
-          if (v !== null) {
-            if (v.by) { (out.lent ??= []).push({ v, by: v.by }); v.by = null; v.own = LENT; }
-            out.push(v);
-            continue;
-          }
-        }
-        out.push(await this.eval(a, env));
+      const out = [], lent = [];
+      try {
+        for (const a of expr.args) out.push(await this.evalLent(a, env, lent));
+      } catch (e) {
+        Interpreter.giveBack(lent);     // no call to give them back when it ends
+        throw e;
       }
+      if (lent.length) out.lent = lent;
       return out;
     }
     const outNames = expr.args
@@ -12760,7 +12807,7 @@ export class Interpreter {
     try {
       return await this._callFuncCounted(fn, args, outWriteback);
     } finally {
-      if (args.lent) for (const { v, by } of args.lent) if (v.own === LENT) { v.own = by === null; v.by = by; }
+      if (args.lent) Interpreter.giveBack(args.lent);
       this.callFrames.pop();
       if (!tail) this.activeCalls--;
     }
@@ -13069,10 +13116,11 @@ export class Interpreter {
   }
 
   static missingKeyMsg(key, keys) {
-    const avail = (keys ?? []).filter(k => k);
-    return avail.length === 0
-      ? `no key '${key}' in dictionary — it is empty`
-      : `no key '${key}' in dictionary — available: ${avail.join(', ')}`;
+    // The oldest keys, and how many more there are: a dictionary of 64,000
+    // wrote all of them for every miss (GLB-185).
+    if (!keys?.length) return `no key '${key}' in dictionary — it is empty`;
+    const more = keys.length > 20 ? ` and ${keys.length - 20} more` : '';
+    return `no key '${key}' in dictionary — available: ${keys.slice(0, 20).join(', ')}${more}`;
   }
 
   equals(a, b) {

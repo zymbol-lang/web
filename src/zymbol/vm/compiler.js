@@ -229,6 +229,14 @@ class FunctionCtx {
     }
   }
 
+  /** An error has landed: what the code from `begin` on may have left holding a collection lets go of it (ZYVM-039). */
+  letGoOfFailed(begin) {
+    const kept = new Set([...this.registerMap.values(), ...this.liveTemps]);
+    const held = new Set();
+    for (const ins of this.instructions.slice(begin)) if (TAKES_A_VALUE.has(ins[0]) && !kept.has(ins[1])) held.add(ins[1]);
+    for (const r of held) this.emit(['LoadUnit', r]);
+  }
+
   getReg(name) {
     const r = this.registerMap.get(name);
     if (r === undefined) throw err('UndefinedVariable', name);
@@ -2740,12 +2748,21 @@ export class Compiler {
     if (receiver.k === 'Copy') return [this.compileExpr(v, ctx), edit];
     let elem = null;
     switch (v.k) {
-      case 'CollectionAppend':
-        if (!inside(v.collection)) break;
-        elem = this.compileElement(v.collection, ctx);
-        edit.operands = [this.compileExpr(v.element, ctx)];
-        edit.steps = [['ArrayPush', elem, edit.operands[0]]];
+      case 'CollectionAppend': {
+        // One append or a chain of them (ZYVM-040).
+        const elements = [];
+        let root = v;
+        while (root.k === 'CollectionAppend') { elements.push(root.element); root = unwrapGroup(root.collection); }
+        if (!inside(root)) break;
+        elem = this.compileElement(root, ctx);
+        for (const e of elements.reverse()) {
+          const r = this.compileExpr(e, ctx);
+          if (elements.length > 1) ctx.emit(['AssertAppend', elem, r]);
+          edit.operands.push(r);
+          edit.steps.push(['ArrayPush', elem, r]);
+        }
         break;
+      }
       case 'ConcatBuild':
         if (!inside(v.base)) break;
         elem = this.compileElement(v.base, ctx);
@@ -3110,37 +3127,26 @@ export class Compiler {
 
   compileForeachLoop(lp, ctx) {
     const iterVar = lp.iterator_var;
-    let rColl = this.compileExpr(lp.iterable, ctx);
-    const collIsString = ctx.getRegType(rColl) === T.String;
+    const mark = ctx.liveTemps.length;
+    const rSrc = this.compileExpr(lp.iterable, ctx);
+    // Over a register of the loop's own (ZYVM-024), or the temporary it came in.
+    const rColl = ctx.dstOver(rSrc, mark);
+    ctx.emit(['IterOver', rColl, rSrc]);
     const rLen = ctx.allocTemp();
     const rIdx = ctx.allocTemp();
     const [rItem, itemSlot] = this.bindingTarget(iterVar, ctx);
     const rCmp = ctx.allocTemp();
-    let rCursor = null;
-    if (collIsString) {
-      // ZYVM-024: over a register of the loop's own.
-      const rSnap = ctx.allocTemp();
-      ctx.emit(['CopyReg', rSnap, rColl]);
-      rColl = rSnap;
-      ctx.emit(['StrLen', rLen, rColl]);
-      ctx.emit(['LoadInt', rIdx, 1]);
-      rCursor = ctx.allocTemp();
-      ctx.emit(['LoadInt', rCursor, 0]);
-    } else {
-      const rIter = ctx.allocTemp();
-      ctx.emit([iterVar === '__zy_par' ? 'IterPairs' : 'StrChars', rIter, rColl]);
-      rColl = rIter;
-      ctx.emit(['ArrayLen', rLen, rColl]);
-      ctx.emit(['LoadInt', rIdx, 1]);
-    }
+    ctx.emit(['ArrayLen', rLen, rColl]);
+    ctx.emit(['LoadInt', rIdx, 1]);
+    const rCursor = ctx.allocTemp();
+    ctx.emit(['LoadInt', rCursor, 0]);
     const preLoopHot = new Set(ctx.hotVars);
     ctx.emit(['CmpGt', rCmp, rIdx, rLen]);
     const exitPatch = ctx.emit(['JumpIf', rCmp, 0]);
     const bodyLabel = ctx.currentLabel();
     ctx.loopStack.push(new LoopCtx(lp.label, ctx.tryStack.length));
-    // ZYVM-025: the character at the cursor.
-    if (collIsString) ctx.emit(['StrCharNext', rItem, rColl, rCursor]);
-    else ctx.emit(['ArrayGet', rItem, rColl, rIdx]);
+    // ZYVM-025: the element at the cursor.
+    ctx.emit([iterVar === '__zy_par' ? 'IterNextPair' : 'IterNext', rItem, rColl, rCursor]);
     this.finishBinding(iterVar, rItem, itemSlot, ctx);
     this.compileBlock(lp.body, ctx);
     const incLabel = ctx.currentLabel();
@@ -3150,6 +3156,7 @@ export class Compiler {
     const l = ctx.loopStack.pop();
     for (const p of l.breakPatches) ctx.patchJump(p, loopEnd);
     for (const p of l.continuePatches) ctx.patchJump(p, incLabel);
+    ctx.emit(['LoadUnit', rColl]);
     ctx.resetPostfixHotAfterLoop(preLoopHot);
   }
 
@@ -3202,6 +3209,7 @@ export class Compiler {
     const handler = ctx.currentLabel();
     ctx.patchTryBegin(tryBeginPos, handler);
     ctx.emit(['TryLand', save, rErr]);
+    ctx.letGoOfFailed(tryBeginPos);
     ctx.registerMap.set('_err', rErr);
 
     const guardBegins = [];
@@ -3235,6 +3243,7 @@ export class Compiler {
       for (const pos of guardBegins) ctx.patchTryBegin(pos, guardLabel);
       const rErr2 = ctx.allocTemp();
       ctx.emit(['TryLand', guard, rErr2]);
+      ctx.letGoOfFailed(handler);
     }
     const finallyLabel = ctx.currentLabel();
     for (const pos of toFinally) ctx.patchJump(pos, finallyLabel);
@@ -3249,6 +3258,7 @@ export class Compiler {
       ctx.patchTryBegin(begin, ctx.currentLabel());
       const rErr3 = ctx.allocTemp();
       ctx.emit(['TryLand', cleanup, rErr3]);
+      ctx.letGoOfFailed(begin);
       ctx.emit(['TryCause', cleanup, save, guard ?? save]);
       ctx.emit(['TryRethrow', cleanup]);
       ctx.patchJump(done, ctx.currentLabel());
@@ -3568,6 +3578,10 @@ const RETARGETABLE = new Set([
 /** Whether `ins` puts what it reads out of a collection over the collection (`dstOver`). */
 const READS_OVER = new Set(['ArrayGet', 'NamedTupleGet', 'ArrayLen', 'StrLen', 'ArraySlice', 'ArraySliceCount',
   'StrSlice', 'StrSliceCount', 'CmpEq', 'CmpNe', 'CmpEqImm', 'CmpNeImm']);
+/** `takes_a_value`: the instructions that may put somebody else's collection in their first register. */
+const TAKES_A_VALUE = new Set(['CopyReg', 'MoveReg', 'LoadGlobal', 'ArrayGet', 'NamedTupleGet', 'IterOver', 'IterNext',
+  'IterNextPair', 'HofItems', 'ArraySlice', 'ArraySliceCount', 'MakeTuple', 'MakeNamedTuple', 'NewArray', 'Call',
+  'CallDynamic', 'CallBuiltin']);
 const readsWhatItWrites = ins => READS_OVER.has(ins[0]) && ins[1] === ins[2];
 
 function retargetDst(ins, from, to) {
@@ -3586,14 +3600,14 @@ const REG_SLOTS = (() => {
     + ' CallableCheck CallableCheckNamed NavRangeCheck OutputSlotCheck DestroyLocal CheckAlive Revive AssertMutable'
     + ' RequireDict RequireBool TryEnd TryHandled TryRethrow', [1]);
   set('CopyReg MoveReg NegInt NegFloat IntToFloat FloatToIntRound FloatToIntTrunc IntToChar AddIntImm SubIntImm'
-    + ' MulIntImm CmpEqImm CmpNeImm CmpLtImm CmpLeImm CmpGtImm CmpGeImm Not Pos IsInt AsLoopCond IterPairs'
+    + ' MulIntImm CmpEqImm CmpNeImm CmpLtImm CmpLeImm CmpGtImm CmpGeImm Not Pos IsInt AsLoopCond'
     + ' DestructureRest DestructureTail ArrayRemove ArrayRemoveValue ArrayRemoveAll ArrayRemoveRange ArrayRemoveCount'
     + ' ArrayLen ArrayContains ArraySlice ArraySliceCount StrSliceCount LoopBoundsCheck NavStepCheck DestructureAbsorb'
-    + ' StrLen StrChars NamedTupleGet FmtThousands FmtScientific NumericEval TypeOf IsError IsArray ErrorKindIs'
+    + ' StrLen IterOver NamedTupleGet FmtThousands FmtScientific NumericEval TypeOf IsError IsArray ErrorKindIs'
     + ' ErrorMessage BaseConvert RoundFloat TruncFloat TryLand', [1, 2]);
   set('AddInt SubInt MulInt DivInt ModInt PowInt AddFloat SubFloat MulFloat DivFloat PowFloat CmpEq CmpNe CmpLt'
     + ' CmpLe CmpGt CmpGe And Or HofItems HofRebuild ArrayGet ArraySet DeepSet DeepSetInPlace SetOne SetOneInPlace DetachAt'
-    + ' ArrayInsert StrSplitCount StrRepeat StrSplit StrContains StrSlice StrFindPos ConcatStr StrCharNext'
+    + ' ArrayInsert StrSplitCount StrRepeat StrSplit StrContains StrSlice StrFindPos ConcatStr IterNext IterNextPair'
     + ' RoundFloatDyn TruncFloatDyn TryCause', [1, 2, 3]);
   set('RangeStep StrSplitMap StrSplitFilter StrInsert StrRemove StrReplace', [1, 2, 3, 4]);
   set('StrSplitReduce StrReplaceN', [1, 2, 3, 4, 5]);

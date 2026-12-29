@@ -17,7 +17,7 @@
 
 import {
   T_INT, T_FLOAT, T_BOOL, T_CHAR, T_UNIT, T_FUNC, T_STR, T_ARRAY, T_TUPLE, T_DICT, T_CLOSURE, T_ERROR,
-  ZFloat, ZArray, ZTuple, ZDict, ZFunc, ZClosure, ZError, UNIT, mkChar, tagOf,
+  ZFloat, ZArray, ZTuple, ZDict, KeyWalk, ZFunc, ZClosure, ZError, UNIT, mkChar, tagOf,
   retain, release, cloneItems, cloneMap, charLen, codePoints,
   ASCII_BASE, repr, displayIn, numeralInt, numeralFloat, numeralBool, floatText,
   typeName, typeWord, typeLabel, typeSymbolOwned, refinedTypeSymbol, typeCount, errorMessageLen,
@@ -114,11 +114,16 @@ function cmpOrderError(a, b, op) {
   return typeMsg(`cannot compare values with operator '${op}': ${typeName(a)} and ${typeName(b)}`);
 }
 
-function missingKeyMsg(key, available) {
-  return available.length === 0
-    ? `no key '${key}' in dictionary — it is empty`
-    : `no key '${key}' in dictionary — available: ${available.join(', ')}`;
+/** What every engine says of an absent key: the oldest keys, and how many more there are (GLB-185). */
+function missingKeyMsg(key, dict) {
+  const map = dict.toWalk();
+  if (map.size === 0) return `no key '${key}' in dictionary — it is empty`;
+  const told = [];
+  for (const k of map.keys()) if (told.push(k) === 20) break;
+  const more = map.size > told.length ? ` and ${map.size - told.length} more` : '';
+  return `no key '${key}' in dictionary — available: ${told.join(', ')}${more}`;
 }
+const PAST_THE_END = 'internal: a loop walked past the end of its collection';
 function dictNotPositional(op, firstKey) {
   const k = firstKey ?? 'clave';
   return `a dictionary is addressed by key, not by position: \`${op}\` has no meaning here\nhelp: use the key — d["${k}"], d["${k}"]$~ value, d$-["${k}"] — because adding a key changes what sits at each position`;
@@ -172,7 +177,7 @@ function indexGet(coll, index) {
   const tc = tagOf(coll), ti = tagOf(index);
   if (tc === T_DICT && ti === T_STR) {
     if (coll.map.has(index)) return coll.map.get(index);
-    throw keyMsg(missingKeyMsg(index, [...coll.map.keys()]));
+    throw keyMsg(missingKeyMsg(index, coll));
   }
   if (tc === T_DICT && ti === T_INT) {
     const first = firstKey(coll) ?? 'clave';
@@ -195,7 +200,7 @@ function fieldGet(target, name) {
   switch (tagOf(target)) {
     case T_DICT:
       if (target.map.has(name)) return target.map.get(name);
-      throw keyMsg(missingKeyMsg(name, [...target.map.keys()]));
+      throw keyMsg(missingKeyMsg(name, target));
     case T_ARRAY: {
       if (/^[0-9]+$/.test(name)) return target.items[Number(name)] ?? UNIT;
       throw typeMsg(`the dot reaches a dictionary key, and this is ${typeLabel(target)}\nhelp: use d.${name} on a #(…) — for a position, use x[1]`);
@@ -1320,24 +1325,33 @@ export class Machine {
             } else throw typeMsg(`$/ delimiter must be a char or string, got ${typeLabel(sep)}`);
             put(R, base + ins.a, new ZArray(parts)); break;
           }
-          case 44: { // StrChars
-            const x = R[base + ins.b];
+          case 44: { // IterOver
+            const x = R[base + ins.b], t = tagOf(x);
+            if (t !== T_STR && t !== T_ARRAY && t !== T_TUPLE && t !== T_DICT)
+              throw typeMsg(`can only iterate over ranges, arrays, strings, tuples and dictionaries, got ${typeLabel(x)}`);
+            put(R, base + ins.a, retain(x)); break;
+          }
+          // The cursor is a UTF-16 offset of a text here, a byte offset in Rust, and for
+          // a dictionary the walk of its Map, a slot in Rust: no program can see it.
+          case 45: { // IterNext
+            const x = R[base + ins.b], at = R[base + ins.c];
             let v;
-            switch (tagOf(x)) {
-              case T_STR: v = new ZArray(codePoints(x).map(mkChar)); break;
-              case T_ARRAY: case T_TUPLE: v = retain(x); break;
-              case T_DICT: v = new ZArray([...x.map.keys()]); break;
-              default: throw typeMsg(`can only iterate over ranges, arrays, strings, tuples and dictionaries, got ${typeLabel(x)}`);
+            if (typeof x === 'string') {
+              if (at >= x.length) throw plainMsg(PAST_THE_END);
+              const c = x.codePointAt(at);
+              R[base + ins.c] = at + (c > 0xFFFF ? 2 : 1);
+              v = mkChar(c);
+            } else if (x.t === T_DICT) {
+              const walk = at === 0 ? (R[base + ins.c] = new KeyWalk(x)) : at;
+              const key = walk.next();
+              if (key === undefined) throw plainMsg(PAST_THE_END);
+              v = key;
+            } else {
+              if (at >= x.items.length) throw plainMsg(PAST_THE_END);
+              v = retain(x.items[at]);
+              R[base + ins.c] = at + 1;
             }
             put(R, base + ins.a, v); break;
-          }
-          case 45: { // StrCharNext — the cursor is a UTF-16 offset here, a byte offset in Rust: no program can see it
-            const s = R[base + ins.b], at = R[base + ins.c];
-            if (typeof s !== 'string') throw typeError('String', typeName(s));
-            if (typeof at !== 'number' || at >= s.length) throw plainMsg(`internal: string cursor ${at} outside the text`);
-            const c = s.codePointAt(at);
-            put(R, base + ins.c, at + (c > 0xFFFF ? 2 : 1));
-            put(R, base + ins.a, mkChar(c)); break;
           }
           case 51: { // BuildStr
             let s = '';
@@ -1713,10 +1727,10 @@ export class Machine {
           case 82: { // ArrayRemove
             const coll = R[base + ins.a], key = R[base + ins.b];
             if (tagOf(coll) === T_DICT && typeof key === 'string') {
-              if (!coll.map.has(key)) throw keyMsg(missingKeyMsg(key, [...coll.map.keys()]));
+              if (!coll.map.has(key)) throw keyMsg(missingKeyMsg(key, coll));
               const own = this.mutAt(R, base + ins.a);
               const v = own.map.get(key);
-              own.map.delete(key);
+              own.remove(key);
               release(v);
               break;
             }
@@ -2390,14 +2404,23 @@ export class Machine {
         else r = new ZFloat((ins.op === 142 ? roundWritten : truncWritten)(f, n));
         put(R, base + ins.a, r); break;
       }
-      case 169: { // IterPairs
-        const x = R[base + ins.b];
+      case 169: { // IterNextPair — `IterNext`, but for a dictionary
+        const x = R[base + ins.b], at = R[base + ins.c];
         let v;
-        switch (tagOf(x)) {
-          case T_DICT: v = new ZArray([...x.map].map(([k, y]) => new ZTuple([k, retain(y)]))); break;
-          case T_STR: v = new ZArray(codePoints(x).map(mkChar)); break;
-          case T_ARRAY: case T_TUPLE: v = retain(x); break;
-          default: throw typeMsg(`can only iterate over ranges, arrays, strings, tuples and dictionaries, got ${typeLabel(x)}`);
+        if (typeof x === 'string') {
+          if (at >= x.length) throw plainMsg(PAST_THE_END);
+          const c = x.codePointAt(at);
+          R[base + ins.c] = at + (c > 0xFFFF ? 2 : 1);
+          v = mkChar(c);
+        } else if (x.t === T_DICT) {
+          const walk = at === 0 ? (R[base + ins.c] = new KeyWalk(x)) : at;
+          const key = walk.next();
+          if (key === undefined) throw plainMsg(PAST_THE_END);
+          v = new ZTuple([key, retain(x.map.get(key))]);
+        } else {
+          if (at >= x.items.length) throw plainMsg(PAST_THE_END);
+          v = retain(x.items[at]);
+          R[base + ins.c] = at + 1;
         }
         put(R, base + ins.a, v); break;
       }
@@ -2455,7 +2478,7 @@ export class Machine {
       case T_DICT: {
         if (typeof step === 'string') {
           if (col.map.has(step)) { this.deepSetIn(this.mutAt(holder, key).map, step, path, k + 1, val, false); return; }
-          if (k + 1 < path.length) throw keyMsg(missingKeyMsg(step, [...col.map.keys()]));
+          if (k + 1 < path.length) throw keyMsg(missingKeyMsg(step, col));
           this.mutAt(holder, key).map.set(step, val);
           return;
         }
@@ -2789,8 +2812,8 @@ export const IMPLEMENTED = new Set([
   'CopyReg', 'MoveReg', 'AddInt', 'SubInt', 'MulInt', 'DivInt', 'ModInt', 'PowInt', 'NegInt',
   'AddIntImm', 'SubIntImm', 'MulIntImm', 'CmpEqImm', 'CmpNeImm', 'CmpLtImm', 'CmpLeImm', 'CmpGtImm', 'CmpGeImm',
   'AddFloat', 'SubFloat', 'MulFloat', 'DivFloat', 'PowFloat', 'NegFloat', 'IntToFloat', 'FloatToIntRound',
-  'FloatToIntTrunc', 'IntToChar', 'ConcatStr', 'ConcatBuild', 'StrLen', 'StrRepeat', 'StrSplit', 'StrChars',
-  'StrCharNext', 'BuildStr', 'CmpEq', 'CmpNe', 'CmpLt', 'CmpLe', 'CmpGt', 'CmpGe', 'And', 'Or', 'Not', 'IsInt',
+  'FloatToIntTrunc', 'IntToChar', 'ConcatStr', 'ConcatBuild', 'StrLen', 'StrRepeat', 'StrSplit', 'IterOver',
+  'IterNext', 'BuildStr', 'CmpEq', 'CmpNe', 'CmpLt', 'CmpLe', 'CmpGt', 'CmpGe', 'And', 'Or', 'Not', 'IsInt',
   'AsLoopCond', 'Jump', 'JumpIf', 'JumpIfNot', 'JumpIfNotCond', 'RangeStep', 'IterStep', 'Call', 'TailCall',
   'Return', 'CallDynamic', 'CallBuiltin', 'Print', 'PrintNewline', 'SetNumeralMode', 'NewArray', 'ArrayPush',
   'ArrayGet', 'ArrayLen', 'ArrayContains', 'HofItems', 'HofNext', 'HofRebuild', 'ArraySort', 'DestructureCheck',
@@ -2800,7 +2823,7 @@ export const IMPLEMENTED = new Set([
   'TryBegin', 'TryEnd', 'TryLand', 'LoadErrorKind', 'TryHandled', 'TryRethrow', 'TryCause', 'IsError', 'MakeError',
   'ErrorKindIs', 'ErrorMessage', 'RaiseError', 'SetupOutputWriteback', 'DetachGlobal', 'LoadGlobal',
   'StoreGlobal', 'ReadLine', 'HotInit', 'LoadCliArgs', 'DeepSet', 'DeepSetInPlace', 'SetOne', 'SetOneInPlace',
-  'IterPairs', 'AssertMutable', 'ReadKeyMods', 'DetachAt', 'AssertAppend', 'Halt',
+  'IterNextPair', 'AssertMutable', 'ReadKeyMods', 'DetachAt', 'AssertAppend', 'Halt',
   'StrContains', 'StrSlice', 'StrFindPos', 'StrInsert', 'StrRemove', 'StrReplace', 'StrReplaceN',
   'ArrayRemove', 'ArrayRemoveValue', 'ArrayRemoveAll', 'ArrayInsert', 'ArrayRemoveRange', 'ArrayRemoveCount',
   'ArraySlice', 'ArraySliceCount', 'StrSliceCount', 'OutputSlotCheck', 'Pos', 'DestroyLocal', 'CheckAlive',

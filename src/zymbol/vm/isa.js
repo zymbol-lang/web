@@ -5,7 +5,7 @@
 // An opcode is the position of its variant in Rust's `Instruction` enum, which
 // is also the variant index bincode writes for it.
 
-export const ISA_FINGERPRINT = '657fb6950c41e0cd';
+export const ISA_FINGERPRINT = '7a8bc7ad6b5b5e7a';
 export const ISA_SIZE = 177;
 
 // [name, operand types], in declaration order.
@@ -54,8 +54,8 @@ export const OPS = [
   ["StrSplit", ["Reg","Reg","Reg"]], // 41
   ["StrContains", ["Reg","Reg","Reg"]], // 42
   ["StrSlice", ["Reg","Reg","Reg"]], // 43
-  ["StrChars", ["Reg","Reg"]], // 44
-  ["StrCharNext", ["Reg","Reg","Reg"]], // 45
+  ["IterOver", ["Reg","Reg"]], // 44
+  ["IterNext", ["Reg","Reg","Reg"]], // 45
   ["StrFindPos", ["Reg","Reg","Reg"]], // 46
   ["StrInsert", ["Reg","Reg","Reg","Reg"]], // 47
   ["StrRemove", ["Reg","Reg","Reg","Reg"]], // 48
@@ -179,7 +179,7 @@ export const OPS = [
   ["DeepSetInPlace", ["Reg","Reg","Reg","StrIdx"]], // 166
   ["SetOne", ["Reg","Reg","Reg"]], // 167
   ["SetOneInPlace", ["Reg","Reg","Reg","StrIdx"]], // 168
-  ["IterPairs", ["Reg","Reg"]], // 169
+  ["IterNextPair", ["Reg","Reg","Reg"]], // 169
   ["AssertMutable", ["Reg","StrIdx"]], // 170
   ["ReadKeyMods", ["Reg","Reg","bool"]], // 171
   ["ShowCursor", ["Reg"]], // 172

@@ -61,7 +61,45 @@ export class ZTuple { constructor(items) { this.items = items; this.rc = 1; } }
 ZTuple.prototype.t = T_TUPLE;
 
 /** The dictionary: a Map keeps insertion order and finds by hash, as IndexMap does. */
-export class ZDict { constructor(map) { this.map = map; this.rc = 1; } }
+export class ZDict {
+  constructor(map) { this.map = map; this.rc = 1; this.gone = 0; this.owed = 0; this.front = null; this.oldest = undefined; }
+  remove(k) {
+    this.map.delete(k);
+    this.gone++;
+    if (k === this.oldest) this.oldest = undefined;
+  }
+  // The oldest key. A `Map` keeps the places of the keys taken out and a walk
+  // from its start passes over them, so taking the oldest each turn passed over
+  // all that had been. One walk is kept instead, stopped where the oldest is.
+  first() {
+    if (this.oldest === undefined) {
+      this.front ??= this.map.keys();
+      this.oldest = this.front.next().value;
+      if (this.oldest === undefined) this.front = null;   // it ended, and a key may be added
+    }
+    return this.oldest;
+  }
+  // Its map, for a walk past the first. Once such walks have passed over as many
+  // places as there are keys, it is a map without them.
+  toWalk() {
+    if (this.gone > 0 && (this.owed += this.gone) > this.map.size + 16) {
+      this.map = new Map(this.map);
+      this.gone = this.owed = 0;
+      this.front = null;
+      this.oldest = undefined;
+    }
+    return this.map;
+  }
+}
+/** The keys of a dictionary, one for each `next`; nothing holds it but the loop. */
+export class KeyWalk {
+  constructor(dict) { this.dict = dict; this.keys = null; this.begun = false; }
+  next() {
+    if (!this.begun) { this.begun = true; return this.dict.first(); }
+    if (this.keys === null) { this.keys = this.dict.toWalk().keys(); this.keys.next(); }
+    return this.keys.next().value;
+  }
+}
 ZDict.prototype.t = T_DICT;
 
 /** A lambda; its captures are shared between copies, as Rust's `Rc<Vec<Value>>` is. */
