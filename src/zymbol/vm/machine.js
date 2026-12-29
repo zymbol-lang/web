@@ -209,7 +209,7 @@ function fieldGet(target, name) {
 function vmLen(v) {
   switch (tagOf(v)) {
     case T_ARRAY: case T_TUPLE: return v.items.length;
-    case T_STR: return charLen(v);
+    case T_STR: return textLen(v);
     case T_DICT: return v.map.size;
   }
   throw typeMsg(`cannot get length of ${typeLabel(v)} - only arrays, tuples, and strings have length`);
@@ -245,6 +245,39 @@ function hofRebuild(original, items) {
 const slotGet = (h, k) => (h instanceof Map ? h.get(k) : h[k]);
 const slotSet = (h, k, v) => (h instanceof Map ? h.set(k, v) : (h[k] = v));
 const sizeOf = c => (c.t === T_DICT ? c.map.size : c.items.length);
+
+/**
+ * The holder and key where `path` ends inside holder[key], when nothing but it
+ * holds any collection on the way; null otherwise, or for a path to nowhere.
+ */
+function placeOf(holder, key, path) {
+  for (const step of path) {
+    const c = slotGet(holder, key), t = tagOf(c);
+    if ((t !== T_ARRAY && t !== T_TUPLE && t !== T_DICT) || c.rc !== 1) return null;
+    if (t === T_DICT) {
+      if (typeof step !== 'string' || !c.map.has(step)) return null;
+      holder = c.map; key = step;
+    } else {
+      if (!isInt(step) || step === 0) return null;
+      const i = offsetOf(step, c.items.length);
+      if (i < 0 || i >= c.items.length) return null;
+      holder = c.items; key = i;
+    }
+  }
+  return [holder, key];
+}
+
+/** Why `base$+ element` is refused, or null. */
+function appendRefusal(base, element) {
+  switch (tagOf(base)) {
+    case T_ARRAY: case T_TUPLE: return null;
+    case T_STR:
+      return typeof element === 'string' || tagOf(element) === T_CHAR ? null
+        : `$+ on string requires char or string element, got ${typeLabel(element)}`;
+    case T_DICT: return '$+ is not supported on named tuples — no field name available';
+  }
+  return `cannot append to ${typeLabel(base)} - only arrays, tuples, and strings support $+`;
+}
 
 function cloneColl(c) {
   switch (c.t) {
@@ -423,6 +456,64 @@ function textWrite(e, i, piece, width) {
   return out;
 }
 
+/** How many code points a text has, counted once while it is remembered. */
+const textLen = s => (s.length < TEXT_SEEN_MIN ? charLen(s) : textInfo(s).n);
+/** `textOffset`, with the end of the text a bound like any other. */
+const textBound = (e, i) => (i >= e.n ? e.s.length : textOffset(e, i));
+/** Remember `next` where the text it was made from was. */
+function textMoved(e, next) {
+  const k = TEXT_SEEN.indexOf(e);
+  if (k >= 0) TEXT_SEEN.splice(k, 1);
+  if (next.s.length < TEXT_SEEN_MIN) return;
+  TEXT_SEEN.unshift(next);
+  if (TEXT_SEEN.length > TEXT_SEEN_MAX) TEXT_SEEN.pop();
+}
+/**
+ * `s` with `piece` at its end. When `s` is known, what is known grows with it:
+ * `s = s x` beside `s$#` or `s[-1]` walked the whole text again every turn.
+ */
+function textGrow(s, piece) {
+  const out = s + piece;
+  if (s.length < TEXT_SEEN_MIN) return out;
+  const e = TEXT_SEEN.find(e => e.s.length === s.length && e.s === s);
+  if (e === undefined) return out;
+  const p = codePoints(piece);
+  const wide = e.wide || p.length < piece.length;
+  let crumbs = null;
+  if (e.crumbs !== null) {
+    crumbs = e.crumbs;
+    let at = s.length;
+    for (let k = 0; k < p.length; k++) {
+      if ((e.n + k) % CRUMB === 0) crumbs.push(at);
+      at += p[k] > 0xFFFF ? 2 : 1;
+    }
+    e.crumbs = null;   // moved, as a tree is
+  }
+  textMoved(e, { s: out, n: e.n + p.length, wide, crumbs, tree: null });
+  return out;
+}
+/** The text of `e` without its code points a..b (0-based, b not included). */
+function textCut(e, a, b) {
+  const lo = textBound(e, a);
+  const out = b >= e.n ? e.s.slice(0, lo) : e.s.slice(0, lo) + e.s.slice(textBound(e, b));
+  let crumbs = null;
+  if (b >= e.n && e.crumbs !== null) {
+    crumbs = e.crumbs;
+    crumbs.length = Math.ceil(a / CRUMB);
+    e.crumbs = null;
+  }
+  textMoved(e, { s: out, n: e.n - (b - a), wide: e.wide, crumbs, tree: null });
+  return out;
+}
+/** The text of `e` with `piece` before its code point i, or at its end. */
+function textPut(e, i, piece) {
+  const at = textBound(e, i);
+  const out = e.s.slice(0, at) + piece + e.s.slice(at);
+  const n = charLen(piece);
+  textMoved(e, { s: out, n: e.n + n, wide: e.wide || n < piece.length, crumbs: null, tree: null });
+  return out;
+}
+
 function fromCps(cps) {
   let out = '';
   for (let i = 0; i < cps.length; i += 8192) out += String.fromCodePoint(...cps.slice(i, i + 8192));
@@ -459,9 +550,10 @@ function countSpan(lo, n, len) {
   return [start, end];
 }
 function strSlice(s, lo, hi) {
-  const sp = sliceSpan(lo, hi, charLen(s));
-  if (sp.up) return s.slice(cpOffset(s, sp.a), cpOffset(s, sp.b));
-  return fromCps(codePoints(s.slice(cpOffset(s, sp.b - 1), cpOffset(s, sp.a))).reverse());
+  const e = textInfo(s);
+  const sp = sliceSpan(lo, hi, e.n);
+  if (sp.up) return s.slice(textBound(e, sp.a), textBound(e, sp.b));
+  return fromCps(codePoints(s.slice(textBound(e, sp.b - 1), textBound(e, sp.a))).reverse());
 }
 
 /**
@@ -619,6 +711,8 @@ export class Machine {
     this.inFlight = null;
     this.pendingWb = null;
     this.detached = null;
+    /** The place `DetachAt` emptied, as holder and key, and the register with its value. */
+    this.detachedAt = null;
     this.destroyedGlobals = new Map();
     this.exitCode = undefined;
     this.cliArgs = [];
@@ -754,6 +848,12 @@ export class Machine {
     if (e.at !== undefined && this.lineAt(e.at[1], e.at[0]) === 0) {
       for (let i = frames.length - 2; i >= 0; i--)
         if (frames[i].work !== null) { e.at = [frames[i].ip, frames[i].ci]; break; }
+    }
+    // An edit of an element that failed: its place gets it back, as it was.
+    if (this.detachedAt !== null) {
+      const [[holder, key], abs] = this.detachedAt;
+      this.detachedAt = null;
+      slotSet(holder, key, retain(R[abs]));
     }
     if (this.detached !== null) {
       const [g, abs] = this.detached;
@@ -1167,7 +1267,7 @@ export class Machine {
 
           // ── Strings ─────────────────────────────────────────────────────
           case 37: // ConcatStr
-            put(R, base + ins.a, this.numeralRepr(R[base + ins.b]) + this.numeralRepr(R[base + ins.c])); break;
+            put(R, base + ins.a, textGrow(this.numeralRepr(R[base + ins.b]), this.numeralRepr(R[base + ins.c]))); break;
           case 38: { // ConcatBuild
             const dst = ins.a, br = ins.b, items = ins.c;
             const bv = R[base + br];
@@ -1185,7 +1285,7 @@ export class Machine {
               }
               case T_STR: {
                 let s = this.numeralRepr(bv);
-                for (const r of items) s += this.numeralRepr(R[base + r]);
+                for (const r of items) s = textGrow(s, this.numeralRepr(R[base + r]));
                 result = s; break;
               }
               default: throw typeMsg(`$++ requires a string or array as base, got ${typeLabel(bv)}`);
@@ -1194,7 +1294,7 @@ export class Machine {
           }
           case 39: { // StrLen
             const x = R[base + ins.b];
-            if (typeof x === 'string') put(R, base + ins.a, charLen(x));
+            if (typeof x === 'string') put(R, base + ins.a, textLen(x));
             else if (tagOf(x) === T_ARRAY) put(R, base + ins.a, x.items.length);
             else throw typeMsg(`cannot get length of ${typeLabel(x)} - only arrays, tuples, and strings have length`);
             break;
@@ -1429,13 +1529,12 @@ export class Machine {
             switch (tagOf(target)) {
               case T_ARRAY: case T_TUPLE: this.mutAt(R, base + ins.a).items.push(val); break;
               case T_STR: {
-                if (typeof val === 'string') R[base + ins.a] = target + val;
-                else if (tagOf(val) === T_CHAR) R[base + ins.a] = target + String.fromCodePoint(val.cp);
-                else { release(val); throw typeMsg(`$+ on string requires char or string element, got ${typeLabel(val)}`); }
+                if (typeof val === 'string') R[base + ins.a] = textGrow(target, val);
+                else if (tagOf(val) === T_CHAR) R[base + ins.a] = textGrow(target, String.fromCodePoint(val.cp));
+                else { const refusal = appendRefusal(target, val); release(val); throw typeMsg(refusal); }
                 break;
               }
-              case T_DICT: release(val); throw typeMsg('$+ is not supported on named tuples — no field name available');
-              default: release(val); throw typeMsg(`cannot append to ${typeLabel(target)} - only arrays, tuples, and strings support $+`);
+              default: { const refusal = appendRefusal(target, val); release(val); throw typeMsg(refusal); }
             }
             break;
           }
@@ -1625,14 +1724,14 @@ export class Machine {
             const t = tagOf(coll);
             let len;
             if (t === T_ARRAY || t === T_TUPLE) len = coll.items.length;
-            else if (t === T_STR) len = charLen(coll);
+            else if (t === T_STR) len = textLen(coll);
             else if (t === T_DICT) throw typeMsg(dictNotPositional('d$-[n]', firstKey(coll)));
             else throw typeMsg(`cannot remove from ${typeLabel(coll)} - only arrays, tuples, and strings support $-[i]`);
             if (idx === 0) throw indexZero();
             const i = offsetOf(idx, len);
             if (i < 0 || i >= len)
               throw indexMsg(`index out of bounds: index ${idx} for ${t === T_ARRAY ? 'array' : t === T_TUPLE ? 'tuple' : 'string'} of length ${len}`);
-            if (t === T_STR) R[base + ins.a] = coll.slice(0, cpOffset(coll, i)) + coll.slice(cpOffset(coll, i + 1));
+            if (t === T_STR) R[base + ins.a] = textCut(textInfo(coll), i, i + 1);
             else { const own = this.mutAt(R, base + ins.a); release(own.items.splice(i, 1)[0]); }
             break;
           }
@@ -1752,7 +1851,7 @@ export class Machine {
             const v = retain(R[base + ins.b]);
             const tuple = tagOf(v) === T_ERROR
               ? [typeSymbolOwned(v), errorMessageLen(v), v]
-              : [tagOf(v) === T_UNIT ? '##_' : refinedTypeSymbol(v), typeCount(v), v];
+              : [tagOf(v) === T_UNIT ? '##_' : refinedTypeSymbol(v), typeof v === 'string' ? textLen(v) : typeCount(v), v];
             put(R, base + ins.a, new ZTuple(tuple)); break;
           }
           case 127: put(R, base + ins.a, tagOf(R[base + ins.b]) === T_ARRAY); break; // IsArray
@@ -1890,12 +1989,30 @@ export class Machine {
             }
             try { this.deepSetIn(R, dst, path, 0, val, path.length === 1); }
             catch (e) { release(val); throw e; }
+            this.detachedAt = null;
             break;
           }
           case 170: // AssertMutable
             if (tagOf(R[base + ins.a]) === T_TUPLE) throw generic(tupleImmutableMsg(strings[ins.b]));
             break;
-          case 174: // Halt
+          case 174: { // DetachAt
+            const v = R[base + ins.c], t = tagOf(v);
+            if (t !== T_ARRAY && t !== T_TUPLE && t !== T_DICT) break;   // a text has no owners to count
+            const pv = R[base + ins.b];
+            const path = ins.d ? pv.items.slice() : [pv];
+            const place = placeOf(R, base + ins.a, path);
+            if (place === null || slotGet(place[0], place[1]) !== v) break;
+            slotSet(place[0], place[1], UNIT);
+            release(v);
+            this.detachedAt = [place, base + ins.c];
+            break;
+          }
+          case 175: { // AssertAppend
+            const refusal = appendRefusal(R[base + ins.a], R[base + ins.b]);
+            if (refusal !== null) throw typeMsg(refusal);
+            break;
+          }
+          case 176: // Halt
             return DONE;
 
           // ── `$/` fused with what reads its parts ────────────────────────
@@ -2155,14 +2272,13 @@ export class Machine {
             this.mutAt(R, base + ins.a).items.splice(iv - 1, 0, retain(val)); break;
           }
           case T_STR: {
-            const cps = codePoints(coll);
-            if (iv > cps.length + 1) throw indexMsg(`$+[${iv}] index out of bounds for string of length ${cps.length}`);
+            const e = textInfo(coll);
+            if (iv > e.n + 1) throw indexMsg(`$+[${iv}] index out of bounds for string of length ${e.n}`);
             let piece;
-            if (tagOf(val) === T_CHAR) piece = [val.cp];
-            else if (typeof val === 'string') piece = codePoints(val);
+            if (tagOf(val) === T_CHAR) piece = String.fromCodePoint(val.cp);
+            else if (typeof val === 'string') piece = val;
             else throw typeMsg(`$+[i] on string requires char or string element, got ${typeLabel(val)}`);
-            cps.splice(iv - 1, 0, ...piece);
-            R[base + ins.a] = fromCps(cps); break;
+            R[base + ins.a] = textPut(e, Number(iv) - 1, piece); break;
           }
           case T_DICT: throw typeMsg('$+[i] is not supported on named tuples — no field name available');
           default: throw typeMsg(`$+[i] requires an array, tuple, or string, got ${typeLabel(coll)}`);
@@ -2176,7 +2292,7 @@ export class Machine {
         if (ins.op === 86 && hiOrN <= 0) throw indexMsg(`$-[..end] end must be positive (1-based), got ${hiOrN}`);
         if (ins.op === 87 && hiOrN < 0) throw indexMsg(`$-[..] count must be non-negative, got ${hiOrN}`);
         const coll = R[base + ins.a], t = tagOf(coll);
-        const len = t === T_ARRAY || t === T_TUPLE ? coll.items.length : t === T_STR ? charLen(coll) : null;
+        const len = t === T_ARRAY || t === T_TUPLE ? coll.items.length : t === T_STR ? textLen(coll) : null;
         let a = 0, b = 0;
         if (len !== null) {
           if (ins.op === 86) [a, b] = rangeBounds(lo, hiOrN, len, false);
@@ -2192,7 +2308,7 @@ export class Machine {
             break;
           }
           case T_DICT: throw typeMsg(dictNotPositional('d$-[a..b]', firstKey(coll)));
-          case T_STR: { const cps = codePoints(coll); if (a <= b && b <= cps.length) cps.splice(a, b - a); R[base + ins.a] = fromCps(cps); break; }
+          case T_STR: if (a < b) R[base + ins.a] = textCut(textInfo(coll), a, b); break;
           default: throw typeMsg(`$-[..] requires an array, tuple, or string, got ${typeLabel(coll)}`);
         }
         break;
@@ -2224,7 +2340,7 @@ export class Machine {
           const items = coll.items.slice(a, b).map(retain);
           r = t === T_ARRAY ? new ZArray(items) : new ZTuple(items);
         } else if (ins.op === 90 && t === T_DICT) throw typeMsg(dictNotPositional('d$[a..b]', firstKey(coll)));
-        else if (t === T_STR) { const [a, b] = countSpan(lo, n, charLen(coll)); r = coll.slice(cpOffset(coll, a), cpOffset(coll, b)); }
+        else if (t === T_STR) { const e = textInfo(coll); const [a, b] = countSpan(lo, n, e.n); r = coll.slice(textBound(e, a), textBound(e, b)); }
         else throw typeMsg(`cannot slice ${typeLabel(coll)} - only arrays, tuples, named tuples, and strings support slice`);
         put(R, base + ins.a, r); break;
       }
@@ -2684,7 +2800,7 @@ export const IMPLEMENTED = new Set([
   'TryBegin', 'TryEnd', 'TryLand', 'LoadErrorKind', 'TryHandled', 'TryRethrow', 'TryCause', 'IsError', 'MakeError',
   'ErrorKindIs', 'ErrorMessage', 'RaiseError', 'SetupOutputWriteback', 'DetachGlobal', 'LoadGlobal',
   'StoreGlobal', 'ReadLine', 'HotInit', 'LoadCliArgs', 'DeepSet', 'DeepSetInPlace', 'SetOne', 'SetOneInPlace',
-  'IterPairs', 'AssertMutable', 'ReadKeyMods', 'Halt',
+  'IterPairs', 'AssertMutable', 'ReadKeyMods', 'DetachAt', 'AssertAppend', 'Halt',
   'StrContains', 'StrSlice', 'StrFindPos', 'StrInsert', 'StrRemove', 'StrReplace', 'StrReplaceN',
   'ArrayRemove', 'ArrayRemoveValue', 'ArrayRemoveAll', 'ArrayInsert', 'ArrayRemoveRange', 'ArrayRemoveCount',
   'ArraySlice', 'ArraySliceCount', 'StrSliceCount', 'OutputSlotCheck', 'Pos', 'DestroyLocal', 'CheckAlive',

@@ -83,6 +83,35 @@ class TryCtx {
 }
 
 /** Where an edit whose result goes back into its own receiver writes. */
+/**
+ * An edit of an element, computed up to the edit itself: what
+ * `compileElementValue` leaves for the write to run.
+ */
+class ElementEdit {
+  constructor() { this.operands = []; this.steps = []; }
+  /** `regs`, and what the edit still has to read. */
+  keeping(...regs) { return [...regs, ...this.operands]; }
+  /** The place at `step` of `root` lets go of `elem`, and `elem` is edited. */
+  emitBefore(root, step, elem, deep, ctx) {
+    if (this.steps.length === 0) return;
+    ctx.emit(['DetachAt', root, step, elem, deep]);
+    for (const s of this.steps) ctx.emit(s);
+  }
+  /** Once written, the register is not another owner of it. */
+  emitAfter(elem, ctx) { if (this.steps.length > 0) ctx.emit(['LoadUnit', elem]); }
+}
+
+/** `x a b` is `((x a) b)`: what it starts from, and the parts in their order. */
+function concatChain(value) {
+  const parts = [];
+  let root = unwrapGroup(value);
+  while (root.k === 'Binary' && root.op === 'Concat') {
+    parts.push(root.right);
+    root = unwrapGroup(root.left);
+  }
+  return [root, parts.reverse()];
+}
+
 const Receiver = Object.freeze({
   Copy: { k: 'Copy' },
   Own: slot => ({ k: 'Own', slot }),
@@ -121,6 +150,8 @@ class FunctionCtx {
     this.params = new Set();
     /** Temporaries this statement loaded module state into, as [slot, register]. */
     this.stateTemps = [];
+    /** Temporaries holding an element read out of a collection, perhaps one itself (ZYVM-038). */
+    this.elemTemps = [];
     /** Postfix-hot variables (x° only): reset to Unit when their loop ends. */
     this.postfixHotVars = new Set();
     this.src = [];
@@ -156,6 +187,20 @@ class FunctionCtx {
     else r = this.freshReg();
     this.liveTemps.push(r);
     return r;
+  }
+
+  /**
+   * Where to put what an instruction makes of the collection in `operand`: over
+   * it, when it is a temporary taken since `liveTemps` was `mark` long, which
+   * lets go of the collection without an instruction for it (ZYVM-038).
+   */
+  dstOver(operand, mark) {
+    if (!this.liveTemps.includes(operand, mark)) return this.allocTemp();
+    this.stateTemps = this.stateTemps.filter(([, r]) => r !== operand);
+    this.elemTemps = this.elemTemps.filter(r => r !== operand);
+    this.callResults.delete(operand);
+    this.setRegType(operand, T.Unknown);
+    return operand;
   }
 
   /** Two temporaries at `r` and `r + 1`, never from the pool. */
@@ -690,13 +735,18 @@ export class Compiler {
     const saved = ctx.pinned;
     ctx.pinned = written;
     const savedTemps = ctx.stateTemps;
+    const savedElems = ctx.elemTemps;
     ctx.stateTemps = [];
+    ctx.elemTemps = [];
     const mark = ctx.liveTemps.length;
     try {
       this.compileStmtInner(stmt, ctx);
+      // After a `<~` nothing runs; `?`, `??` and `@` read a condition, or hold it on purpose.
+      if (!['Return', 'If', 'Loop', 'Match'].includes(stmt.k)) Compiler.letGoOfOperands(0, 0, null, ctx);
     } finally {
       ctx.pinned = saved;
       ctx.stateTemps = savedTemps;
+      ctx.elemTemps = savedElems;
     }
     ctx.releaseTemps(mark);
   }
@@ -1036,6 +1086,31 @@ export class Compiler {
         break;
       }
       case 'CollectionAppend': {
+        // `a = a$+ x$+ y`: all of them onto `a` where it is, each refused by
+        // `AssertAppend` before any is done (GLB-182).
+        if (unwrapGroup(v.collection).k === 'CollectionAppend') {
+          const elements = [];
+          let root = v;
+          while (root.k === 'CollectionAppend') {
+            elements.push(root.element);
+            root = unwrapGroup(root.collection);
+          }
+          elements.reverse();
+          const recv = receiverOf(root);
+          if (recv.k === 'Copy') break;
+          const reg = recv.k === 'Own' ? ctx.getReg(name) : this.compileExpr(root, ctx);
+          const regs = [];
+          for (const element of elements) {
+            const [r] = this.compileConcatParts([element], reg, ctx);
+            ctx.emit(['AssertAppend', reg, r]);
+            regs.push(r);
+          }
+          if (recv.k === 'State') Compiler.releaseStateTemps(recv.slot, [reg, ...regs], ctx);
+          if (recv.slot !== null) ctx.emit(['DetachGlobal', recv.slot, reg]);
+          for (const r of regs) ctx.emit(['ArrayPush', reg, r]);
+          if (recv.slot !== null) ctx.emit(['StoreGlobal', recv.slot, reg]);
+          return;
+        }
         const recv = receiverOf(v.collection);
         if (recv.k === 'State') {
           const g = recv.slot;
@@ -1049,16 +1124,34 @@ export class Compiler {
         }
         break;
       }
+      // `s = "{s}x"` is `s = s x` in another spelling (GLB-181).
+      case 'Literal': {
+        const own = ownLocal && !this.destroyedLocally(name, ctx);
+        if (v.value.t !== 'InterpolatedString' || !(own || state !== null)) break;
+        const head = `{${name}}`;
+        if (!v.value.v.startsWith(head) || v.value.v.length === head.length) break;
+        let reg, slot;
+        if (state !== null) {
+          reg = ctx.allocTemp();
+          ctx.emit(['LoadGlobal', reg, state]);
+          ctx.stateTemps.push([state, reg]);
+          slot = state;
+        } else {
+          reg = ctx.getReg(name);
+          slot = mirror;
+        }
+        const piece = this.compileLiteral({ ...v, value: { t: 'InterpolatedString', v: v.value.v.slice(head.length) } }, ctx);
+        if (state !== null) Compiler.releaseStateTemps(state, [reg, piece], ctx);
+        if (slot !== null) ctx.emit(['DetachGlobal', slot, reg]);
+        ctx.emit(['ConcatStr', reg, reg, piece]);
+        if (slot !== null) ctx.emit(['StoreGlobal', slot, reg]);
+        if (state === null) ctx.setRegType(reg, T.String);
+        return;
+      }
       // `s = s x y`: ConcatStr into the receiver itself (ZYVM-023).
       case 'Binary': {
         if (v.op !== 'Concat') break;
-        const parts = [];
-        let root = v;
-        while (root.k === 'Binary' && root.op === 'Concat') {
-          parts.push(root.right);
-          root = unwrapGroup(root.left);
-        }
-        parts.reverse();
+        const [root, parts] = concatChain(v);
         const recv = receiverOf(root);
         if (recv.k === 'Own') {
           const reg = ctx.getReg(name);
@@ -1083,8 +1176,8 @@ export class Compiler {
       }
     }
     // arr = arr$+ elem → ArrayPush in place, unless `arr` is written through `<~`.
-    if (value.k === 'CollectionAppend') {
-      const id = unwrapGroup(value.collection);
+    if (v.k === 'CollectionAppend') {
+      const id = unwrapGroup(v.collection);
       if (id.k === 'Identifier' && id.name === name && !ctx.pinned.has(name)) {
         if ((id.hot || id.pre_hot) && ctx.regOf(name) === undefined) {
           const arrReg = ctx.allocReg(name);
@@ -1093,7 +1186,7 @@ export class Compiler {
         }
         const arrReg = ctx.regOf(name);
         if (arrReg !== undefined) {
-          const rElem = this.compileExpr(value.element, ctx);
+          const rElem = this.compileExpr(v.element, ctx);
           ctx.emit(['ArrayPush', arrReg, rElem]);
           return;
         }
@@ -1125,8 +1218,10 @@ export class Compiler {
       let srcIsTemp = true;
       for (const r of ctx.registerMap.values()) if (r === src) { srcIsTemp = false; break; }
       const last = ctx.instructions[ctx.instructions.length - 1];
-      const retargeted = retarget && srcIsTemp && last !== undefined && retargetDst(last, src, dst);
-      if (!retargeted) ctx.emit(['CopyReg', dst, src]);
+      const direct = retarget && srcIsTemp;
+      const retargeted = direct && last !== undefined && !readsWhatItWrites(last) && retargetDst(last, src, dst);
+      if (direct) ctx.elemTemps = ctx.elemTemps.filter(r => r !== src);
+      if (!retargeted) ctx.emit([direct ? 'MoveReg' : 'CopyReg', dst, src]);
     }
   }
 
@@ -1432,6 +1527,42 @@ export class Compiler {
 
   /** Compile an expression; the register that holds its value. */
   compileExpr(e, ctx) {
+    const state = ctx.stateTemps.length, elems = ctx.elemTemps.length;
+    const r = this.compileExprInner(e, ctx);
+    switch (e.k) {
+      // The name or the parentheses are the value itself.
+      case 'Identifier': case 'Literal': case 'Group': break;
+      // `dstOver` let go of the collection; what is left is an address.
+      case 'Unary': case 'Index': case 'DeepIndex': case 'MemberAccess':
+      case 'CollectionLength': case 'CollectionSlice':
+        Compiler.forgetOperands(state, elems, r, ctx); break;
+      case 'Binary':
+        if (e.op === 'Eq' || e.op === 'Neq') Compiler.letGoOfOperands(state, elems, r, ctx);
+        else Compiler.forgetOperands(state, elems, r, ctx);
+        break;
+      default: Compiler.letGoOfOperands(state, elems, r, ctx);
+    }
+    return r;
+  }
+
+  /**
+   * The module state and the elements read since the two lists were that long
+   * were operands of what is now in `result`: a register that kept one was one
+   * more owner, and the next edit copied the collection (ZYVM-038).
+   */
+  static letGoOfOperands(state, elems, result, ctx) {
+    const held = [...ctx.stateTemps.slice(state).map(([, r]) => r), ...ctx.elemTemps.slice(elems)];
+    Compiler.forgetOperands(state, elems, result, ctx);
+    for (const r of held) if (r !== result) ctx.emit(['LoadUnit', r]);
+  }
+
+  /** The same for operands that were no collection: no instruction for them. */
+  static forgetOperands(state, elems, result, ctx) {
+    ctx.stateTemps.push(...ctx.stateTemps.splice(state).filter(([, r]) => r === result));
+    if (ctx.elemTemps.splice(elems).includes(result)) ctx.elemTemps.push(result);
+  }
+
+  compileExprInner(e, ctx) {
     switch (e.k) {
       case 'Group': return this.compileExpr(e.expr, ctx);
       case 'Literal': return this.compileLiteral(e, ctx);
@@ -1594,8 +1725,9 @@ export class Compiler {
         return dst;
       }
       case 'DeepIndex': {
+        const mark = ctx.liveTemps.length;
         const rArr = this.compileExpr(e.array, ctx);
-        return this.compileNavPath(rArr, e.path, ctx);
+        return this.compileNavPath(rArr, mark, e.path, ctx);
       }
       case 'FlatExtract': {
         const rArr = this.compileExpr(e.array, ctx);
@@ -1694,13 +1826,14 @@ export class Compiler {
   // ── Nav-index helpers ──────────────────────────────────────────────────────
 
   /** A scalar nav path: a chain of ArrayGet, each step checked. */
-  compileNavPath(rBase, path, ctx) {
+  compileNavPath(rBase, mark, path, ctx) {
     let current = rBase;
     for (const step of path.steps) {
       const rIdx = this.compileExpr(step.index, ctx);
       ctx.emit(['NavStepCheck', current, rIdx]);
-      const dst = ctx.allocTemp();
+      const dst = ctx.dstOver(current, mark);
       ctx.emit(['ArrayGet', dst, current, rIdx]);
+      ctx.elemTemps.push(dst);
       current = dst;
     }
     return current;
@@ -1715,6 +1848,7 @@ export class Compiler {
         const rIdx = this.compileExpr(step.index, ctx);
         const dst = ctx.allocTemp();
         ctx.emit(['ArrayGet', dst, current, rIdx]);
+        ctx.elemTemps.push(dst);
         current = dst;
       }
       ctx.emit(['ArrayPush', rCollect, current]);
@@ -1725,6 +1859,7 @@ export class Compiler {
       const rIdx = this.compileExpr(step.index, ctx);
       const dst = ctx.allocTemp();
       ctx.emit(['ArrayGet', dst, rMid, rIdx]);
+      ctx.elemTemps.push(dst);
       rMid = dst;
     }
     const rangeStep = steps[k];
@@ -1748,6 +1883,7 @@ export class Compiler {
     const exitPatch = ctx.emit(['JumpIf', rCmp, 0]);
     const rElem = ctx.allocTemp();
     ctx.emit(['ArrayGet', rElem, rMid, rI]);
+    ctx.elemTemps.push(rElem);
     this.compileNavPathCollect(rElem, steps.slice(k + 1), rCollect, ctx);
     ctx.emit(['AddInt', rI, rI, rStep]);
     ctx.emit(['Jump', loopStart]);
@@ -1784,6 +1920,8 @@ export class Compiler {
     if (bin.op === 'Or') return this.compileOr(bin, ctx);
 
     // IMM fast path: an i32 literal on the right, for the operators that have one (GLB-085).
+    const mark = ctx.liveTemps.length;
+    const isEq = bin.op === 'Eq' || bin.op === 'Neq';
     let leftDone;   // the left operand, when the fast path compiled it and gave up
     const immOp = ['Add', 'Sub', 'Mul', 'Div', 'IntDiv', 'Mod', 'Pow', 'Eq', 'Neq', 'Lt', 'Le', 'Gt', 'Ge'].includes(bin.op);
     const right = unwrapGroup(bin.right);
@@ -1793,7 +1931,7 @@ export class Compiler {
         const rL = this.compileExpr(bin.left, ctx);
         const tyL = ctx.getRegType(rL);
         if (tyL !== T.Float && tyL !== T.String) {
-          const dst = ctx.allocTemp();
+          const dst = isEq ? ctx.dstOver(rL, mark) : ctx.allocTemp();
           const IMM = { Add: ['AddIntImm', T.Int], Sub: ['SubIntImm', T.Int], Mul: ['MulIntImm', T.Int],
             Eq: ['CmpEqImm', T.Bool], Neq: ['CmpNeImm', T.Bool], Lt: ['CmpLtImm', T.Bool],
             Le: ['CmpLeImm', T.Bool], Gt: ['CmpGtImm', T.Bool], Ge: ['CmpGeImm', T.Bool] }[bin.op];
@@ -1830,8 +1968,8 @@ export class Compiler {
       rL = this.compileExpr(bin.left, ctx);
     }
     const rR = this.compileExpr(bin.right, ctx);
-    const dst = ctx.allocTemp();
     const tyL = ctx.getRegType(rL), tyR = ctx.getRegType(rR);
+    const dst = isEq && rL !== rR ? ctx.dstOver(rL, mark) : ctx.allocTemp();
     const isFloat = tyL === T.Float || tyR === T.Float;
     let ins;
     switch (bin.op) {
@@ -2146,10 +2284,12 @@ export class Compiler {
   }
 
   compileIndex(ix, ctx) {
+    const mark = ctx.liveTemps.length;
     const rArr = this.compileExpr(ix.array, ctx);
     const rIdx = this.compileExpr(ix.index, ctx);
-    const dst = ctx.allocTemp();
+    const dst = ctx.dstOver(rArr, mark);
     ctx.emit(['ArrayGet', dst, rArr, rIdx]);
+    ctx.elemTemps.push(dst);
     return dst;
   }
 
@@ -2168,6 +2308,7 @@ export class Compiler {
         const fieldIdx = this.internString(ma.field);
         const dst = ctx.allocTemp();
         ctx.emit(['NamedTupleGet', dst, rObj, fieldIdx]);
+        ctx.elemTemps.push(dst);
         return dst;
       }
       const mc = this.moduleConstants.get(`${obj.name}.${ma.field}`);
@@ -2180,10 +2321,12 @@ export class Compiler {
         throw err('ModuleHasNoConstant', obj.name, ma.field, available.length ? available.join(', ') : 'none');
       }
     }
+    const mark = ctx.liveTemps.length;
     const rObj = this.compileExpr(ma.object, ctx);
     const fieldIdx = this.internString(ma.field);
-    const dst = ctx.allocTemp();
+    const dst = ctx.dstOver(rObj, mark);
     ctx.emit(['NamedTupleGet', dst, rObj, fieldIdx]);
+    ctx.elemTemps.push(dst);
     return dst;
   }
 
@@ -2491,9 +2634,11 @@ export class Compiler {
       ctx.setRegType(dst, T.Int);
       return dst;
     }
+    const mark = ctx.liveTemps.length;
     const r = this.compileExpr(cl.collection, ctx);
-    const dst = ctx.allocTemp();
-    ctx.emit([ctx.getRegType(r) === T.String ? 'StrLen' : 'ArrayLen', dst, r]);
+    const op = ctx.getRegType(r) === T.String ? 'StrLen' : 'ArrayLen';
+    const dst = ctx.dstOver(r, mark);
+    ctx.emit([op, dst, r]);
     ctx.setRegType(dst, T.Int);
     return dst;
   }
@@ -2517,10 +2662,11 @@ export class Compiler {
   }
 
   compileCollectionContains(cc, ctx) {
+    const mark = ctx.liveTemps.length;
     const rColl = this.compileExpr(cc.collection, ctx);
     const rElem = this.compileExpr(cc.element, ctx);
     const tyColl = ctx.getRegType(rColl);
-    const dst = ctx.allocTemp();
+    const dst = ctx.dstOver(rColl, mark);
     ctx.emit([tyColl === T.String ? 'StrContains' : 'ArrayContains', dst, rColl, rElem]);
     ctx.setRegType(dst, T.Bool);
     return dst;
@@ -2578,6 +2724,76 @@ export class Compiler {
   /** A bare `$~` expression: the functional update. */
   compileCollectionUpdate(cu, ctx) { return this.compileCollectionUpdateAs(cu, null, Receiver.Copy, ctx); }
 
+  /**
+   * The value `X[p]$~ value` writes, and the edit left to run on it: an edit of
+   * an element runs where the element is, once its place has let go of it
+   * (ZYVM-036; the reasons are in the Rust compiler's `compile_element_value`).
+   */
+  compileElementValue(value, receiver, ctx) {
+    const inside = e => {
+      const u = unwrapGroup(e);
+      return u.k === 'Index' || (u.k === 'DeepIndex' && u.path.steps.every(s => s.range_end == null))
+        || (u.k === 'MemberAccess' && !u.is_module_access);
+    };
+    const edit = new ElementEdit();
+    const v = unwrapGroup(value);
+    if (receiver.k === 'Copy') return [this.compileExpr(v, ctx), edit];
+    let elem = null;
+    switch (v.k) {
+      case 'CollectionAppend':
+        if (!inside(v.collection)) break;
+        elem = this.compileElement(v.collection, ctx);
+        edit.operands = [this.compileExpr(v.element, ctx)];
+        edit.steps = [['ArrayPush', elem, edit.operands[0]]];
+        break;
+      case 'ConcatBuild':
+        if (!inside(v.base)) break;
+        elem = this.compileElement(v.base, ctx);
+        edit.operands = v.items.map(it => this.compileExpr(it, ctx));
+        edit.steps = [['ConcatBuild', elem, elem, edit.operands]];
+        break;
+      case 'CollectionRemoveAt':
+        if (!inside(v.collection)) break;
+        elem = this.compileElement(v.collection, ctx);
+        edit.operands = [this.compileExpr(v.index, ctx)];
+        edit.steps = [['ArrayRemove', elem, edit.operands[0]]];
+        break;
+      case 'CollectionInsert':
+        if (!inside(v.collection)) break;
+        elem = this.compileElement(v.collection, ctx);
+        edit.operands = [this.compileExpr(v.index, ctx), this.compileExpr(v.element, ctx)];
+        edit.steps = [['ArrayInsert', elem, ...edit.operands]];
+        break;
+      case 'CollectionRemoveRange': {
+        if (!inside(v.collection)) break;
+        elem = this.compileElement(v.collection, ctx);
+        const rLo = this.compileRemoveRangeBounds(v, elem, ctx);
+        edit.operands = [rLo, rLo + 1];
+        edit.steps = [[Compiler.removeRangeOp(v), elem, rLo]];
+        break;
+      }
+      case 'Binary': {
+        if (v.op !== 'Concat') break;
+        const [root, parts] = concatChain(v);
+        if (!inside(root)) break;
+        elem = this.compileElement(root, ctx);
+        edit.operands = this.compileConcatParts(parts, elem, ctx);
+        edit.steps = edit.operands.map(r => ['ConcatStr', elem, elem, r]);
+        break;
+      }
+    }
+    return [elem ?? this.compileExpr(v, ctx), edit];
+  }
+
+  /** An element of a collection, in a register that is no name's. */
+  compileElement(e, ctx) {
+    const r = this.compileExpr(e, ctx);
+    if (![...ctx.registerMap.values()].includes(r)) return r;
+    const t = ctx.allocTemp();
+    ctx.emit(['CopyReg', t, r]);
+    return t;
+  }
+
   /** `$~`, told whether the source form was in place (`inPlace` = the name) and where it writes. */
   compileCollectionUpdateAs(cu, inPlace, receiver, ctx) {
     // ZYVM-013 / ZYVM-003: where the write lands.
@@ -2599,10 +2815,12 @@ export class Compiler {
       case 'Index': {
         const rArr = this.compileExpr(t.array, ctx);
         const rIdx = this.compileExpr(t.index, ctx);
-        const rVal = this.compileExpr(cu.value, ctx);
-        if (receiver.k === 'State') Compiler.releaseStateTemps(receiver.slot, [rArr, rIdx, rVal], ctx);
+        const [rVal, edit] = this.compileElementValue(cu.value, receiver, ctx);
+        if (receiver.k === 'State') Compiler.releaseStateTemps(receiver.slot, edit.keeping(rArr, rIdx, rVal), ctx);
         const dst = land(rArr);
+        edit.emitBefore(dst, rIdx, rVal, false, ctx);
         ctx.emit(setOne(dst, rIdx, rVal));
+        edit.emitAfter(rVal, ctx);
         return dst;
       }
       case 'DeepIndex': {
@@ -2615,10 +2833,12 @@ export class Compiler {
           const rI = this.compileExpr(step.index, ctx);
           ctx.emit(['ArrayPush', rPath, rI]);
         }
-        const rVal = this.compileExpr(cu.value, ctx);
-        if (receiver.k === 'State') Compiler.releaseStateTemps(receiver.slot, [rRoot, rPath, rVal], ctx);
+        const [rVal, edit] = this.compileElementValue(cu.value, receiver, ctx);
+        if (receiver.k === 'State') Compiler.releaseStateTemps(receiver.slot, edit.keeping(rRoot, rPath, rVal), ctx);
         const dst = land(rRoot);
+        edit.emitBefore(dst, rPath, rVal, true, ctx);
         ctx.emit(deepSet(dst, rPath, rVal));
+        edit.emitAfter(rVal, ctx);
         return dst;
       }
       case 'MemberAccess': {
@@ -2627,10 +2847,12 @@ export class Compiler {
         const rKey = ctx.allocTemp();
         const keyIdx = this.internString(t.field);
         ctx.emit(['LoadStr', rKey, keyIdx]);
-        const rVal = this.compileExpr(cu.value, ctx);
-        if (receiver.k === 'State') Compiler.releaseStateTemps(receiver.slot, [rObj, rKey, rVal], ctx);
+        const [rVal, edit] = this.compileElementValue(cu.value, receiver, ctx);
+        if (receiver.k === 'State') Compiler.releaseStateTemps(receiver.slot, edit.keeping(rObj, rKey, rVal), ctx);
         const dst = land(rObj);
+        edit.emitBefore(dst, rKey, rVal, false, ctx);
         ctx.emit(setOne(dst, rKey, rVal));
+        edit.emitAfter(rVal, ctx);
         return dst;
       }
     }
@@ -2638,14 +2860,16 @@ export class Compiler {
   }
 
   compileCollectionSlice(cs, ctx) {
+    const mark = ctx.liveTemps.length;
     const rColl = this.compileExpr(cs.collection, ctx);
     const [rLo, rHi] = ctx.allocTempPair();
     if (cs.start) { const r = this.compileExpr(cs.start, ctx); ctx.emit(['CopyReg', rLo, r]); }
     else ctx.emit(['LoadInt', rLo, 1]);
     if (cs.end) { const r = this.compileExpr(cs.end, ctx); ctx.emit(['CopyReg', rHi, r]); }
     else ctx.emit([ctx.getRegType(rColl) === T.String ? 'StrLen' : 'ArrayLen', rHi, rColl]);
-    const dst = ctx.allocTemp();
-    if (ctx.getRegType(rColl) === T.String) {
+    const tyColl = ctx.getRegType(rColl);
+    const dst = ctx.dstOver(rColl, mark);
+    if (tyColl === T.String) {
       ctx.emit([cs.count_based ? 'StrSliceCount' : 'StrSlice', dst, rColl, rLo]);
       ctx.setRegType(dst, T.String);
     } else {
@@ -3341,6 +3565,11 @@ const RETARGETABLE = new Set([
   'CmpEq', 'CmpNe', 'CmpLt', 'CmpLe', 'CmpGt', 'CmpGe', 'Not',
   'StrLen', 'StrSlice', 'StrSliceCount', 'ArrayGet', 'ArrayLen', 'ArraySlice', 'ArraySliceCount', 'NamedTupleGet',
 ]);
+/** Whether `ins` puts what it reads out of a collection over the collection (`dstOver`). */
+const READS_OVER = new Set(['ArrayGet', 'NamedTupleGet', 'ArrayLen', 'StrLen', 'ArraySlice', 'ArraySliceCount',
+  'StrSlice', 'StrSliceCount', 'CmpEq', 'CmpNe', 'CmpEqImm', 'CmpNeImm']);
+const readsWhatItWrites = ins => READS_OVER.has(ins[0]) && ins[1] === ins[2];
+
 function retargetDst(ins, from, to) {
   if (!RETARGETABLE.has(ins[0]) || ins[1] !== from) return false;
   ins[1] = to;
@@ -3363,7 +3592,7 @@ const REG_SLOTS = (() => {
     + ' StrLen StrChars NamedTupleGet FmtThousands FmtScientific NumericEval TypeOf IsError IsArray ErrorKindIs'
     + ' ErrorMessage BaseConvert RoundFloat TruncFloat TryLand', [1, 2]);
   set('AddInt SubInt MulInt DivInt ModInt PowInt AddFloat SubFloat MulFloat DivFloat PowFloat CmpEq CmpNe CmpLt'
-    + ' CmpLe CmpGt CmpGe And Or HofItems HofRebuild ArrayGet ArraySet DeepSet DeepSetInPlace SetOne SetOneInPlace'
+    + ' CmpLe CmpGt CmpGe And Or HofItems HofRebuild ArrayGet ArraySet DeepSet DeepSetInPlace SetOne SetOneInPlace DetachAt'
     + ' ArrayInsert StrSplitCount StrRepeat StrSplit StrContains StrSlice StrFindPos ConcatStr StrCharNext'
     + ' RoundFloatDyn TruncFloatDyn TryCause', [1, 2, 3]);
   set('RangeStep StrSplitMap StrSplitFilter StrInsert StrRemove StrReplace', [1, 2, 3, 4]);
@@ -3388,7 +3617,7 @@ function maxRegUsed(instructions) {
       case 'CallDynamic': upd(ins[1]); upd(ins[2]); ins[3].forEach(upd); continue;
       case 'CallBuiltin': upd(ins[1]); ins[3].forEach(upd); continue;
       case 'MakeClosure': upd(ins[1]); ins[3].forEach(upd); continue;
-      case 'ArrayPush': upd(ins[1]); upd(ins[2]); continue;
+      case 'ArrayPush': case 'AssertAppend': upd(ins[1]); upd(ins[2]); continue;
       case 'ArraySort': upd(ins[1]); upd(ins[2]); if (ins[4] !== U16_MAX) upd(ins[4]); continue;
       case 'ConcatBuild': upd(ins[1]); upd(ins[2]); ins[3].forEach(upd); continue;
       case 'MakeTuple': upd(ins[1]); ins[2].forEach(upd); continue;

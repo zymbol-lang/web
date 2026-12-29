@@ -97,7 +97,17 @@ function checkMachine() {
   const end = text.indexOf('throw new NotYet(`instruction', start);
   const problems = [];
   const labelled = new Set();
-  for (const line of text.slice(start, end).split('\n')) {
+  // The dispatch sends some opcodes on to `rare()`, unnamed: there they are
+  // named, and the two lists must be the same one.
+  let dispatch = text.slice(start, end);
+  const sent = /((?:\s*case \d+:)+)\s*this\.rare\(ins/.exec(dispatch);
+  if (!sent) throw new Error('no `this.rare(ins` in the dispatch of machine.js');
+  dispatch = dispatch.replace(sent[0], '');
+  const rareAt = text.indexOf('\n  rare(ins');
+  const rare = text.slice(rareAt, text.indexOf('\n  }\n', rareAt));
+  const numbers = t => [...t.matchAll(/case (\d+):/g)].map(m => m[1]).sort((x, y) => x - y).join(' ');
+  if (numbers(sent[1]) !== numbers(rare)) problems.push(`the dispatch sends ${numbers(sent[1])} to rare(), which has ${numbers(rare)}`);
+  for (const line of (dispatch + rare).split('\n')) {
     const nums = [...line.matchAll(/case (\d+):/g)].map(m => Number(m[1]));
     if (nums.length === 0) continue;
     const comment = line.match(/\/\/\s*(.*)$/);

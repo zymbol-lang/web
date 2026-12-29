@@ -182,6 +182,7 @@ function navStepExpr(n) {
 /** A step written as `.field` in an edit (`d.l[1]$~ v`) is a string key to Rust. */
 function navStep(s) {
   if (s.key != null) return { index: { k: 'Literal', value: { t: 'String', v: s.key } }, range_end: null };
+  if (s.single) return { index: expr(s.expr), range_end: null };
   return { index: navStepExpr(s.expr ?? s.from), range_end: s.kind === 'range' ? navStepExpr(s.to) : null };
 }
 function navPath(steps) { return { steps: steps.map(navStep) }; }

@@ -436,29 +436,48 @@ function isDict(v) { return v?.type === 'tuple' && v.keys != null; }
 
 // Where a key sits in a dictionary, by hash (GLB-132): `keys.indexOf` walked
 // the keys, so adding n of them cost n². The index is kept per keys ARRAY,
-// which is never changed in place — except by `dictPut` on a dictionary its
-// variable owns (ZYJS-014's mark), and that keeps the index with it.
+// which is never changed in place — except by `dictPut` and `dictDrop` on a
+// dictionary its variable owns (ZYJS-014's mark), and they keep the index with
+// it. A key is at `at.get(k) - base`: taking keys from the front moves `base`
+// and not the rest of them (ZYJS-084).
 const DICT_INDEX = new WeakMap();
 function dictIndex(keys) {
   let ix = DICT_INDEX.get(keys);
   if (!ix) {
-    ix = new Map();
-    keys.forEach((k, i) => { if (!ix.has(k)) ix.set(k, i); });
+    ix = { at: new Map(), base: 0 };
+    keys.forEach((k, i) => { if (!ix.at.has(k)) ix.at.set(k, i); });
     DICT_INDEX.set(keys, ix);
   }
   return ix;
 }
 function keyIndex(dict, k) {
-  const i = dictIndex(dict.keys).get(k);
-  return i === undefined ? -1 : i;
+  const ix = dictIndex(dict.keys), i = ix.at.get(k);
+  return i === undefined ? -1 : i - ix.base;
 }
 // Add a key at the end of a dictionary this edit owns, in place.
 function dictPut(dict, k, val) {
   const ix = dictIndex(dict.keys);
   dict.v.push(val);
   dict.keys.push(k);
-  ix.set(k, dict.keys.length - 1);
+  ix.at.set(k, dict.keys.length - 1 + ix.base);
 }
+// Take away the key at `i`, in place: whichever side of it is shorter moves.
+function dictDrop(dict, i) {
+  const { keys, v } = dict, ix = dictIndex(keys);
+  ix.at.delete(keys[i]);
+  if (i < keys.length / 2) {
+    for (let j = 0; j < i; j++) ix.at.set(keys[j], j + 1 + ix.base);
+    ix.base++;
+  } else {
+    for (let j = i + 1; j < keys.length; j++) ix.at.set(keys[j], j - 1 + ix.base);
+  }
+  if (i === 0) { keys.shift(); v.shift(); } else { keys.splice(i, 1); v.splice(i, 1); }
+}
+
+/** What `own` says of a value lent to a call: see `Env.get`. */
+const LENT = 'lent';
+/** The value an edit is about to work on. A lent one is copied, and its elements are then shared. */
+const toEdit = v => { if (v?.own === LENT) v.own = false; return v; };
 
 // ─── Signal types ─────────────────────────────────────────────────────────────
 
@@ -3129,7 +3148,8 @@ export class Parser {
         if (n.type === 'NavIndex') {
           const root = go(n.obj);
           if (typeof root !== 'string') return root;
-          if (n.spec.kind === 'simple') steps.push({ kind: 'index', expr: n.spec.index });
+          // `single`, for zymbol_vm.js's compiler: Rust folds a `-1` only in a path.
+          if (n.spec.kind === 'simple') steps.push({ kind: 'index', expr: n.spec.index, single: true });
           else if (n.spec.kind === 'path') {
             for (const a of n.spec.path) {
               if (a.kind === 'range') return { err: RANGE_STEP };
@@ -3171,7 +3191,7 @@ export class Parser {
       if (expr.type === 'FuncUpdate') {
         const last = expr.key !== undefined
           ? { kind: 'index', key: expr.key }
-          : { kind: 'index', expr: expr.index };
+          : { kind: 'index', expr: expr.index, single: true };
         const deep = { type: 'DeepUpdate', obj, path: [...f.steps, last], value: expr.value };
         return { type: 'InPlaceEdit', name: f.root, hot: rootHot, expr: deep, line };
       }
@@ -4388,6 +4408,17 @@ class Env {
   // takes the mark away for good. `peek` reads without touching it, and is for
   // the few readers that keep nothing: the edit itself, `$#`, `$?`, one index.
   // An array nobody marked is shared, so a path this missed copies, as before.
+  //
+  // Inside an owned collection, `by` says the same of an element (ZYJS-083):
+  // the collection it names is its only holder. It counts for nothing unless
+  // every level above is held the same way, up to an owned variable, so `get`
+  // on the variable takes it away from all of them at once; and a read that
+  // hands out the element alone (`Interpreter.handedOut`) takes away its own.
+  //
+  // `LENT` is an owned value while a call it was given to runs (`evalArgs`).
+  // It is nobody's to edit, and it is owned again when the call ends if it is
+  // still lent: had the function kept it, or read it out, `get` would have
+  // taken the mark away as it does an owner's.
   get(name) {
     const v = this._lookup(name);
     if (v.own) v.own = false;
@@ -7929,6 +7960,59 @@ const mkStr   = v => ({ type: 'str',   v: String(v) });
 // corrected 2026-10-21). Safe because a text value is never changed in place:
 // every edit builds a new one with `mkStr`, which starts without `cps`.
 const strChars = s => s.cps ?? (s.cps = [...s.v]);
+// How many characters a text has, and whether any takes two units of UTF-16
+// (`wide`), counted once and kept on the value beside `cps` — and handed on by
+// the edits that know it (`textJoin`, `textCut`), so a text that grows or
+// shrinks and is measured in the same loop is not walked again every turn.
+// Without a `wide` character, the i-th one is the i-th unit.
+function textLen(s) {
+  if (s.cps) return s.cps.length;
+  if (s.n === undefined) {
+    let pairs = 0;
+    for (let i = 0; i < s.v.length; i++) {
+      const c = s.v.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF) { pairs++; i++; }
+    }
+    s.n = s.v.length - pairs;
+    s.wide = pairs > 0;
+  }
+  return s.n;
+}
+const textNarrow = s => !s.cps && (textLen(s), !s.wide);
+/** The i-th character, 0-based and inside the text. */
+const textAt = (s, i) => (textNarrow(s) ? s.v[i] : strChars(s)[i]);
+/** Characters a..b of the text, `b` not included. */
+const textSlice = (s, a, b) => (textNarrow(s) ? narrowText(s.v.slice(a, b), b - a) : mkStr(strChars(s).slice(a, b).join('')));
+/** A text with no wide character, of `n`. */
+const narrowText = (v, n) => ({ type: 'str', v, n, wide: false });
+/** `s` with `more` at the end: joined with `+`, which copies neither. */
+function textJoin(s, more) {
+  const out = mkStr(s.v + more);
+  if (!s.cps && s.n !== undefined) {
+    const t = mkStr(more);
+    out.n = s.n + textLen(t);
+    out.wide = s.wide || t.wide;
+  }
+  return out;
+}
+/** `s` without its characters a..b, `b` not included. */
+function textCut(s, a, b) {
+  if (textNarrow(s)) {
+    const n = s.n;
+    return narrowText(b >= n ? s.v.slice(0, a) : a === 0 ? s.v.slice(b) : s.v.slice(0, a) + s.v.slice(b), n - (b - a));
+  }
+  const r = [...strChars(s)];
+  r.splice(a, b - a);
+  return mkStr(r.join(''));
+}
+/** `s` with `piece` before its character i, or at its end. */
+function textPut(s, i, piece) {
+  if (i >= textLen(s)) return textJoin(s, piece);
+  if (textNarrow(s)) return mkStr(s.v.slice(0, i) + piece + s.v.slice(i));
+  const r = [...strChars(s)];
+  r.splice(i, 0, piece);
+  return mkStr(r.join(''));
+}
 // A text its variable owns and is writing into, position by position (ZYJS-076,
 // with ZYJS-014's mark): the characters are the truth and the string is built
 // from them when someone reads it whole. `b[i]$~ v` changes one element of
@@ -7965,11 +8049,32 @@ function plainOperand(n) {
     case 'NavIndex':
       return n.spec?.kind === 'simple' && plainOperand(n.obj) && plainOperand(n.spec.index);
     case 'CollectionOp': return n.op === '$#' && plainOperand(n.obj);
+    case 'FieldAccess': return !n.scoped && plainOperand(n.obj);
     // A collection literal runs no code of the program either, when what it
     // holds does not: `m$+ [i, 0, 0]` copied `m` on every append (ZYJS-068).
     case 'Array': case 'Tuple': return (n.items ?? []).every(plainOperand);
     default: return false;
   }
+}
+
+// The edits that can work on an element where it is, and what each one reads
+// besides it.
+const ELEMENT_EDITS = new Set(['$+', '$+[i]', '$-[i]', '$-[i:n]', '$-[i..j]', '$++']);
+const editOperands = e => [e.arg, e.index, e.start, e.count, e.range?.from, e.range?.to, ...(e.items ?? [])].filter(x => x != null);
+// The value of a `$~` that runs none of the program's code: a plain operand,
+// or an edit of an element with plain operands — `d.a$+ v`, `d.t$++ "x"`.
+const plainValue = n => plainOperand(n)
+  || (n?.type === 'CollectionOp' && ELEMENT_EDITS.has(n.op) && plainOperand(n.obj) && editOperands(n).every(plainOperand));
+
+/** An array of elements read out of another one, which are now in both. */
+const partOf = v => { v.forEach(Interpreter.handedOut); return mkArr(v); };
+
+// Whether `edit` starts from the variable `name`: directly, or through the
+// appends before it — `a$+ x$+ y` is an append onto an append.
+function ownRoot(edit, name) {
+  let obj = edit?.obj;
+  if (edit?.op === '$+') while (obj?.type === 'CollectionOp' && obj.op === '$+') obj = obj.obj;
+  return obj?.type === 'Ident' && obj.name === name && !obj.hot;
 }
 
 const mkArr   = v => ({ type: 'arr',   v });
@@ -8178,11 +8283,16 @@ function validateInput(s, cast) {
 // ─── Deep update helper (G1) ──────────────────────────────────────────────────
 
 // `inPlace`: this edit owns `col` (ZYJS-014), and the outermost level is
-// written where it is (GLB-140) — it was copied whole on every edit. The levels
-// below are copied as before: nothing marks them, and a row another name has
-// read out of `col` must not see the write.
-function deepUpdateValue(col, indices, newVal, inPlace = false) {
+// written where it is (GLB-140) — it was copied whole on every edit. A level
+// below is written where it is when `by` says that this collection is its only
+// holder, and copied otherwise — once: the copy is this collection's alone, and
+// is marked so (ZYJS-083, see `Env.get`). `own`: the result goes back into the
+// variable the edit is of.
+function deepUpdateValue(col, indices, newVal, inPlace = false, own = false) {
   if (indices.length === 0) return newVal;
+  const inner = indices.length > 1;
+  const down = sub => deepUpdateValue(sub, indices.slice(1), newVal, inPlace && sub?.by === col, own);
+  const held = (holder, sub) => { if (own && inner) sub.by = holder; return holder; };
   const i   = indices[0];
   // A dictionary step addresses a KEY. Adds the key when it is not there, just
   // as the single-level `d["k"]$~ v` does; refuses a position, because a
@@ -8197,14 +8307,15 @@ function deepUpdateValue(col, indices, newVal, inPlace = false) {
     if (ki < 0 && indices.length > 1)
       throw new ZyRuntimeError(Interpreter.missingKeyMsg(i, col.keys), '##Key');
     const sub = ki < 0 ? mkUnit() : col.v[ki];
-    const updatedSub = deepUpdateValue(sub, indices.slice(1), newVal);
+    const updatedSub = down(sub);
     if (inPlace) {
       if (ki < 0) dictPut(col, i, updatedSub); else col.v[ki] = updatedSub;
-      return col;
+      return held(col, updatedSub);
     }
     if (ki < 0) return { type:'tuple', v:[...col.v, updatedSub], keys:[...col.keys, i] };
     const r = [...col.v]; r[ki] = updatedSub;
-    return { type:'tuple', v:r, keys:col.keys };
+    // Keys of its own, or a later add in place would reach the original's.
+    return held({ type:'tuple', v:r, keys: own ? [...col.keys] : col.keys }, updatedSub);
   }
   // Checked BEFORE the length and the index are worked out: an Int here has no
   // `.v`, so `len` fell to 0 and the reader was told `tuple index out of bounds:
@@ -8241,9 +8352,9 @@ function deepUpdateValue(col, indices, newVal, inPlace = false) {
   if (idx < 0 || idx >= len)
     throw new ZyError(`${container} index out of bounds: index ${i} for ${container} of length ${len}`);
   const sub        = col.v[idx];
-  const updatedSub = deepUpdateValue(sub, indices.slice(1), newVal);
-  if (inPlace && col.type === 'arr') { col.v[idx] = updatedSub; return col; }
-  if (col.type === 'arr')   { const r = [...col.v]; r[idx] = updatedSub; return mkArr(r); }
+  const updatedSub = down(sub);
+  if (inPlace && col.type === 'arr') { col.v[idx] = updatedSub; return held(col, updatedSub); }
+  if (col.type === 'arr')   { const r = [...col.v]; r[idx] = updatedSub; return held(mkArr(r), updatedSub); }
   if (col.type === 'tuple') { const r = [...col.v]; r[idx] = updatedSub; return { type:'tuple', v:r, keys:col.keys }; }
   throw new ZyRuntimeError(`$~ writes into a collection, and this is ${typeLabel(col)}\nhelp: use a[1]$~ v on an array or tuple, d["key"]$~ v on a #(…)`, '##Type');
 }
@@ -9081,6 +9192,13 @@ export function buildStdlibModule(name, vfs = null) {
       try { return utf8.decode(v); } catch { return null; }
     };
     const asBytes = v => (typeof v === 'string' ? new TextEncoder().encode(v) : v);
+    // A file read by parts is the same text on every call: encoded once.
+    let last = { text: null, bytes: null };
+    const partBytes = v => {
+      if (typeof v !== 'string') return v;
+      if (last.text !== v) last = { text: v, bytes: new TextEncoder().encode(v) };
+      return last.bytes;
+    };
     exports.set('read', { type: 'func', name: 'read', native: true, call: args => {
       const p = strArg(args[0], 'io::read: expected String path');
       if (!files.has(p)) return ioErr(NOENT);
@@ -9184,7 +9302,7 @@ export function buildStdlibModule(name, vfs = null) {
     exports.set('read_lines', { type: 'func', name: 'read_lines', native: true, call: args => {
       const [p, from, count] = partArgs(args, 'read_lines', 'line');
       if (!files.has(p)) return ioErr(NOENT);
-      const b = asBytes(files.get(p));
+      const b = partBytes(files.get(p));
       const lines = [];
       let pos = from;
       while (lines.length < count && pos < b.length) {
@@ -9203,7 +9321,7 @@ export function buildStdlibModule(name, vfs = null) {
     exports.set('read_bytes_at', { type: 'func', name: 'read_bytes_at', native: true, call: args => {
       const [p, from, count] = partArgs(args, 'read_bytes_at', 'byte');
       if (!files.has(p)) return ioErr(NOENT);
-      const b = asBytes(files.get(p));
+      const b = partBytes(files.get(p));
       if (from >= b.length) return mkTuple([mkStr(''), mkInt(-1)]);
       const end = Math.min(b.length, from + count);
       let s = '';
@@ -9981,7 +10099,7 @@ export class Interpreter {
         // `t$+ x`, and may write where the array is too (ZYJS-014).
         const v0 = stmt.value;
         if (!stmt.hot && (v0?.type === 'CollectionOp' || v0?.type === 'FuncUpdate' || v0?.type === 'DeepUpdate')
-            && v0.obj?.type === 'Ident' && v0.obj.name === stmt.name && !v0.obj.hot) {
+            && ownRoot(v0, stmt.name)) {
           this._ownEdit = v0;
         }
         const val = await this.eval(stmt.value, env);
@@ -10205,8 +10323,7 @@ export class Interpreter {
         // `name <edit> …` on a plain name: the edit may write into the array
         // where it is, when this variable is its only holder (ZYJS-014). The
         // evaluator is told which node that is, and consumes the note at once.
-        if (!stmt.hot && stmt.expr?.obj?.type === 'Ident' && stmt.expr.obj.name === stmt.name
-            && !stmt.expr.obj.hot) {
+        if (!stmt.hot && ownRoot(stmt.expr, stmt.name)) {
           this._ownEdit = stmt.expr;
         }
         const edited = await this.eval(stmt.expr, env);
@@ -10805,6 +10922,11 @@ export class Interpreter {
             throw new ZyRuntimeError(`logical ${name} requires boolean operands, got ${typeIdent(r)}`, '##Type', expr.line);
           return mkBool(r.v);
         }
+        // `==` keeps neither side: a variable compared whole stays its own.
+        if ((expr.op === '==' || expr.op === '<>') && plainOperand(expr.right)) {
+          const l = await this.evalToCompare(expr.left, env);
+          return this.applyOp(expr.op, l, await this.evalToCompare(expr.right, env));
+        }
         return this.applyOp(expr.op, await this.eval(expr.left, env), await this.eval(expr.right, env));
       }
 
@@ -10880,10 +11002,12 @@ export class Interpreter {
         // One element of an array, by a plain index: the reader keeps the
         // element and nothing of the array, so the array stays its variable's
         // own (ZYJS-014) — `t[i]$~ t[i] + 1` reads and writes without a copy.
-        let obj = (expr.obj?.type === 'Ident' && !expr.obj.hot
-                   && spec?.kind === 'simple' && plainOperand(spec.index))
-          ? env.peek(expr.obj.name) : null;
-        if (obj?.type !== 'arr' && obj?.type !== 'str') obj = await this.eval(expr.obj, env);
+        // The same through a path of them, `d.a[i]` (ZYJS-083).
+        if ((spec?.kind === 'simple' || spec?.kind === 'path') && expr.obj) {
+          const seen = await this.peekAt(expr, env);
+          if (seen !== null) return Interpreter.handedOut(seen);
+        }
+        const obj = await this.eval(expr.obj, env);
 
         if (spec.kind === 'simple') {
           const iVal = await this.eval(spec.index, env);
@@ -10982,9 +11106,13 @@ export class Interpreter {
         // displayOutput, not display: an active numeral mode has to reach every
         // path that turns a number into text, not just `>>`. A number folded
         // into a composed string used to revert to ASCII under #d0d9#.
-        const parts = [];
-        for (const it of expr.items) parts.push(this.displayOutput(await this.eval(it, env)));
-        return mkStr(parts.join(''));
+        let out = null;
+        for (const it of expr.items) {
+          const v = await this.eval(it, env);
+          const t = this.displayOutput(v);
+          out = out === null ? (v.type === 'str' && t === v.v ? v : mkStr(t)) : textJoin(out, t);
+        }
+        return out ?? mkStr('');
       }
 
       case 'Lambda': {
@@ -11026,6 +11154,12 @@ export class Interpreter {
         const aliasName = expr.obj?.type === 'Ident' ? expr.obj.name : null;
         const aliasMod  = aliasName ? this.moduleAliases.get(aliasName) : undefined;
 
+        // A key of a dictionary is read as `NavIndex` reads one: the dictionary
+        // stays its variable's own.
+        if (!aliasMod) {
+          const seen = await this.peekAt(expr, env);
+          if (seen !== null) return Interpreter.handedOut(seen);
+        }
         const obj = aliasMod && (expr.scoped || !env.hidesAlias(aliasName))
           ? aliasMod : await this.eval(expr.obj, env);
         if (obj.type === 'module') {
@@ -11081,12 +11215,12 @@ export class Interpreter {
         const own = this._ownEdit === expr;
         if (own) this._ownEdit = null;
         let arr = (own && expr.obj?.type === 'Ident' && !expr.obj.hot
-                   && plainOperand(expr.index) && plainOperand(expr.value))
-          ? env.peek(expr.obj.name) : null;
+                   && plainOperand(expr.index) && plainValue(expr.value))
+          ? toEdit(env.peek(expr.obj.name)) : null;
         if (arr?.type !== 'arr' && arr?.type !== 'str' && !isDict(arr)) arr = await this.eval(expr.obj, env);
         // `d.k$~ v` carries its key directly; `d[e]$~ v` evaluates one.
         const iVal = expr.key !== undefined ? mkStr(expr.key) : await this.eval(expr.index, env);
-        const val  = await this.eval(expr.value, env);
+        const val  = await this.evalElementValue(expr.value, arr, [iVal.v], own, env);
 
         // String field name — named tuple only (G2)
         if (iVal.type === 'str') {
@@ -11111,7 +11245,7 @@ export class Interpreter {
           // Where it is, when this variable is its only holder — as an array is
           // written (ZYJS-014): copying both lists on every write made building
           // a dictionary cost n² whatever the lookup did (GLB-132).
-          if (own && arr.own) {
+          if (own && arr.own === true) {
             if (fi < 0) dictPut(arr, iVal.v, val); else arr.v[fi] = val;
             return arr;
           }
@@ -11145,13 +11279,13 @@ export class Interpreter {
           throw new ZyRuntimeError(UPDATE_INDEX[arr.type](typeLabel(iVal)), '##Type');
         const i = iVal.v;
         if (i === 0) throw new ZyRuntimeError('index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)', '##Index');
-        const len = arr.type === 'str' ? strChars(arr).length : (arr.v?.length ?? 0);
+        const len = arr.type === 'str' ? textLen(arr) : (arr.v?.length ?? 0);
         const idx = offsetOf(i, len);
         const container = arr.type === 'arr' ? 'array' : arr.type === 'str' ? 'string' : 'tuple';
         if (idx < 0 || idx >= len)
           throw new ZyError(`${container} index out of bounds: index ${i} for ${container} of length ${len}`);
         if (arr.type === 'arr') {
-          if (own && arr.own) { arr.v[idx] = val; return arr; }
+          if (own && arr.own === true) { arr.v[idx] = val; return arr; }
           const r = mkArr([...arr.v]); r.v[idx] = val;
           if (own) r.own = true;
           return r;
@@ -11165,7 +11299,7 @@ export class Interpreter {
           // One character for one: written where the text is when the variable
           // owns it, or into a copy it will own from now on (ZYJS-076).
           const one = piece.length === 1 || (piece.length === 2 && piece.codePointAt(0) > 0xFFFF);
-          if (one && own && arr.own && arr instanceof OwnedText) {
+          if (one && own && arr.own === true && arr instanceof OwnedText) {
             chars[idx] = piece;
             arr._v = null;
             return arr;
@@ -11186,8 +11320,8 @@ export class Interpreter {
         if (own) this._ownEdit = null;
         let root = (own && expr.obj?.type === 'Ident' && !expr.obj.hot
                     && expr.path.every(a => a.kind !== 'range' && (a.key !== undefined || plainOperand(a.expr)))
-                    && plainOperand(expr.value))
-          ? env.peek(expr.obj.name) : null;
+                    && plainValue(expr.value))
+          ? toEdit(env.peek(expr.obj.name)) : null;
         if (root?.type !== 'arr' && !isDict(root)) root = await this.eval(expr.obj, env);
         const indices = [];
         for (const atom of expr.path) {
@@ -11200,13 +11334,13 @@ export class Interpreter {
               `a navigation step is a position (Int) or a dictionary key (String), got ${typeIdent(iv)}`, '##Type');
           indices.push(iv.v);
         }
-        const newVal = await this.eval(expr.value, env);
-        const r = deepUpdateValue(root, indices, newVal, own && root.own === true);
+        const newVal = await this.evalElementValue(expr.value, root, indices, own, env);
+        const r = deepUpdateValue(root, indices, newVal, own && root.own === true, own);
         // A copy this variable will hold alone is owned from now on; a
         // dictionary gets keys of its own, or a later in-place add would push
         // into the original's (as `FuncUpdate` does).
         if (own && r !== root && (r.type === 'arr' || isDict(r))) {
-          if (isDict(r)) r.keys = [...r.keys];
+          if (isDict(r) && r.keys === root.keys) r.keys = [...r.keys];
           r.own = true;
         }
         return r;
@@ -11308,7 +11442,7 @@ export class Interpreter {
                 // alone, as `parseNumericInput` does: past the range it stays
                 // the text, as in both Rust engines, and is never read as the
                 // nearest Float (BUG-TET-009).
-                if (Number.isInteger(p) && !ascii.includes('.') && !ascii.toLowerCase().includes('e')) {
+                if (/^[+-]?[0-9]+$/.test(ascii)) {
                   const n = readInt(ascii);
                   return n === null ? val : mkInt(n);
                 }
@@ -11501,10 +11635,9 @@ export class Interpreter {
       return obj.v[i] ?? mkUnit();
     }
     if (obj.type === 'str') {
-      const chars = strChars(obj);
-      const i = offsetOf(idx, chars.length);
-      if (i < 0 || i >= chars.length) throw new ZyRuntimeError(`string index out of bounds: index ${idx} for string of length ${chars.length}`, '##Index');
-      return mkChar(chars[i]);
+      const n = textLen(obj), i = offsetOf(idx, n);
+      if (i < 0 || i >= n) throw new ZyRuntimeError(`string index out of bounds: index ${idx} for string of length ${n}`, '##Index');
+      return mkChar(textAt(obj, i));
     }
     throw new ZyRuntimeError(`cannot index into ${typeLabel(obj)} — expected array, tuple, or string`, '##Type');
   }
@@ -11574,7 +11707,7 @@ export class Interpreter {
       // `1e+22` where Zymbol displays 10000000000000000000000 — 5 against 23.
       case 'int':   count = String(val.v).length; break;
       case 'float': count = floatText(val.v).length; break;
-      case 'str':   count = strChars(val).length; break;
+      case 'str':   count = textLen(val); break;
       case 'char':  count = 1; break;
       case 'bool':  count = 1; break;
       case 'arr':   count = val.v.length; break;
@@ -11635,6 +11768,132 @@ export class Interpreter {
     return false;
   }
 
+  /**
+   * `a$+ x$+ y` for the variable `a` (GLB-182): every element, each refused
+   * where its append would refuse it, and then all of them onto `a` where it
+   * is. `null` when it is not that — an operand that could write `a`, or an `a`
+   * that takes no append, which the plain way says.
+   */
+  async evalAppends(expr, env) {
+    const args = [];
+    let node = expr;
+    for (; node.type === 'CollectionOp' && node.op === '$+'; node = node.obj) args.unshift(node.arg);
+    if (!args.every(plainOperand)) return null;
+    let col = env.peek(node.name);
+    if (col?.type !== 'arr' && col?.type !== 'str') return null;
+    const items = [];
+    for (const arg of args) {
+      const v = await this.eval(arg, env);
+      if (col.type === 'str' && v?.type !== 'char' && v?.type !== 'str')
+        throw new ZyRuntimeError(`$+ on string requires char or string element, got ${typeLabel(v)}`, '##Type');
+      items.push(v);
+    }
+    if (col.type === 'str') {
+      for (const v of items) col = textJoin(col, this.displayOutput(v));
+      return col;
+    }
+    if (col.own !== true) col = mkArr([...toEdit(col).v]);
+    col.own = true;
+    for (const v of items) col.v.push(v);
+    return col;
+  }
+
+  /** A side of a comparison, which reads it and keeps nothing. */
+  evalToCompare(node, env) {
+    if (node.type !== 'Ident' || node.hot) return this.eval(node, env);
+    const v = env.peek(node.name);
+    return v?.type === 'arr' || v?.type === 'str' || isDict(v) ? v : this.eval(node, env);
+  }
+
+  /** An element given to whoever asked: its collection is no longer its only holder. */
+  static handedOut(v) {
+    if (v.by) v.by = null;
+    if (v.own === LENT) v.own = false;
+    return v;
+  }
+
+  /**
+   * What `node` — a variable, or elements read out of one: `d.a`, `t[i]`,
+   * `m[i>j]` — holds, without marking anything shared. For a reader that keeps
+   * nothing of it. `null` when it is another shape, or not a collection: the
+   * caller evaluates it, which says whatever there is to say about it.
+   */
+  async peekAt(node, env) {
+    if (node.type === 'Ident') {
+      if (node.hot || node.pre_hot) return null;
+      let v = null;
+      try { v = env.peek(node.name); } catch { return null; }
+      return v?.type === 'arr' || v?.type === 'str' || isDict(v) ? v : null;
+    }
+    if (node.type === 'FieldAccess') {
+      if (node.scoped || !node.obj || (node.obj.type === 'Ident' && this.moduleAliases.has(node.obj.name))) return null;
+      const obj = await this.peekAt(node.obj, env);
+      const i = isDict(obj) ? keyIndex(obj, node.field) : -1;
+      return i < 0 ? null : obj.v[i];
+    }
+    if (node.type !== 'NavIndex' || !node.obj) return null;
+    const spec = node.spec;
+    const steps = spec?.kind === 'simple' ? [spec.index]
+      : spec?.kind === 'path' && spec.path.every(a => a.kind !== 'range')
+        ? spec.path.map(a => (a.key !== undefined ? { type: 'Literal', key: a.key } : a.expr)) : null;
+    if (steps === null || !steps.every(plainOperand)) return null;
+    let at = await this.peekAt(node.obj, env);
+    if (at === null) return null;
+    for (const step of steps) {
+      const i = step.key !== undefined ? mkStr(step.key) : await this.eval(step, env);
+      if (at.type === 'arr' && i.type === 'int') {
+        const k = i.v === 0 ? -1 : offsetOf(i.v, at.v.length);
+        if (k < 0 || k >= at.v.length) return null;
+        at = at.v[k];
+      } else if (at.type === 'str' && i.type === 'int') {
+        const n = textLen(at), k = i.v === 0 ? -1 : offsetOf(i.v, n);
+        if (k < 0 || k >= n) return null;
+        at = mkChar(textAt(at, k));
+      } else if (isDict(at) && i.type === 'str') {
+        const k = keyIndex(at, i.v);
+        if (k < 0) return null;
+        at = at.v[k];
+      } else {
+        return null;
+      }
+    }
+    return at;
+  }
+
+  /**
+   * The value of `X[p]$~ value`, when it is an edit of the very element it
+   * writes — `d.a$+ v` is written `d$~["a"] (d.a$+ v)`: told that the element
+   * is its place's alone, the edit works on it where it is (ZYJS-083).
+   * `root` is what the statement edits, and `indices` the way to the element.
+   */
+  async evalElementValue(value, root, indices, own, env) {
+    if (own && root.own === true && value?.type === 'CollectionOp' && ELEMENT_EDITS.has(value.op) && editOperands(value).every(plainOperand)) {
+      const chain = [root];
+      for (const i of indices) {
+        const at = chain[chain.length - 1];
+        const k = isDict(at) ? (typeof i === 'string' ? keyIndex(at, i) : -1)
+          : at?.type === 'arr' && typeof i !== 'string' && i !== 0 ? offsetOf(i, at.v.length) : -1;
+        const next = k < 0 ? undefined : at.v[k];
+        if (next === undefined) break;
+        chain.push(next);
+      }
+      const elem = chain[chain.length - 1];
+      if (chain.length === indices.length + 1 && elem.type === 'arr' && await this.peekAt(value.obj, env) === elem) {
+        this._ownEdit = value;
+        this._ownElem = {
+          elem,
+          holder: chain[chain.length - 2],
+          // Asked once the operands are evaluated: one of them may have handed it out.
+          alone: () => root.own === true && chain.every((c, k) => k === 0 || c.by === chain[k - 1]),
+        };
+      }
+    }
+    const val = await this.eval(value, env);
+    this._ownEdit = null;
+    this._ownElem = null;
+    return val;
+  }
+
   async evalCollectionOp(expr, env) {
     // Hot array-accumulator: arr°$+ i initializes arr to [] instead of 0
     // `own`: this node is the edit of a variable whose result goes straight
@@ -11642,8 +11901,20 @@ export class Interpreter {
     // can take it for its own.
     const own = this._ownEdit === expr;
     if (own) this._ownEdit = null;
+    // The element of a collection this edit works on, instead of a variable.
+    const inside = own ? this._ownElem ?? null : null;
+    this._ownElem = null;
+    if (own && expr.op === '$+' && expr.obj?.type === 'CollectionOp') {
+      const r = await this.evalAppends(expr, env);
+      if (r !== null) return r;
+      return await this.evalCollectionOp(expr, env);
+    }
+    const alone = () => own && (inside ? inside.alone() : col.own === true);
+    const mine = v => { if (inside) v.by = inside.holder; else if (own) v.own = true; return v; };
     let col;
-    if (expr.op === '$+' && expr.obj?.type === 'Ident' && expr.obj?.hot) {
+    if (inside) {
+      col = inside.elem;
+    } else if (expr.op === '$+' && expr.obj?.type === 'Ident' && expr.obj?.hot) {
       let existing = null;
       try { existing = env.get(expr.obj.name); } catch (_) {}
       if (existing === null) { col = mkArr([]); env.hotDef(expr.obj.name, col); }
@@ -11652,18 +11923,22 @@ export class Interpreter {
       // The receiver is read without being marked shared when this operator
       // keeps nothing of it — it edits it for its own variable, or only
       // measures or searches it — and no operand could write it meanwhile.
+      // Of an element too: `d.a$#`, `d.a$? v` (ZYJS-083).
+      const asks = expr.op === '$#' || (expr.op === '$?' && plainOperand(expr.arg))
+        || ((expr.op === '$[i..j]' || expr.op === '$[i:n]')
+            && plainOperand(expr.range?.from) && plainOperand(expr.range?.to) && plainOperand(expr.range?.count));
       const keepsNothing = expr.obj?.type === 'Ident' && !expr.obj.hot && (
-        expr.op === '$#'
-        || (expr.op === '$?' && plainOperand(expr.arg))
-        || (own && expr.op === '$+' && plainOperand(expr.arg))
+        (own && expr.op === '$+' && plainOperand(expr.arg))
         || (own && expr.op === '$-[i]' && plainOperand(expr.index))
         // BUG-ZYE-014: inserting and removing a run, too.
         || (own && expr.op === '$+[i]' && plainOperand(expr.index) && plainOperand(expr.arg))
         || (own && expr.op === '$-[i:n]' && plainOperand(expr.start) && plainOperand(expr.count))
         || (own && expr.op === '$-[i..j]' && plainOperand(expr.range?.from) && plainOperand(expr.range?.to))
         || (own && expr.op === '$++' && (expr.items ?? []).every(plainOperand)));
-      col = keepsNothing ? env.peek(expr.obj.name) : null;
-      if (col?.type !== 'arr' && col?.type !== 'str') col = await this.eval(expr.obj, env);
+      col = keepsNothing ? toEdit(env.peek(expr.obj.name)) : asks && expr.obj ? await this.peekAt(expr.obj, env) : null;
+      const readable = col?.type === 'arr' || col?.type === 'str'
+        || (isDict(col) && (asks || (own && expr.op === '$-[i]')));
+      if (!readable) col = await this.eval(expr.obj, env);
     }
     const arg = () => this.eval(expr.arg, env);
 
@@ -11683,7 +11958,7 @@ export class Interpreter {
     // DELETED an element, wrote an Int into a string, and clamped every bound
     // so a miscalculation came back as a plausible collection. Worded as the
     // tree-walker words each operation.
-    const lenOf  = c => c.type === 'str' ? strChars(c).length : c.v.length;
+    const lenOf  = c => c.type === 'str' ? textLen(c) : c.v.length;
     const cname  = c => c.type === 'arr' ? 'array' : c.type === 'str' ? 'string' : 'tuple';
     const needInt = (v, what) => {
       if (v?.type !== 'int')
@@ -11784,7 +12059,7 @@ export class Interpreter {
     switch (expr.op) {
       case '$#': {
         if (col.type === 'arr')   return mkInt(col.v.length);
-        if (col.type === 'str')   return mkInt(strChars(col).length);
+        if (col.type === 'str')   return mkInt(textLen(col));
         if (col.type === 'tuple') return mkInt(col.v.length);
         notSupported('$#');
       }
@@ -11792,14 +12067,12 @@ export class Interpreter {
       case '$+': {
         const v = await arg();
         if (col.type === 'arr') {
-          if (own && col.own) { col.v.push(v); return col; }
-          const r = mkArr([...col.v, v]);
-          if (own) r.own = true;
-          return r;
+          if (alone()) { col.v.push(v); return col; }
+          return mine(mkArr([...col.v, v]));
         }
         if (col.type === 'str') {
           needCharStr(v, `$+ on string requires char or string element, got ${typeLabel(v)}`);
-          return mkStr(col.v + this.displayOutput(v));
+          return textJoin(col, this.displayOutput(v));
         }
         if (isDict(col))
           throw new ZyRuntimeError(
@@ -11831,14 +12104,13 @@ export class Interpreter {
         const v = await arg();
         if (col.type === 'arr') {
           // In place when the variable is the only holder, as `$+` (BUG-ZYE-014).
-          if (own && col.own) { col.v.splice(i, 0, v); return col; }
+          if (alone()) { col.v.splice(i, 0, v); return col; }
           const r = mkArr([...col.v]); r.v.splice(i, 0, v);
-          if (own) r.own = true;
-          return r;
+          return mine(r);
         }
         if (col.type === 'str') {
           needCharStr(v, `$+[i] on string requires char or string element, got ${typeLabel(v)}`);
-          const r=[...col.v]; r.splice(i,0,this.display(v)); return mkStr(r.join(''));
+          return textPut(col, i, this.display(v));
         }
         if (col.type === 'tuple') {
           const nv=[...col.v]; nv.splice(i,0,v);
@@ -11892,9 +12164,14 @@ export class Interpreter {
           const ki = keyIndex(col, rawIdx.v);
           if (ki < 0)
             throw new ZyRuntimeError(Interpreter.missingKeyMsg(rawIdx.v, col.keys), '##Key');
+          // Where it is, when this variable is its only holder, as an array.
+          if (alone()) {
+            dictDrop(col, ki);
+            return col;
+          }
           const nv = [...col.v], nk = [...col.keys];
           nv.splice(ki, 1); nk.splice(ki, 1);
-          return { type: 'tuple', v: nv, keys: nk };
+          return mine({ type: 'tuple', v: nv, keys: nk });
         }
         if (isDict(col))
           throw new ZyRuntimeError(Interpreter.notPositionalMsg('d$-[n]', col.keys), '##Type');
@@ -11902,12 +12179,11 @@ export class Interpreter {
         const nRaw = needInt(rawIdx, 'remove index');
         const i = needInBounds(nRaw, resolveIdx(nRaw, lenOf(col)), col);
         if (col.type === 'arr') {
-          if (own && col.own) { col.v.splice(i, 1); return col; }
+          if (alone()) { col.v.splice(i, 1); return col; }
           const r = mkArr([...col.v]); r.v.splice(i, 1);
-          if (own) r.own = true;
-          return r;
+          return mine(r);
         }
-        if (col.type === 'str')   { const r=[...col.v]; r.splice(i,1); return mkStr(r.join('')); }
+        if (col.type === 'str')   return textCut(col, i, i + 1);
         if (col.type === 'tuple') {
           const nv=[...col.v],nk=col.keys?[...col.keys]:null; nv.splice(i,1); if(nk)nk.splice(i,1);
           return { type:'tuple', v:nv, keys:nk };
@@ -11923,7 +12199,7 @@ export class Interpreter {
           throw new ZyRuntimeError(`$-[start..] start must be positive (1-based), got ${sv}`, '##Index');
         if (nv < 0)
           throw new ZyRuntimeError(`$-[..] count must be non-negative, got ${nv}`, '##Index');
-        const len = col.type === 'str' ? strChars(col).length : col.v.length;
+        const len = lenOf(col);
         // Strict (D2 revoked, GLB-046): a start or a count that runs past the
         // end is refused, not clamped. `splice` trimmed in silence, so
         // `[1,2,3]$-[2:3]` answered `[1]` and `$-[4:1]` answered the array
@@ -11935,17 +12211,16 @@ export class Interpreter {
             `$-[${sv}:${nv}] out of bounds for collection of length ${len}`, '##Index');
         const si = resolveIdx(sv, len);
         if (col.type === 'arr') {
-          if (own && col.own) { col.v.splice(si, nv); return col; }
+          if (alone()) { col.v.splice(si, nv); return col; }
           const r = mkArr([...col.v]); r.v.splice(si, nv);
-          if (own) r.own = true;
-          return r;
+          return mine(r);
         }
-        if (col.type === 'str')   { const r=[...col.v]; r.splice(si, nv); return mkStr(r.join('')); }
+        if (col.type === 'str')   return textCut(col, si, si + Number(nv));
         if (col.type === 'tuple') { const r=[...col.v]; r.splice(si, nv); return { type:'tuple', v:r, keys:col.keys?[...col.keys].filter((_,i)=>i<si||i>=si+nv):null }; }
         notSupported('$-[i:n]');
       }
       case '$-[i..j]': {
-        const len = col.type === 'str' ? strChars(col).length : col.v.length;
+        const len = lenOf(col);
         const fv = expr.range.from ? needInt(await this.eval(expr.range.from, env), '$-[..] start') : 1;
         const tv = expr.range.to   ? needInt(await this.eval(expr.range.to,   env), '$-[..] end')   : len;
         if (fv <= 0)
@@ -11957,12 +12232,11 @@ export class Interpreter {
         const count = ti - fi + 1;
         if (col.type === 'arr') {
           // In place when the variable is the only holder (BUG-ZYE-014).
-          if (own && col.own) { col.v.splice(fi, count); return col; }
+          if (alone()) { col.v.splice(fi, count); return col; }
           const r = mkArr([...col.v]); r.v.splice(fi, count);
-          if (own) r.own = true;
-          return r;
+          return mine(r);
         }
-        if (col.type === 'str')   { const r=[...col.v]; r.splice(fi,count); return mkStr(r.join('')); }
+        if (col.type === 'str')   return textCut(col, fi, fi + count);
         if (isDict(col))
           throw new ZyRuntimeError(Interpreter.notPositionalMsg('d$-[a..b]', col.keys), '##Type');
         if (col.type === 'tuple') { const r=[...col.v]; r.splice(fi,count); const ks=col.keys?[...col.keys]:null; if(ks)ks.splice(fi,count); return {type:'tuple',v:r,keys:ks}; }
@@ -11987,7 +12261,7 @@ export class Interpreter {
           if (v?.type !== 'str')
             throw new ZyRuntimeError(
               `a dictionary is asked about a key, so \`$?\` needs a String, got ${typeLabel(v)}`, '##Type');
-          return mkBool(col.keys.some(k => k === this.display(v)));
+          return mkBool(keyIndex(col, v.v) >= 0);
         }
         if (col.type === 'tuple') return mkBool(col.v.some(el=>this.equals(el,v)));
         notSupported('$?');
@@ -12018,7 +12292,7 @@ export class Interpreter {
       }
 
       case '$[i..j]': {
-        const len = col.type === 'str' ? strChars(col).length : col.v.length;
+        const len = lenOf(col);
         const fRaw = expr.range.from == null ? 0 : needInt(await this.eval(expr.range.from, env), 'slice start');
         const tRaw = expr.range.to   == null ? len : needInt(await this.eval(expr.range.to,   env), 'slice end');
         if (isDict(col))
@@ -12026,14 +12300,14 @@ export class Interpreter {
         const span = sliceSpan(fRaw, tRaw, len);
         if (span.down) {
           const back = (xs) => { const r = []; for (let p = span.a; p >= span.b; p--) r.push(xs[p - 1]); return r; };
-          if (col.type === 'arr')   return mkArr(back(col.v));
+          if (col.type === 'arr')   return partOf(back(col.v));
           if (col.type === 'str')   return mkStr(back(strChars(col)).join(''));
           if (col.type === 'tuple') return { type:'tuple', v:back(col.v), keys:null };
           notSupported('$[i..j]');
         }
         const fi = span.a, ti = span.b;
-        if (col.type === 'arr')   return mkArr(col.v.slice(fi, ti));
-        if (col.type === 'str')   return mkStr(strChars(col).slice(fi,ti).join(''));
+        if (col.type === 'arr')   return partOf(col.v.slice(fi, ti));
+        if (col.type === 'str')   return textSlice(col, fi, ti);
         if (col.type === 'tuple') return { type:'tuple', v:col.v.slice(fi,ti), keys:col.keys?col.keys.slice(fi,ti):null };
         notSupported('$[i..j]');
       }
@@ -12056,8 +12330,8 @@ export class Interpreter {
         if (fi < 0 || fi > len || fi + Number(n) > len)
           throw new ZyRuntimeError(
             `slice indices out of bounds: [${fv}:${n}] for collection of length ${len}`, '##Index');
-        if (col.type === 'arr')   return mkArr(col.v.slice(fi, fi+n));
-        if (col.type === 'str')   return mkStr(strChars(col).slice(fi,fi+n).join(''));
+        if (col.type === 'arr')   return partOf(col.v.slice(fi, fi+Number(n)));
+        if (col.type === 'str')   return textSlice(col, fi, fi + Number(n));
         if (col.type === 'tuple') return { type:'tuple', v:col.v.slice(fi,fi+n), keys:col.keys?col.keys.slice(fi,fi+n):null };
         notSupported('$[i:n]');
       }
@@ -12176,15 +12450,17 @@ export class Interpreter {
         // never ended: `indexOf('', i)` is always `i`, and the loop found the
         // empty string again in front of the same character.
         if (from === '') throw new ZyRuntimeError('$~~ pattern must not be empty', '##Index', expr.line);
-        let result = col.v, idx2 = 0, n = 0;
+        // One pass over the text: joining it again at each match, and looking
+        // for the next one there, walked it once per match.
+        let result = '', idx2 = 0, n = 0;
         while (n < maxN) {
-          const p = result.indexOf(from, idx2);
+          const p = col.v.indexOf(from, idx2);
           if (p === -1) break;
-          result = result.slice(0, p) + to + result.slice(p + from.length);
-          idx2 = p + to.length;
+          result += col.v.slice(idx2, p) + to;
+          idx2 = p + from.length;
           n++;
         }
-        return mkStr(result);
+        return mkStr(result + col.v.slice(idx2));
       }
 
       case '$/': {
@@ -12219,15 +12495,13 @@ export class Interpreter {
         const evalItems = await this.evalInOrder(expr.items, env);
         if (col.type === 'str') {
           // displayOutput: $++ builds display text, so it follows the numeral mode.
-          let result = col.v;
-          for (const item of evalItems) result += this.displayOutput(item);
-          return mkStr(result);
+          let result = col;
+          for (const item of evalItems) result = textJoin(result, this.displayOutput(item));
+          return result === col ? mkStr(col.v) : result;
         }
         if (col.type === 'arr') {
-          if (own && col.own) { for (const item of evalItems) col.v.push(item); return col; }
-          const r = mkArr([...col.v, ...evalItems]);
-          if (own) r.own = true;
-          return r;
+          if (alone()) { for (const item of evalItems) col.v.push(item); return col; }
+          return mine(mkArr([...col.v, ...evalItems]));
         }
         notSupported('$++');
       }
@@ -12422,7 +12696,27 @@ export class Interpreter {
    */
   async evalArgs(fn, expr, env) {
     const params = fn.params;
-    if (!params?.some?.(p => p.isOut)) return this.evalInOrder(expr.args, env);
+    if (!params?.some?.(p => p.isOut)) {
+      if (fn.native) return this.evalInOrder(expr.args, env);
+      const out = [];
+      for (const a of expr.args) {
+        if (a?.type === 'Ident' && !a.hot) {
+          const v = env.peek(a.name);
+          if (v?.own === true) { v.own = LENT; (out.lent ??= []).push({ v, by: null }); }
+          if (v?.own === LENT) { out.push(v); continue; }
+        } else if (a?.type === 'FieldAccess' || a?.type === 'NavIndex') {
+          // An element is lent the same way: `f(d.a)`, `f(m[1])`.
+          const v = await this.peekAt(a, env);
+          if (v !== null) {
+            if (v.by) { (out.lent ??= []).push({ v, by: v.by }); v.by = null; v.own = LENT; }
+            out.push(v);
+            continue;
+          }
+        }
+        out.push(await this.eval(a, env));
+      }
+      return out;
+    }
     const outNames = expr.args
       .filter((a, i) => params[i]?.isOut && a?.type === 'Ident')
       .map(a => a.name);
@@ -12466,6 +12760,7 @@ export class Interpreter {
     try {
       return await this._callFuncCounted(fn, args, outWriteback);
     } finally {
+      if (args.lent) for (const { v, by } of args.lent) if (v.own === LENT) { v.own = by === null; v.by = by; }
       this.callFrames.pop();
       if (!tail) this.activeCalls--;
     }

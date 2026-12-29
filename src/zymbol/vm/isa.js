@@ -5,8 +5,8 @@
 // An opcode is the position of its variant in Rust's `Instruction` enum, which
 // is also the variant index bincode writes for it.
 
-export const ISA_FINGERPRINT = '9dead8479e03a351';
-export const ISA_SIZE = 175;
+export const ISA_FINGERPRINT = '657fb6950c41e0cd';
+export const ISA_SIZE = 177;
 
 // [name, operand types], in declaration order.
 export const OPS = [
@@ -184,7 +184,9 @@ export const OPS = [
   ["ReadKeyMods", ["Reg","Reg","bool"]], // 171
   ["ShowCursor", ["Reg"]], // 172
   ["TryCause", ["Reg","Reg","Reg"]], // 173
-  ["Halt", []], // 174
+  ["DetachAt", ["Reg","Reg","Reg","bool"]], // 174
+  ["AssertAppend", ["Reg","Reg"]], // 175
+  ["Halt", []], // 176
 ];
 
 export const OP = Object.freeze(Object.fromEntries(OPS.map(([n], i) => [n, i])));
