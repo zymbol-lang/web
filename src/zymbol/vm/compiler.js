@@ -25,6 +25,10 @@ import {
 
 const T = Object.freeze({ Int: 'Int', Float: 'Float', Bool: 'Bool', String: 'String', Char: 'Char', Unknown: 'Unknown' });
 
+/** The end a program did not write, `$[2..]` (`num::OPEN_END`): the one 64-bit
+ *  integer that is not an Int, so no program can write it. */
+export const OPEN_END = -(2 ** 63);
+
 // ── Error ────────────────────────────────────────────────────────────────────
 
 export class CompileError extends Error {
@@ -68,8 +72,10 @@ class LoopCtx {
 const TryRegion = Object.freeze({ Body: 'Body', Catch: 'Catch', Finally: 'Finally' });
 
 class TryCtx {
-  constructor(region, save, guard, fin, cleanup = null) {
+  constructor(region, save, guard, fin, outerErr, cleanup = null) {
     this.region = region;
+    /** The `_err` in view where the `!?` stands, or undefined: the one its `:>` reads. */
+    this.outerErr = outerErr;
     /** The register this `!?` saves the outer handler in; also its error's tag. */
     this.save = save;
     /** The guard armed around a clause when there is a `:>`. */
@@ -79,7 +85,7 @@ class TryCtx {
     /** The guard armed around the `:>` itself, where an error can be pending (D-07). */
     this.cleanup = cleanup;
   }
-  clone() { return new TryCtx(this.region, this.save, this.guard, this.finally, this.cleanup); }
+  clone() { return new TryCtx(this.region, this.save, this.guard, this.finally, this.outerErr, this.cleanup); }
 }
 
 /** Where an edit whose result goes back into its own receiver writes. */
@@ -141,9 +147,17 @@ class FunctionCtx {
     this.tryStack = [];
     /** `:>` copies emitted while something is leaving: `{ at, ends }` (D-10; Rust says why). */
     this.exitCopies = [];
+    /** For each `:>` being compiled, the jumps to its end. */
+    this.finallyEnds = [];
     this.name = name;
-    /** Hot variables (x° and °x): persist across block scopes. */
-    this.hotVars = new Set();
+    /** The names `°` brought into being that are in scope, as
+     *  `{ born, depth }`: the register that holds `##_` until the first use has
+     *  run, and how many loops are open where the name lives. */
+    this.hot = new Map();
+    /** Of those, the ones known to have a value at this point. */
+    this.sure = new Set();
+    /** Names whose block has ended and whose register is still theirs. */
+    this.dead = new Set();
     /** Variables the statement being compiled writes through `<~` (ZYVM-015). */
     this.pinned = new Set();
     /** This function's parameters (ZYVM-018). */
@@ -152,8 +166,6 @@ class FunctionCtx {
     this.stateTemps = [];
     /** Temporaries holding an element read out of a collection, perhaps one itself (ZYVM-038). */
     this.elemTemps = [];
-    /** Postfix-hot variables (x° only): reset to Unit when their loop ends. */
-    this.postfixHotVars = new Set();
     this.src = [];
     this.curSrc = { file: 0, line: 0, column: 0 };
     /** Names some `\` in this body ends (ZYVM-005). */
@@ -238,12 +250,16 @@ class FunctionCtx {
   }
 
   getReg(name) {
-    const r = this.registerMap.get(name);
+    const r = this.regOf(name);
     if (r === undefined) throw err('UndefinedVariable', name);
     return r;
   }
   /** `get_reg(name).ok()`: the register, or undefined. */
-  regOf(name) { return this.registerMap.get(name); }
+  regOf(name) { return this.functionAgain(name) ? undefined : this.registerMap.get(name); }
+
+  /** The name of a variable whose block has ended, and of a function: the function again (GLB-198). */
+  functionAgain(name) { return this.dead.has(name) && this.functionsInView.has(name); }
+
 
   emit(ins) {
     switch (ins[0]) {
@@ -262,12 +278,6 @@ class FunctionCtx {
     return pos;
   }
 
-  /** An instruction outside `emit`'s bookkeeping, still with its position (BUG-VMJS-004). */
-  pushRaw(ins) {
-    this.instructions.push(ins);
-    this.src.push(this.curSrc);
-  }
-
   currentLabel() { return this.instructions.length; }
   emitJumpPlaceholder() { return this.emit(['Jump', 0]); }
   emitJumpIfNotPlaceholder(cond) { return this.emit(['JumpIfNot', cond, 0]); }
@@ -284,35 +294,67 @@ class FunctionCtx {
     throw new Error(`patch_jump called on non-jump instruction at ${pos}`);
   }
 
-  /** Snapshot current variable names for block scoping. */
-  saveScope() { return new Set(this.registerMap.keys()); }
-
-  /** After a loop ends: reset the x° registers created during it to Unit. */
-  resetPostfixHotAfterLoop(preLoopHot) {
-    const toReset = [];
-    for (const name of this.postfixHotVars) {
-      if (preLoopHot.has(name)) continue;
-      const r = this.registerMap.get(name);
-      if (r !== undefined) toReset.push([name, r]);
-    }
-    for (const [name, reg] of toReset) {
-      this.pushRaw(['LoadUnit', reg]);
-      this.registerMap.delete(name);
-      this.hotVars.delete(name);
-      this.postfixHotVars.delete(name);
-    }
+  /** What is in scope where a block begins, for `leaveScope`. */
+  saveScope() {
+    return { names: new Set(this.registerMap.keys()), sure: new Set(this.sure), dead: new Set(this.dead) };
   }
 
-  /** After a block: zero the registers of the variables it introduced, and forget them. */
-  zeroNewVars(saved) {
+  /** The block that began at `mark` has ended, or may not have run. */
+  leaveScope(mark) {
+    this.dead = mark.dead;
+    for (const name of this.registerMap.keys()) {
+      if (!mark.names.has(name) && !this.hot.has(name)) this.dead.add(name);
+    }
+    this.sure = mark.sure;
+  }
+
+  /** `leaveScope`, letting go of what the block's names held. */
+  zeroNewVars(mark) {
     const newVars = [];
     for (const [name, r] of this.registerMap) {
-      if (!saved.has(name) && !this.hotVars.has(name)) newVars.push([name, r]);
+      if (!mark.names.has(name) && !this.hot.has(name)) newVars.push([name, r]);
     }
     for (const [name, reg] of newVars) {
-      this.pushRaw(['LoadUnit', reg]);
+      this.emit(['LoadUnit', reg]);
       this.registerMap.delete(name);
     }
+    this.leaveScope(mark);
+  }
+
+  /** `name` is a variable here, whatever its register says. */
+  inScope(name) { return this.registerMap.has(name) && !this.dead.has(name); }
+
+  /** `name`, marked `°` and not in scope yet, will live `depth` loops deep. */
+  declareHot(name, depth) {
+    this.allocReg(name);
+    this.dead.delete(name);
+    const born = this.freshReg();
+    this.hot.set(name, { born, depth });
+    return born;
+  }
+
+  /** The register that says whether `name` has been born, when it has to be asked. */
+  unborn(name) { return this.sure.has(name) ? undefined : this.hot.get(name)?.born; }
+
+  /** `name` has just been given a value. */
+  wrote(name) {
+    this.dead.delete(name);
+    if (this.hot.has(name)) this.sure.add(name);
+  }
+
+  /** The loop just popped off `loopStack` has ended, and with it its names. */
+  leaveLoop(mark) {
+    const depth = this.loopStack.length + 1;
+    const ended = [...this.hot].filter(([, h]) => h.depth === depth).map(([name]) => name).sort(byBytes);
+    for (const name of ended) {
+      this.hot.delete(name);
+      const reg = this.registerMap.get(name);
+      if (reg !== undefined) {
+        this.registerMap.delete(name);
+        this.emit(['LoadUnit', reg]);
+      }
+    }
+    this.leaveScope(mark);
   }
 
   /** Inside a `:>`, at any depth (BUG-ZYB-011). */
@@ -422,6 +464,8 @@ export class Compiler {
     this.curDir = null;
     /** Plain name → FuncIdx while a module is compiled. */
     this.moduleScope = new Map();
+    /** The names that are functions where the body being compiled is written. */
+    this.functionsInView = new Set();
     /** Module state: name → global slot. */
     this.globalVarMap = new Map();
     this.globalVarInits = [];
@@ -429,7 +473,6 @@ export class Compiler {
     this.fileVarMap = new Map();
     this.knownModuleAliases = new Set();
     /** name → [paramNames, statements], for recompiling a named function as a closure. */
-    this.fnSource = new Map();
     this.autoFreeExcluded = new Set();
     /** canonical path → { functions: [[public, idx]], builtins: [[public, id]], constants: [[public, mc]] } */
     this.compiledModules = new Map();
@@ -439,7 +482,11 @@ export class Compiler {
     this.builtinArity = new Map();
   }
 
-  newCtx(name) { return new FunctionCtx(name, this.opts); }
+  newCtx(name) {
+    const ctx = new FunctionCtx(name, this.opts);
+    ctx.functionsInView = this.functionsInView;
+    return ctx;
+  }
 
   /** `Compiler::compile_named`: the program, with `baseDir` for its imports. */
   static compileNamed(program, baseDir, mainName, opts = {}) {
@@ -450,6 +497,7 @@ export class Compiler {
 
     if (baseDir != null) for (const imp of program.imports) c.compileImport(imp, baseDir);
 
+    c.functionsInView = new Set(program.statements.filter(s => s.k === 'FunctionDecl').map(s => s.name));
     // First pass: register function names so forward calls work.
     for (const s of program.statements) {
       if (s.k !== 'FunctionDecl') continue;
@@ -458,7 +506,6 @@ export class Compiler {
       c.funcArity.set(idx, s.parameters.length);
       const outFlags = s.parameters.map(p => p.kind === 'Output');
       if (outFlags.some(b => b)) c.outputParamMap.set(idx, outFlags);
-      c.fnSource.set(s.name, [s.parameters.map(p => p.name), s.body.statements]);
       c.functions.push(newChunk(s.name));
     }
 
@@ -488,7 +535,8 @@ export class Compiler {
         for (const n of mentionedNames(s.body)) if (!own.has(n)) reachable.add(n);
       }
       for (const s of program.statements) {
-        if (s.k !== 'Assignment') continue;
+        // A constant that is computed is read where it is, like a variable (GLB-195).
+        if (s.k !== 'Assignment' && !(s.k === 'ConstDecl' && !c.globalConsts.has(s.name))) continue;
         if (!reachable.has(s.name) || c.globalVarMap.has(s.name) || c.fileVarMap.has(s.name)) continue;
         const idx = c.globalVarInits.length;
         c.globalVarInits.push('Unit');
@@ -633,6 +681,8 @@ export class Compiler {
 
     const savedModuleScope = this.moduleScope;
     this.moduleScope = localScope;
+    const savedInView = this.functionsInView;
+    this.functionsInView = new Set(localScope.keys());
     const savedExcluded = this.autoFreeExcluded;
     this.autoFreeExcluded = autoFreeExclusions(moduleProg);
 
@@ -642,6 +692,7 @@ export class Compiler {
     });
 
     this.moduleScope = savedModuleScope;
+    this.functionsInView = savedInView;
     this.autoFreeExcluded = savedExcluded;
     this.globalConsts = savedGlobalConsts;
     for (let i = shadowedGvars.length - 1; i >= 0; i--) {
@@ -711,31 +762,6 @@ export class Compiler {
     return ctx.intoChunk(numParams);
   }
 
-  /** A named function recompiled as a closure with captured upvalues. */
-  compileNamedFnAsClosure(originalName, params, stmts, freeVars) {
-    const closureName = `<closure#${this.functions.length}/${originalName}>`;
-    const funcIdx = this.functions.length;
-    this.functions.push(newChunk(closureName));
-    this.functionIndex.set(closureName, funcIdx);
-
-    const ctx = this.newCtx(closureName);
-    destroyedNames(stmts, ctx.destroyable);
-    for (const p of params) { ctx.allocReg(p); ctx.params.add(p); }
-    const numParams = params.length;
-    for (const fv of freeVars) ctx.allocReg(fv);
-
-    const prevInFn = this.inFunctionBody;
-    this.inFunctionBody = true;
-    for (const s of stmts) this.compileStmt(s, ctx);
-    this.inFunctionBody = prevInFn;
-
-    const unit = ctx.allocTemp();
-    ctx.emit(['LoadUnit', unit]);
-    ctx.emit(['Return', unit]);
-    this.functions[funcIdx] = ctx.intoChunk(numParams);
-    return funcIdx;
-  }
-
   // ── Statement compilation ──────────────────────────────────────────────────
 
   compileStmt(stmt, ctx) {
@@ -765,14 +791,7 @@ export class Compiler {
     switch (stmt.k) {
       case 'Assignment': {
         const a = stmt;
-        // GLB-119: a name that is module state stays module state, hot mark or not.
-        const moduleState = this.globalVarMap.has(a.name) && !ctx.params.has(a.name);
-        if ((a.hot || a.pre_hot) && ctx.regOf(a.name) === undefined && !moduleState) {
-          const neutralReg = ctx.allocReg(a.name);
-          ctx.emit(hotNeutralInstr(a.value, a.name, neutralReg));
-          ctx.hotVars.add(a.name);
-          if (a.hot) ctx.postfixHotVars.add(a.name);
-        }
+        if (a.anchor) this.compileFirstUse(a, ctx);
         return this.compileAssignment(a.name, a.value, a.sugar, ctx);
       }
       case 'ConstDecl': return this.compileAssignment(stmt.name, stmt.value, null, ctx);
@@ -787,7 +806,7 @@ export class Compiler {
         // BUG-ZYB-011: inside a `:>`, `<~` is not a return.
         if (ctx.inFinally()) {
           if (r.value) this.compileExpr(r.value, ctx);
-          return;
+          return this.leaveFinally(ctx);
         }
         // TCO: `<~ f(args)` where f is the current function, outside any `!?`.
         if (ctx.tryStack.length === 0 && r.value) {
@@ -795,7 +814,7 @@ export class Compiler {
           if (val.k === 'FunctionCall') {
             const id = unwrapGroup(val.callable);
             if (id.k === 'Identifier' && id.name === ctx.name) {
-              const funcIdx = this.functionIndex.has(id.name) ? this.functionIndex.get(id.name) : this.moduleScope.get(id.name);
+              const funcIdx = this.calledByName(id.name, ctx);
               if (funcIdx !== undefined) {
                 const argRegs = val.arguments.map(a => this.compileExpr(a, ctx));
                 ctx.emit(['TailCall', funcIdx, argRegs]);
@@ -834,7 +853,7 @@ export class Compiler {
             if (part.k === 'Text') parts.push({ Lit: this.internString(part._[0]) });
             else {
               const r = ctx.regOf(part._[0]);
-              if (r !== undefined) parts.push({ Reg: r });
+              if (r !== undefined) { this.checkBorn(part._[0], ctx); parts.push({ Reg: r }); }
               else parts.push({ Lit: this.internString(`{${part._[0]}}`) });
             }
           }
@@ -842,6 +861,7 @@ export class Compiler {
           ctx.emit(['BuildStr', promptReg, parts]);
         }
         ctx.emit(['ReadLine', dst, promptReg, inputKindOf(input.cast)]);
+        ctx.wrote(input.variable);
         return;
       }
       case 'Try': return this.compileTry(stmt, ctx);
@@ -859,6 +879,10 @@ export class Compiler {
         if (r !== undefined) {
           ctx.emit(['LoadUnit', r]);
           ctx.registerMap.delete(name);
+          ctx.dead.delete(name);
+          ctx.sure.delete(name);
+          const hot = ctx.hot.get(name);
+          if (hot) { ctx.hot.delete(name); ctx.emit(['LoadUnit', hot.born]); }
         }
         // GLB-008: a file variable is ended at run time, from `<main>` only (GLB-055).
         if (ctx.name === '<main>' && this.fileVarMap.has(name)) {
@@ -873,6 +897,7 @@ export class Compiler {
       case 'CliArgsCapture': {
         const dst = ctx.allocReg(stmt.variable_name);
         ctx.emit(['LoadCliArgs', dst]);
+        ctx.wrote(stmt.variable_name);
         return;
       }
       case 'SetNumeralMode': ctx.emit(['SetNumeralMode', stmt.base]); return;
@@ -884,9 +909,11 @@ export class Compiler {
       case 'ClearScreen': ctx.emit(['ClearScreen']); return;
       case 'KeyInput': {
         const dst = ctx.regOf(stmt.variable) ?? ctx.allocReg(stmt.variable);
-        if (stmt.modifiers == null) { ctx.emit(['ReadKey', dst, stmt.blocking]); return; }
+        if (stmt.modifiers == null) { ctx.emit(['ReadKey', dst, stmt.blocking]); ctx.wrote(stmt.variable); return; }
         const mods = ctx.regOf(stmt.modifiers) ?? ctx.allocReg(stmt.modifiers);
         ctx.emit(['ReadKeyMods', dst, mods, stmt.blocking]);
+        ctx.wrote(stmt.modifiers);
+        ctx.wrote(stmt.variable);
         return;
       }
       case 'OutputPos': {
@@ -924,11 +951,14 @@ export class Compiler {
         ctx.emit(['PrintAt', rPos, regs]);
         return;
       }
-      case 'TuiBlock':
+      case 'TuiBlock': {
         ctx.emit(['EnterTui']);
+        const scope = ctx.saveScope();
         this.compileBlock(stmt.body, ctx);
+        ctx.leaveScope(scope);
         ctx.emit(['ExitTui']);
         return;
+      }
     }
     throw new Error(`compiler: statement ${stmt.k}`);
   }
@@ -952,8 +982,52 @@ export class Compiler {
     return ctx.destroyable.has(name) && (ctx.name !== '<main>' || !this.fileVarMap.has(name));
   }
 
+  /** Module state stays module state, mark or not (GLB-119). */
+  isModuleState(name, ctx) { return this.globalVarMap.has(name) && !ctx.params.has(name); }
+
+  /** The first use of the name a marked assignment writes. */
+  compileFirstUse(a, ctx) {
+    if (this.isModuleState(a.name, ctx)) return;
+    if (!ctx.inScope(a.name)) {
+      // The loops around have declared the names that live in one of them
+      // (`enterLoop`), so what is left lives in the frame.
+      const open = ctx.loopStack.length;
+      ctx.declareHot(a.name, a.anchor === 'Above' ? Math.max(open - 1, 0) : open);
+    }
+    const born = ctx.unborn(a.name);
+    if (born !== undefined) {
+      const reg = ctx.getReg(a.name);
+      ctx.emit(['HotInit', reg, born, hotNeutral(a)]);
+      ctx.wrote(a.name);
+    }
+  }
+
+  /** Where a loop starts, before its first pass: the hot names that live in it
+   *  are not born yet, whatever the last time it ran left (GLB-189). */
+  enterLoop(body, ctx) {
+    const mark = ctx.saveScope();
+    for (const name of hotNamesOf(body).here) {
+      if (!ctx.inScope(name) && !this.isModuleState(name, ctx)) {
+        ctx.emit(['LoadUnit', ctx.declareHot(name, ctx.loopStack.length + 1)]);
+      }
+    }
+    return mark;
+  }
+
+  /** A read of `name`: when its first use may not have run, ask. */
+  checkBorn(name, ctx) {
+    const born = ctx.unborn(name);
+    if (born !== undefined) ctx.emit(['HotCheck', born, this.internString(name)]);
+  }
+
   compileAssignment(name, value, sugar, ctx) {
+    // An edit in place reads its receiver without going through a read.
+    if (ctx.unborn(name) !== undefined && startsFrom(value, name)) {
+      this.checkBorn(name, ctx);
+      ctx.wrote(name);
+    }
     this.compileAssignmentInner(name, value, sugar, ctx);
+    ctx.wrote(name);
     if (this.destroyedLocally(name, ctx)) {
       const r = ctx.regOf(name);
       if (r !== undefined) ctx.emit(['Revive', r]);
@@ -976,7 +1050,7 @@ export class Compiler {
     }
     const isReceiver = e => {
       const u = unwrapGroup(e);
-      return u.k === 'Identifier' && u.name === name && !u.hot && !u.pre_hot;
+      return u.k === 'Identifier' && u.name === name;
     };
     const split = this.globalVarMap.has(name) && !ctx.params.has(name);
     const ownLocal = ctx.regOf(name) !== undefined && !ctx.pinned.has(name) && !split;
@@ -1153,7 +1227,6 @@ export class Compiler {
         if (slot !== null) ctx.emit(['DetachGlobal', slot, reg]);
         ctx.emit(['ConcatStr', reg, reg, piece]);
         if (slot !== null) ctx.emit(['StoreGlobal', slot, reg]);
-        if (state === null) ctx.setRegType(reg, T.String);
         return;
       }
       // `s = s x y`: ConcatStr into the receiver itself (ZYVM-023).
@@ -1167,7 +1240,6 @@ export class Compiler {
           if (recv.slot !== null) ctx.emit(['DetachGlobal', recv.slot, reg]);
           for (const r of partRegs) ctx.emit(['ConcatStr', reg, reg, r]);
           if (recv.slot !== null) ctx.emit(['StoreGlobal', recv.slot, reg]);
-          ctx.setRegType(reg, T.String);
           return;
         }
         if (recv.k === 'State') {
@@ -1187,11 +1259,6 @@ export class Compiler {
     if (v.k === 'CollectionAppend') {
       const id = unwrapGroup(v.collection);
       if (id.k === 'Identifier' && id.name === name && !ctx.pinned.has(name)) {
-        if ((id.hot || id.pre_hot) && ctx.regOf(name) === undefined) {
-          const arrReg = ctx.allocReg(name);
-          ctx.emit(['HotInit', arrReg, 'Array']);
-          ctx.hotVars.add(name);
-        }
         const arrReg = ctx.regOf(name);
         if (arrReg !== undefined) {
           const rElem = this.compileExpr(v.element, ctx);
@@ -1212,7 +1279,6 @@ export class Compiler {
   storeToName(name, src, ctx) { this.storeToNameWith(name, src, false, ctx); }
 
   storeToNameWith(name, src, retarget, ctx) {
-    const srcTy = ctx.getRegType(src);
     if (!ctx.params.has(name) && this.globalVarMap.has(name)) {
       ctx.emit(['StoreGlobal', this.globalVarMap.get(name), src]);
       return;
@@ -1221,7 +1287,6 @@ export class Compiler {
       ctx.emit(['StoreGlobal', this.fileVarMap.get(name), src]);
     }
     const dst = ctx.regOf(name) ?? ctx.allocReg(name);
-    if (srcTy !== T.Unknown) ctx.setRegType(dst, srcTy);
     if (src !== dst) {
       let srcIsTemp = true;
       for (const r of ctx.registerMap.values()) if (r === src) { srcIsTemp = false; break; }
@@ -1245,6 +1310,7 @@ export class Compiler {
   finishBinding(name, reg, slot, ctx) {
     if (slot !== null) ctx.emit(['StoreGlobal', slot, reg]);
     if (this.destroyedLocally(name, ctx) && ctx.regOf(name) === reg) ctx.emit(['Revive', reg]);
+    if (slot === null) ctx.wrote(name);
   }
 
   compileDestructureAssign(d, ctx) {
@@ -1277,9 +1343,8 @@ export class Compiler {
           // DM-24: the trailing names get their share only if the elements reach.
           ctx.emit(['DestructureTail', dst, rRhs, items.length - pos, restAt + 1, trailing]);
         } else {
-          const rIdx = ctx.allocTemp();
-          ctx.emit(['LoadInt', rIdx, idx + 1]);
-          ctx.emit(['ArrayGet', dst, rRhs, rIdx]);
+          // A name with no element is Unit: a pattern never fails on a length (L33).
+          ctx.emit(['DestructureTail', dst, rRhs, 0, idx + 1, 0]);
         }
         this.finishBinding(name, dst, slot, ctx);
         idx++;
@@ -1363,7 +1428,7 @@ export class Compiler {
     ctx.emit(['LoadInt', rEnd, n - 1]);
     ctx.emit(['LoadInt', rOne, 1]);
     ctx.emit(['LoadBool', rFwd, true]);
-    const preLoopHot = new Set(ctx.hotVars);
+    const scope = this.enterLoop(lp.body, ctx);
     const bodyLabel = ctx.currentLabel();
     ctx.loopStack.push(new LoopCtx(lp.label, ctx.tryStack.length));
     this.compileBlock(lp.body, ctx);
@@ -1373,7 +1438,7 @@ export class Compiler {
     const l = ctx.loopStack.pop();
     for (const p of l.breakPatches) ctx.patchJump(p, loopEnd);
     for (const p of l.continuePatches) ctx.patchJump(p, incLabel);
-    ctx.resetPostfixHotAfterLoop(preLoopHot);
+    ctx.leaveLoop(scope);
   }
 
   /** `@ <expr>` whose specifier's type is known only when it runs (GLB-135). */
@@ -1387,7 +1452,7 @@ export class Compiler {
     ctx.emit(['LoadInt', rI, 0]);
     ctx.emit(['LoadInt', rZero, 0]);
 
-    const preLoopHot = new Set(ctx.hotVars);
+    const scope = this.enterLoop(lp.body, ctx);
     const loopStart = ctx.currentLabel();
     ctx.loopStack.push(new LoopCtx(lp.label, ctx.tryStack.length));
 
@@ -1425,11 +1490,11 @@ export class Compiler {
     const l = ctx.loopStack.pop();
     for (const p of l.breakPatches) ctx.patchJump(p, loopEnd);
     for (const p of l.continuePatches) ctx.patchJump(p, incLabel);
-    ctx.resetPostfixHotAfterLoop(preLoopHot);
+    ctx.leaveLoop(scope);
   }
 
   compileInfiniteLoop(lp, ctx) {
-    const preLoopHot = new Set(ctx.hotVars);
+    const scope = this.enterLoop(lp.body, ctx);
     const loopStart = ctx.currentLabel();
     ctx.loopStack.push(new LoopCtx(lp.label, ctx.tryStack.length));
     this.compileBlock(lp.body, ctx);
@@ -1438,11 +1503,11 @@ export class Compiler {
     const l = ctx.loopStack.pop();
     for (const p of l.breakPatches) ctx.patchJump(p, loopEnd);
     for (const p of l.continuePatches) ctx.patchJump(p, loopStart);
-    ctx.resetPostfixHotAfterLoop(preLoopHot);
+    ctx.leaveLoop(scope);
   }
 
   compileWhileLoop(lp, ctx) {
-    const preLoopHot = new Set(ctx.hotVars);
+    const scope = this.enterLoop(lp.body, ctx);
     const loopStart = ctx.currentLabel();
     ctx.loopStack.push(new LoopCtx(lp.label, ctx.tryStack.length));
     const condReg = this.compileExpr(lp.condition, ctx);
@@ -1454,7 +1519,7 @@ export class Compiler {
     const l = ctx.loopStack.pop();
     for (const p of l.breakPatches) ctx.patchJump(p, loopEnd);
     for (const p of l.continuePatches) ctx.patchJump(p, loopStart);
-    ctx.resetPostfixHotAfterLoop(preLoopHot);
+    ctx.leaveLoop(scope);
   }
 
   compileRangeLoop(lp, ctx) {
@@ -1462,6 +1527,7 @@ export class Compiler {
     const range = unwrapGroup(lp.iterable);
     if (range.k !== 'Range') throw err('Unsupported', 'array for-each loop — VM Fase 4C');
     // L24/MM-11: a hidden counter, copied into the named variable each pass.
+    const turned = !ctx.inScope(iterVar);
     const [rI, iSlot] = this.bindingTarget(iterVar, ctx);
     const rCnt = ctx.allocTemp(), rEnd = ctx.allocTemp(), rStep = ctx.allocTemp(), rFwd = ctx.allocTemp();
     const rStartTmp = this.compileExpr(range.start, ctx);
@@ -1482,7 +1548,7 @@ export class Compiler {
       ctx.emit(['LoopBoundsCheck', rCnt, rEnd]);
     }
     ctx.emit(['CmpLe', rFwd, rCnt, rEnd]);
-    const preLoopHot = new Set(ctx.hotVars);
+    const scope = this.enterLoop(lp.body, ctx);
     const bodyLabel = ctx.currentLabel();
     ctx.loopStack.push(new LoopCtx(lp.label, ctx.tryStack.length));
     ctx.emit(['CopyReg', rI, rCnt]);
@@ -1494,7 +1560,8 @@ export class Compiler {
     const l = ctx.loopStack.pop();
     for (const p of l.breakPatches) ctx.patchJump(p, loopEnd);
     for (const p of l.continuePatches) ctx.patchJump(p, incLabel);
-    ctx.resetPostfixHotAfterLoop(preLoopHot);
+    ctx.leaveLoop(scope);
+    if (turned) ctx.dead.add(iterVar);
   }
 
   compileBreak(b, ctx) {
@@ -1522,6 +1589,23 @@ export class Compiler {
     this.emitTryExits(ctx, copy.at + 1);
     copy.ends.push(ctx.emitJumpPlaceholder());
     return true;
+  }
+
+  /** `leave_finally`: a `<~` or a `$!!` in a `:>` ends that `:>` and nothing else (GLB-197). */
+  leaveFinally(ctx) {
+    let at = ctx.tryStack.length - 1;
+    while (ctx.tryStack[at].region !== TryRegion.Finally) at--;
+    this.emitTryExits(ctx, at + 1);
+    ctx.finallyEnds[ctx.finallyEnds.length - 1].push(ctx.emitJumpPlaceholder());
+  }
+
+  /** The `:>` block itself; a `<~` in it lands at its end. */
+  compileFinallyBlock(block, ctx) {
+    ctx.finallyEnds.push([]);
+    const scope = ctx.saveScope();
+    this.compileBlock(block, ctx);
+    ctx.leaveScope(scope);
+    for (const pos of ctx.finallyEnds.pop()) ctx.patchJump(pos, ctx.currentLabel());
   }
 
   /** The innermost loop with the label, or the innermost one. */
@@ -1657,12 +1741,17 @@ export class Compiler {
       }
       case 'ErrorPropagate': {
         const rVal = this.compileExpr(e.expr, ctx);
-        if (ctx.inFinally()) return rVal;
         const rIsErr = ctx.allocTemp();
         ctx.emit(['IsError', rIsErr, rVal]);
         const skip = ctx.emitJumpIfNotPlaceholder(rIsErr);
-        if (ctx.tryStack.length !== 0) this.emitTryExits(ctx, 0);
-        ctx.emit(['Return', rVal]);
+        // The way out of a `<~`; inside a `:>` it ends it (BUG-ZYB-011).
+        if (ctx.inFinally()) this.leaveFinally(ctx);
+        else if (ctx.tryStack.length !== 0) {
+          const held = ctx.allocTemp();
+          ctx.emit(['CopyReg', held, rVal]);
+          this.emitTryExits(ctx, 0);
+          ctx.emit(['Return', held]);
+        } else ctx.emit(['Return', rVal]);
         ctx.patchJump(skip, ctx.currentLabel());
         return rVal;
       }
@@ -1769,22 +1858,14 @@ export class Compiler {
     const r = ctx.regOf(id.name);
     if (r !== undefined) {
       if (this.destroyedLocally(id.name, ctx)) ctx.emit(['CheckAlive', r, this.internString(id.name)]);
+      this.checkBorn(id.name, ctx);
       // ZYVM-015: written through `<~` later in this statement — take its value now.
       if (ctx.pinned.has(id.name)) {
-        const ty = ctx.getRegType(r);
         const tmp = ctx.allocTemp();
         ctx.emit(['CopyReg', tmp, r]);
-        if (ty !== T.Unknown) ctx.setRegType(tmp, ty);
         return tmp;
       }
       return r;
-    }
-    if (id.hot || id.pre_hot) {
-      const dst = ctx.allocReg(id.name);
-      ctx.emit(['HotInit', dst, 'Int']);
-      ctx.hotVars.add(id.name);
-      if (id.hot) ctx.postfixHotVars.add(id.name);
-      return dst;
     }
     const mc = this.globalConsts.get(id.name);
     if (mc) return this.emitModuleConst(mc, ctx);
@@ -1802,21 +1883,7 @@ export class Compiler {
     }
     // A named function as a value (BUG-ZYB-005: module_scope too).
     if (this.functionIndex.has(id.name) || this.moduleScope.has(id.name)) {
-      const source = this.fnSource.get(id.name);
-      if (source) {
-        const [params, stmts] = source;
-        const locals = new Set(params);
-        const seen = new Set();
-        const free = [];
-        collectFreeInStmts(stmts, locals, ctx, seen, free);
-        if (free.length) {
-          const newIdx = this.compileNamedFnAsClosure(id.name, params, stmts, free);
-          const captured = free.map(v => ctx.getReg(v));
-          const dst = ctx.allocTemp();
-          ctx.emit(['MakeClosure', dst, newIdx, captured]);
-          return dst;
-        }
-      }
+      // It captures nothing (MEM-2, GLB-200).
       const funcIdx = this.functionIndex.has(id.name) ? this.functionIndex.get(id.name) : this.moduleScope.get(id.name);
       const dst = ctx.allocTemp();
       ctx.emit(['MakeFunc', dst, funcIdx]);
@@ -1854,6 +1921,7 @@ export class Compiler {
       let current = rBase;
       for (const step of steps) {
         const rIdx = this.compileExpr(step.index, ctx);
+        ctx.emit(['NavStepCheck', current, rIdx]);
         const dst = ctx.allocTemp();
         ctx.emit(['ArrayGet', dst, current, rIdx]);
         ctx.elemTemps.push(dst);
@@ -1865,6 +1933,7 @@ export class Compiler {
     let rMid = rBase;
     for (const step of steps.slice(0, k)) {
       const rIdx = this.compileExpr(step.index, ctx);
+      ctx.emit(['NavStepCheck', rMid, rIdx]);
       const dst = ctx.allocTemp();
       ctx.emit(['ArrayGet', dst, rMid, rIdx]);
       ctx.elemTemps.push(dst);
@@ -1940,7 +2009,7 @@ export class Compiler {
         const tyL = ctx.getRegType(rL);
         if (tyL !== T.Float && tyL !== T.String) {
           const dst = isEq ? ctx.dstOver(rL, mark) : ctx.allocTemp();
-          const IMM = { Add: ['AddIntImm', T.Int], Sub: ['SubIntImm', T.Int], Mul: ['MulIntImm', T.Int],
+          const IMM = { Add: ['AddIntImm', T.Unknown], Sub: ['SubIntImm', T.Unknown], Mul: ['MulIntImm', T.Unknown],
             Eq: ['CmpEqImm', T.Bool], Neq: ['CmpNeImm', T.Bool], Lt: ['CmpLtImm', T.Bool],
             Le: ['CmpLeImm', T.Bool], Gt: ['CmpGtImm', T.Bool], Ge: ['CmpGeImm', T.Bool] }[bin.op];
           if (IMM) {
@@ -1959,22 +2028,7 @@ export class Compiler {
       }
     }
 
-    // GLB-002: a hot name on the left of a juxtaposition starts at "".
-    let rL;
-    if (leftDone !== undefined) rL = leftDone;
-    else if (bin.op === 'Concat') {
-      const id = unwrapGroup(bin.left);
-      if (id.k === 'Identifier' && (id.hot || id.pre_hot) && ctx.regOf(id.name) === undefined) {
-        rL = ctx.allocReg(id.name);
-        ctx.emit(['HotInit', rL, 'String']);
-        ctx.hotVars.add(id.name);
-        if (id.hot) ctx.postfixHotVars.add(id.name);
-      } else {
-        rL = this.compileExpr(bin.left, ctx);
-      }
-    } else {
-      rL = this.compileExpr(bin.left, ctx);
-    }
+    const rL = leftDone !== undefined ? leftDone : this.compileExpr(bin.left, ctx);
     const rR = this.compileExpr(bin.right, ctx);
     const tyL = ctx.getRegType(rL), tyR = ctx.getRegType(rR);
     const dst = isEq && rL !== rR ? ctx.dstOver(rL, mark) : ctx.allocTemp();
@@ -1984,7 +2038,7 @@ export class Compiler {
       case 'Concat': ctx.setRegType(dst, T.String); ins = ['ConcatStr', dst, rL, rR]; break;
       case 'Add':
         if (isFloat) { ctx.setRegType(dst, T.Float); ins = ['AddFloat', dst, rL, rR]; }
-        else { ctx.setRegType(dst, T.Int); ins = ['AddInt', dst, rL, rR]; }
+        else ins = ['AddInt', dst, rL, rR];
         break;
       case 'Sub': if (isFloat) { ctx.setRegType(dst, T.Float); ins = ['SubFloat', dst, rL, rR]; } else ins = ['SubInt', dst, rL, rR]; break;
       case 'Mul': if (isFloat) { ctx.setRegType(dst, T.Float); ins = ['MulFloat', dst, rL, rR]; } else ins = ['MulInt', dst, rL, rR]; break;
@@ -2047,13 +2101,7 @@ export class Compiler {
         break;
       case 'Not': ins = ['Not', dst, r]; break;
       case 'Pos': {
-        // GLB-019 B: a copy only when the operand is known to be a number.
-        const ty = ctx.getRegType(r);
-        if (ty === T.Int || ty === T.Float) {
-          ctx.emit(['CopyReg', dst, r]);
-          ctx.setRegType(dst, ty);
-          return dst;
-        }
+        // Asked when it runs (GLB-019 B).
         ins = ['Pos', dst, r];
         break;
       }
@@ -2078,6 +2126,15 @@ export class Compiler {
     return dst;
   }
 
+  /**
+   * The function `name(…)` calls, when the call can be bound here; a name of the
+   * running function hides it and is called through its value (GLB-192).
+   */
+  calledByName(name, ctx) {
+    if (ctx.regOf(name) !== undefined) return undefined;
+    return this.functionIndex.has(name) ? this.functionIndex.get(name) : this.moduleScope.get(name);
+  }
+
   compileCall(call, ctx) {
     const callee = unwrapGroup(call.callable);
     // Builtins first (std/math, std/random, i18n re-exports).
@@ -2097,7 +2154,7 @@ export class Compiler {
 
     let funcIdx;
     if (callee.k === 'Identifier') {
-      funcIdx = this.functionIndex.has(callee.name) ? this.functionIndex.get(callee.name) : this.moduleScope.get(callee.name);
+      funcIdx = this.calledByName(callee.name, ctx);
     } else if (callee.k === 'MemberAccess' && !Compiler.localHidesAlias(callee, ctx)) {
       const obj = unwrapGroup(callee.object);
       if (obj.k === 'Identifier') funcIdx = this.functionIndex.get(`${obj.name}::${callee.field}`);
@@ -2352,23 +2409,28 @@ export class Compiler {
       if (c.pattern.k === 'Wildcard') {
         hasWildcard = true;
         // ZYVM-009: the value first, then the arm's block.
+        const scope = ctx.saveScope();
         if (c.value) { const r = this.compileExpr(c.value, ctx); ctx.emit(['CopyReg', dst, r]); }
         if (c.block) this.compileBlock(c.block, ctx);
+        ctx.leaveScope(scope);
         endPatches.push(ctx.emitJumpPlaceholder());
         break;
       }
       const [skipPatches, toBodyPatches] = this.emitPatternTest(c.pattern, rSub, ctx);
       const bodyLabel = ctx.currentLabel();
       for (const p of toBodyPatches) ctx.patchJump(p, bodyLabel);
+      const scope = ctx.saveScope();
       // `##Kind(m) =>`: the message goes into `m` as `m = …` would.
       if (c.pattern.k === 'ErrorKind' && c.pattern._[1] != null) {
         const rMsg = ctx.allocTemp();
         ctx.emit(['ErrorMessage', rMsg, rSub]);
         ctx.setRegType(rMsg, T.String);
         this.storeToName(c.pattern._[1], rMsg, ctx);
+        ctx.wrote(c.pattern._[1]);
       }
       if (c.value) { const r = this.compileExpr(c.value, ctx); ctx.emit(['CopyReg', dst, r]); }
       if (c.block) this.compileBlock(c.block, ctx);
+      ctx.leaveScope(scope);
       endPatches.push(ctx.emitJumpPlaceholder());
       const next = ctx.currentLabel();
       for (const p of skipPatches) ctx.patchJump(p, next);
@@ -2683,7 +2745,8 @@ export class Compiler {
   /** An `Ident` pattern: a value compared (containment for an array), never a binding. */
   compileIdentPatternTest(name, rSub, ctx) {
     let rVar = ctx.regOf(name);
-    if (rVar === undefined) {
+    if (rVar !== undefined) this.checkBorn(name, ctx);
+    else {
       const mc = this.globalConsts.get(name);
       if (mc) rVar = this.emitModuleConst(mc, ctx);
       else if (this.globalVarMap.has(name)) {
@@ -2883,7 +2946,8 @@ export class Compiler {
     if (cs.start) { const r = this.compileExpr(cs.start, ctx); ctx.emit(['CopyReg', rLo, r]); }
     else ctx.emit(['LoadInt', rLo, 1]);
     if (cs.end) { const r = this.compileExpr(cs.end, ctx); ctx.emit(['CopyReg', rHi, r]); }
-    else ctx.emit([ctx.getRegType(rColl) === T.String ? 'StrLen' : 'ArrayLen', rHi, rColl]);
+    // To the end, which the slice itself knows (`num::OPEN_END`).
+    else ctx.emit(['LoadInt', rHi, OPEN_END]);
     const tyColl = ctx.getRegType(rColl);
     const dst = ctx.dstOver(rColl, mark);
     if (tyColl === T.String) {
@@ -2938,7 +3002,7 @@ export class Compiler {
     if (cr.start) { const r = this.compileExpr(cr.start, ctx); ctx.emit(['CopyReg', rLo, r]); }
     else ctx.emit(['LoadInt', rLo, 1]);
     if (cr.end) { const r = this.compileExpr(cr.end, ctx); ctx.emit(['CopyReg', rHi, r]); }
-    else ctx.emit(['ArrayLen', rHi, rColl]);
+    else ctx.emit(['LoadInt', rHi, OPEN_END]);
     return rLo;
   }
 
@@ -3091,6 +3155,7 @@ export class Compiler {
         const r = ctx.regOf(name);
         if (r !== undefined) {
           if (this.destroyedLocally(name, ctx)) ctx.emit(['CheckAlive', r, this.internString(name)]);
+          this.checkBorn(name, ctx);
           parts.push({ Reg: r });
         } else if (this.globalConsts.has(name)) {
           parts.push({ Reg: this.emitModuleConst(this.globalConsts.get(name), ctx) });
@@ -3134,13 +3199,14 @@ export class Compiler {
     ctx.emit(['IterOver', rColl, rSrc]);
     const rLen = ctx.allocTemp();
     const rIdx = ctx.allocTemp();
+    const turned = !ctx.inScope(iterVar);
     const [rItem, itemSlot] = this.bindingTarget(iterVar, ctx);
     const rCmp = ctx.allocTemp();
     ctx.emit(['ArrayLen', rLen, rColl]);
     ctx.emit(['LoadInt', rIdx, 1]);
     const rCursor = ctx.allocTemp();
     ctx.emit(['LoadInt', rCursor, 0]);
-    const preLoopHot = new Set(ctx.hotVars);
+    const scope = this.enterLoop(lp.body, ctx);
     ctx.emit(['CmpGt', rCmp, rIdx, rLen]);
     const exitPatch = ctx.emit(['JumpIf', rCmp, 0]);
     const bodyLabel = ctx.currentLabel();
@@ -3157,7 +3223,8 @@ export class Compiler {
     for (const p of l.breakPatches) ctx.patchJump(p, loopEnd);
     for (const p of l.continuePatches) ctx.patchJump(p, incLabel);
     ctx.emit(['LoadUnit', rColl]);
-    ctx.resetPostfixHotAfterLoop(preLoopHot);
+    ctx.leaveLoop(scope);
+    if (turned) ctx.dead.add(iterVar);
   }
 
   // ── Try / Catch / Finally (GLB-010) ────────────────────────────────────────
@@ -3181,10 +3248,14 @@ export class Compiler {
         }
         if (t.finally) {
           ctx.tryStack = saved.slice(0, k).map(x => x.clone());
-          ctx.tryStack.push(new TryCtx(TryRegion.Finally, t.save, t.guard, t.finally));
+          ctx.tryStack.push(new TryCtx(TryRegion.Finally, t.save, t.guard, t.finally, t.outerErr));
           const copy = { at: k, ends: [] };
           ctx.exitCopies.push(copy);
-          try { this.compileBlock(t.finally, ctx); } finally { ctx.exitCopies.pop(); }
+          const inView = ctx.registerMap.get('_err');
+          const see = r => { if (r === undefined) ctx.registerMap.delete('_err'); else ctx.registerMap.set('_err', r); };
+          see(t.outerErr);
+          try { this.compileFinallyBlock(t.finally, ctx); } finally { ctx.exitCopies.pop(); }
+          see(inView);
           for (const pos of copy.ends) ctx.patchJump(pos, ctx.currentLabel());
         }
       }
@@ -3196,13 +3267,17 @@ export class Compiler {
   compileTry(ts, ctx) {
     const hasFinally = !!ts.finally_clause;
     const fin = ts.finally_clause ? ts.finally_clause.block : null;
+    // `_err` is born as `m = …` is (MEM-7, GLB-196): the one in view is written.
+    const outerErr = ctx.registerMap.get('_err');
     const save = ctx.allocTemp();
     const rErr = ctx.allocTemp();
     const guard = hasFinally && ts.catch_clauses.length ? ctx.allocTemp() : null;
 
     const tryBeginPos = ctx.emit(['TryBegin', 0, save]);
-    ctx.tryStack.push(new TryCtx(TryRegion.Body, save, guard, fin));
+    ctx.tryStack.push(new TryCtx(TryRegion.Body, save, guard, fin, outerErr));
+    const scope = ctx.saveScope();
     try { this.compileBlock(ts.try_block, ctx); } finally { ctx.tryStack.pop(); }
+    ctx.leaveScope(scope);
     ctx.emit(['TryEnd', save]);
     const toFinally = [ctx.emitJumpPlaceholder()];
 
@@ -3210,7 +3285,7 @@ export class Compiler {
     ctx.patchTryBegin(tryBeginPos, handler);
     ctx.emit(['TryLand', save, rErr]);
     ctx.letGoOfFailed(tryBeginPos);
-    ctx.registerMap.set('_err', rErr);
+    if (outerErr === undefined) ctx.registerMap.set('_err', rErr);
 
     const guardBegins = [];
     const typedOf = c => c.error_type && c.error_type.name !== '_';
@@ -3228,14 +3303,18 @@ export class Compiler {
         skip = ctx.emitJumpIfNotPlaceholder(rEq);
       }
       ctx.emit(['TryHandled', save]);
+      if (outerErr !== undefined) ctx.emit(['CopyReg', outerErr, rErr]);
       if (guard !== null) guardBegins.push(ctx.emit(['TryBegin', 0, guard]));
-      ctx.tryStack.push(new TryCtx(TryRegion.Catch, save, guard, fin));
+      ctx.tryStack.push(new TryCtx(TryRegion.Catch, save, guard, fin, outerErr));
+      const scope = ctx.saveScope();
       try { this.compileBlock(clause.block, ctx); } finally { ctx.tryStack.pop(); }
+      ctx.leaveScope(scope);
       if (guard !== null) ctx.emit(['TryEnd', guard]);
       toFinally.push(ctx.emitJumpPlaceholder());
       if (skip === null) break;   // a clause with no type catches everything
       ctx.patchJump(skip, ctx.currentLabel());
     }
+    if (outerErr === undefined) ctx.registerMap.delete('_err');
     toFinally.push(ctx.emitJumpPlaceholder());
 
     if (guard !== null) {
@@ -3251,8 +3330,8 @@ export class Compiler {
       // A `:>` that fails must not hide the error already leaving (D-07).
       const cleanup = ctx.allocTemp();
       const begin = ctx.emit(['TryBegin', 0, cleanup]);
-      ctx.tryStack.push(new TryCtx(TryRegion.Finally, save, guard, fin, cleanup));
-      try { this.compileBlock(fin, ctx); } finally { ctx.tryStack.pop(); }
+      ctx.tryStack.push(new TryCtx(TryRegion.Finally, save, guard, fin, outerErr, cleanup));
+      try { this.compileFinallyBlock(fin, ctx); } finally { ctx.tryStack.pop(); }
       ctx.emit(['TryEnd', cleanup]);
       const done = ctx.emitJumpPlaceholder();
       ctx.patchTryBegin(begin, ctx.currentLabel());
@@ -3303,24 +3382,74 @@ export class Compiler {
   }
 }
 
-// ── Hot-definition neutral element ───────────────────────────────────────────
+// ── Hot definitions ──────────────────────────────────────────────────────────
 
-/** The HotInit for a hot variable, from the shape of its right-hand side. */
-function hotNeutralInstr(value, varName, dst) {
+/** `Assignment::neutral`: what the name holds before its first use. */
+function hotNeutral(a) {
+  const own = e => { const id = unwrapGroup(e); return id.k === 'Identifier' && id.name === a.name; };
+  const value = unwrapGroup(a.value);
   if (value.k === 'CollectionAppend') {
-    const id = unwrapGroup(value.collection);
-    if (id.k === 'Identifier' && id.name === varName) return ['HotInit', dst, 'Array'];
+    // `x$+ a$+ b` appends to `x` twice.
+    let receiver = unwrapGroup(value.collection);
+    while (receiver.k === 'CollectionAppend') receiver = unwrapGroup(receiver.collection);
+    return own(receiver) ? 'Array' : 'Int';
   }
+  if (value.k === 'ConcatBuild' && own(value.base)) return 'String';
   if (value.k === 'Binary') {
-    if (value.op === 'Concat') return ['HotInit', dst, 'String'];
-    const id = unwrapGroup(value.left);
-    if (id.k === 'Identifier' && id.name === varName && (value.op === 'Mul' || value.op === 'Div' || value.op === 'IntDiv')) return ['HotInit', dst, 'IntOne'];
+    if (value.op === 'Concat') return 'String';
+    if ((value.op === 'Mul' || value.op === 'Div' || value.op === 'IntDiv') && own(value.left)) return 'IntOne';
   }
-  if (value.k === 'ConcatBuild') {
-    const id = unwrapGroup(value.base);
-    if (id.k === 'Identifier' && id.name === varName) return ['HotInit', dst, 'String'];
+  return 'Int';
+}
+
+/** `HotNames::of_loop`: the names a loop's body gives birth to with `°`, in its own scope and above it. */
+function hotNamesOf(body) {
+  const here = new Set(), above = new Set();
+  const read = block => {
+    for (const s of block?.statements ?? []) {
+      switch (s.k) {
+        case 'Assignment': if (s.anchor) (s.anchor === 'Loop' ? here : above).add(s.name); break;
+        case 'Loop': for (const name of hotNamesOf(s.body).above) here.add(name); break;
+        case 'If':
+          read(s.then_block);
+          for (const b of s.else_if_branches) read(b.block);
+          read(s.else_block);
+          break;
+        case 'Try':
+          read(s.try_block);
+          for (const c of s.catch_clauses) read(c.block);
+          read(s.finally_clause?.block);
+          break;
+        case 'Match': for (const c of s.cases) read(c.block); break;
+        case 'TuiBlock': read(s.body); break;
+      }
+    }
+  };
+  read(body);
+  return { here, above };
+}
+
+/** Whether evaluating `value` begins by reading the variable `name`. */
+function startsFrom(value, name) {
+  const e = unwrapGroup(value);
+  switch (e.k) {
+    case 'Identifier': return e.name === name;
+    case 'Binary': return startsFrom(e.left, name);
+    case 'ConcatBuild': return startsFrom(e.base, name);
+    case 'CollectionAppend': case 'CollectionInsert': case 'CollectionRemoveValue': case 'CollectionRemoveAll':
+    case 'CollectionRemoveAt': case 'CollectionRemoveRange': return startsFrom(e.collection, name);
+    case 'CollectionUpdate': return startsFrom(e.target, name);
+    case 'Index': case 'DeepIndex': return startsFrom(e.array, name);
+    case 'MemberAccess': return !e.is_module_access && startsFrom(e.object, name);
   }
-  return ['HotInit', dst, 'Int'];
+  return false;
+}
+
+/** Names in the order of their UTF-8 bytes, which is Rust's order of a String. */
+function byBytes(a, b) {
+  const x = [...a], y = [...b];
+  for (let i = 0; i < x.length && i < y.length; i++) if (x[i] !== y[i]) return x[i].codePointAt(0) - y[i].codePointAt(0);
+  return x.length - y.length;
 }
 
 // ── Free variables for closure capture ───────────────────────────────────────
@@ -3595,7 +3724,7 @@ const REG_SLOTS = (() => {
   const t = {};
   const set = (names, slots) => { for (const n of names.split(' ')) t[n] = slots; };
   set('LoadInt LoadFloat LoadBool LoadStr LoadChar LoadUnit MakeFunc MakeLambda NewArray LoadErrorKind LoadGlobal'
-    + ' Sleep QueryTerminalSize ReadKey ShowCursor LoadCliArgs HotInit BashExec BuildStr Execute Return Print JumpIf JumpIfNot'
+    + ' Sleep QueryTerminalSize ReadKey ShowCursor LoadCliArgs HotCheck BashExec BuildStr Execute Return Print JumpIf JumpIfNot'
     + ' JumpIfNotCond MatchInt MatchRange MatchCharRange MatchStr MatchBool DestructureCheck LoopStepCheck'
     + ' CallableCheck CallableCheckNamed NavRangeCheck OutputSlotCheck DestroyLocal CheckAlive Revive AssertMutable'
     + ' RequireDict RequireBool TryEnd TryHandled TryRethrow', [1]);
@@ -3611,7 +3740,7 @@ const REG_SLOTS = (() => {
     + ' RoundFloatDyn TruncFloatDyn TryCause', [1, 2, 3]);
   set('RangeStep StrSplitMap StrSplitFilter StrInsert StrRemove StrReplace', [1, 2, 3, 4]);
   set('StrSplitReduce StrReplaceN', [1, 2, 3, 4, 5]);
-  set('IterStep ReadKeyMods', [1, 2]);
+  set('IterStep ReadKeyMods HotInit', [1, 2]);
   set('HofNext', [2, 3, 4, 5, 6, 7]);
   set('FmtThousandsDyn FmtScientificDyn', [1, 2, 4]);
   set('MakeError', [1, 3]);

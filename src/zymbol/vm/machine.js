@@ -31,6 +31,7 @@ import {
 } from '../int64.js';
 import { roundHalfAway, roundWritten, truncWritten, fmtThousands, fmtScientific } from './format.js';
 import { makeStdlib, BRIDGED } from './stdlib.js';
+import { OPEN_END } from './compiler.js';
 import { caretOf, CARET_RANGE, CARET_SHAPE, CARET_OUTSIDE } from '../screen.js';
 
 const NONE = 4294967295;               // u32::MAX: no handler armed
@@ -315,12 +316,14 @@ function precisionFrom(v) {
   }
   throw typeMsg(`decimal count must be a whole number, got ${typeLabel(v)}`);
 }
-/** `vm_number_from`. */
-function numberFrom(v) {
+/** `number_to_cut`: the number `#.N` and `#!N` work on. */
+function numberToCut(v, round) {
   if (isInt(v)) return Number(v);
   if (isFloat(v)) return v.v;
-  const f = parseF64(asciiDigits(display(v).trim()));
-  if (f === null) throw typeError('number', typeName(v));
+  if (typeof v !== 'string')
+    throw typeMsg(`${round ? 'round' : 'truncate'} expressions only work with numbers or numeric strings, got ${typeLabel(v)}`);
+  const f = parseF64(asciiDigits(v.trim()));
+  if (f === null) throw parseMsg(`cannot convert string '${v}' to number for ${round ? 'rounding' : 'truncation'}`);
   return f;
 }
 
@@ -528,6 +531,7 @@ function fromCps(cps) {
 // ── Ranges: slice_span, range_bounds, count_span ────────────────────────────
 
 function rangeBounds(lo, hi, len, slice) {
+  if (hi === OPEN_END) hi = len;
   const loN = lo === 0 ? 0 : offsetOf(lo, len);
   const hiN = hi < 0 ? offsetOf(hi, len) + 1 : Number(hi);
   if (loN < 0 || hiN < 0 || loN > len || hiN > len)
@@ -540,6 +544,7 @@ function rangeBounds(lo, hi, len, slice) {
 }
 /** Up: 0-based half-open [a, b). Down: 1-based positions a down to b. */
 function sliceSpan(lo, hi, len) {
+  if (hi === OPEN_END) hi = len;
   const loPos = lo === 0 ? 1 : offsetOf(lo, len) + 1;
   const hiPos = hi < 0 ? offsetOf(hi, len) + 1 : Number(hi);
   if (loPos > hiPos && hiPos >= 1 && loPos <= len) return { up: false, a: loPos, b: hiPos };
@@ -554,6 +559,15 @@ function countSpan(lo, n, len) {
     throw indexMsg(`slice indices out of bounds: [${lo}:${n}] for collection of length ${len}`);
   return [start, end];
 }
+/** Refuses what `$[…]` (or `$-[a..b]`) cannot be asked of, before its bounds are looked at. */
+function needRun(v, form, refusal) {
+  const t = tagOf(v);
+  if (t === T_ARRAY || t === T_TUPLE || t === T_STR) return;
+  if (t === T_DICT) throw typeMsg(dictNotPositional(form, firstKey(v)));
+  throw typeMsg(refusal(typeLabel(v)));
+}
+const unsliceable = L => `cannot slice ${L} - only arrays, tuples, named tuples, and strings support slice`;
+const noRunToRemove = L => `$-[..] requires an array, tuple, or string, got ${L}`;
 function strSlice(s, lo, hi) {
   const e = textInfo(s);
   const sp = sliceSpan(lo, hi, e.n);
@@ -1389,7 +1403,7 @@ export class Machine {
           case 61: put(R, base + ins.a, isInt(R[base + ins.b])); break; // IsInt
           case 62: { // AsLoopCond
             const x = R[base + ins.b];
-            if (typeof x !== 'boolean') throw generic(`loop expects a count or a condition, got ${typeWord(x)}`);
+            if (typeof x !== 'boolean') throw typeMsg(`loop expects a count or a condition, got ${typeWord(x)}`);
             put(R, base + ins.a, x); break;
           }
 
@@ -1562,8 +1576,9 @@ export class Machine {
             switch (tagOf(coll)) {
               case T_ARRAY: case T_TUPLE: r = coll.items.some(v => equals(v, elem)); break;
               case T_STR:
-                r = tagOf(elem) === T_CHAR ? coll.includes(String.fromCodePoint(elem.cp))
-                  : typeof elem === 'string' ? coll.includes(elem) : false;
+                if (tagOf(elem) === T_CHAR) r = coll.includes(String.fromCodePoint(elem.cp));
+                else if (typeof elem === 'string') r = coll.includes(elem);
+                else throw typeMsg(`string contains only supports char or string search, got ${typeLabel(elem)}`);
                 break;
               case T_DICT:
                 if (typeof elem !== 'string') throw typeMsg(`a dictionary is asked about a key, so \`$?\` needs a String, got ${typeLabel(elem)}`);
@@ -1700,6 +1715,7 @@ export class Machine {
             put(R, base + ins.a, r); break;
           }
           case 43: { // StrSlice
+            needRun(R[base + ins.b], 'd$[a..b]', unsliceable);
             const lo = intFor(R, base + ins.c, 'slice start'), hi = intFor(R, base + ins.c + 1, 'slice end');
             const s = R[base + ins.b];
             if (typeof s !== 'string') throw typeMsg(`cannot slice ${typeLabel(s)} - only arrays, tuples, named tuples, and strings support slice`);
@@ -1734,13 +1750,13 @@ export class Machine {
               release(v);
               break;
             }
-            const idx = intFor(R, base + ins.b, 'remove index');
             const t = tagOf(coll);
             let len;
             if (t === T_ARRAY || t === T_TUPLE) len = coll.items.length;
             else if (t === T_STR) len = textLen(coll);
             else if (t === T_DICT) throw typeMsg(dictNotPositional('d$-[n]', firstKey(coll)));
             else throw typeMsg(`cannot remove from ${typeLabel(coll)} - only arrays, tuples, and strings support $-[i]`);
+            const idx = intFor(R, base + ins.b, 'remove index');
             if (idx === 0) throw indexZero();
             const i = offsetOf(idx, len);
             if (i < 0 || i >= len)
@@ -1787,7 +1803,9 @@ export class Machine {
             const coll = t === T_ARRAY || t === T_TUPLE;
             const len = coll ? src.items.length : 0;
             const lo = Math.min(ins.d - 1, len);
-            const v = trailing > 0 && len > lo + trailing && coll ? retain(src.items[len - k] ?? UNIT) : UNIT;
+            // `k` 0 counts from the front: the `from`-th item, or Unit.
+            const v = k === 0 ? (coll ? retain(src.items[ins.d - 1] ?? UNIT) : UNIT)
+              : trailing > 0 && len > lo + trailing && coll ? retain(src.items[len - k] ?? UNIT) : UNIT;
             put(R, base + ins.a, v); break;
           }
           case 154: { // DestroyGlobal
@@ -1904,7 +1922,7 @@ export class Machine {
             if (pl !== null && pl.length > 0 && pl[pl.length - 1].tag === ins.a) pl.pop();
             break;
           }
-          case 173: { // TryCause — a failed `:>` gives way to the error it was carrying (D-07)
+          case 174: { // TryCause — a failed `:>` gives way to the error it was carrying (D-07)
             const pl = frame.pending;
             if (pl !== null && pl.length > 1 && pl[pl.length - 1].tag === ins.a) {
               const first = pl[pl.length - 2].tag;
@@ -1979,25 +1997,31 @@ export class Machine {
             break;
           }
           case 163: { // HotInit
-            if (R[base + ins.a] === UNIT) {
-              const n = ins.b;
+            if (R[base + ins.b] === UNIT) {
+              put(R, base + ins.b, true);
+              const n = ins.c;
               put(R, base + ins.a, n === 'Int' ? 0 : n === 'IntOne' ? 1 : n === 'Array' ? new ZArray([]) : '');
             }
             break;
           }
-          case 164: put(R, base + ins.a, new ZArray(this.cliArgs.slice())); break; // LoadCliArgs
-          case 165: case 166: case 167: case 168: { // DeepSet DeepSetInPlace SetOne SetOneInPlace
+          case 164: // HotCheck
+            if (R[base + ins.a] === UNIT) {
+              throw generic(`'${strings[ins.b]}' is undefined — did you mean '${strings[ins.b]}°' (hot definition)?`);
+            }
+            break;
+          case 165: put(R, base + ins.a, new ZArray(this.cliArgs.slice())); break; // LoadCliArgs
+          case 166: case 167: case 168: case 169: { // DeepSet DeepSetInPlace SetOne SetOneInPlace
             const dst = base + ins.a;
             const val = retain(R[base + ins.c]);
             // In Rust's order: the path is read before the tuple is refused.
             let path;
-            if (ins.op === 167 || ins.op === 168) path = [R[base + ins.b]];
+            if (ins.op === 168 || ins.op === 169) path = [R[base + ins.b]];
             else {
               const pv = R[base + ins.b];
               if (tagOf(pv) !== T_ARRAY) { release(val); throw typeError('Array', typeName(pv)); }
               path = pv.items;
             }
-            if ((ins.op === 166 || ins.op === 168) && tagOf(R[dst]) === T_TUPLE) {
+            if ((ins.op === 167 || ins.op === 169) && tagOf(R[dst]) === T_TUPLE) {
               release(val);
               throw generic(tupleImmutableMsg(strings[ins.d]));
             }
@@ -2006,10 +2030,10 @@ export class Machine {
             this.detachedAt = null;
             break;
           }
-          case 170: // AssertMutable
+          case 171: // AssertMutable
             if (tagOf(R[base + ins.a]) === T_TUPLE) throw generic(tupleImmutableMsg(strings[ins.b]));
             break;
-          case 174: { // DetachAt
+          case 175: { // DetachAt
             const v = R[base + ins.c], t = tagOf(v);
             if (t !== T_ARRAY && t !== T_TUPLE && t !== T_DICT) break;   // a text has no owners to count
             const pv = R[base + ins.b];
@@ -2021,12 +2045,12 @@ export class Machine {
             this.detachedAt = [place, base + ins.c];
             break;
           }
-          case 175: { // AssertAppend
+          case 176: { // AssertAppend
             const refusal = appendRefusal(R[base + ins.a], R[base + ins.b]);
             if (refusal !== null) throw typeMsg(refusal);
             break;
           }
-          case 176: // Halt
+          case 177: // Halt
             return DONE;
 
           // ── `$/` fused with what reads its parts ────────────────────────
@@ -2055,7 +2079,7 @@ export class Machine {
             if (k instanceof VmErr) throw k;
             put(R, base + ins.a, mkChar(typeof k === 'number' ? k : k.codePointAt(0))); break;
           }
-          case 171: { // ReadKeyMods — `<<| k, m` (D-14)
+          case 172: { // ReadKeyMods — `<<| k, m` (D-14)
             frame.ip = ip;
             this.flush();
             const k = this.term().readKey(ins.c);
@@ -2127,7 +2151,7 @@ export class Machine {
 
           // ── Work over a whole value, and the forms written now and then ──
           case 46: case 49: case 50: case 83: case 84: case 85: case 86: case 87: case 89: case 90: case 91:
-          case 113: case 125: case 139: case 140: case 141: case 142: case 143: case 144: case 169: case 172:
+          case 113: case 125: case 139: case 140: case 141: case 142: case 143: case 144: case 170: case 173:
             this.rare(ins, R, base); break;
 
           default:
@@ -2218,6 +2242,12 @@ export class Machine {
             if (pos >= 0) release(items.splice(pos, 1)[0]);
             put(R, base + ins.a, new ZArray(items)); break;
           }
+          case T_TUPLE: {
+            const items = cloneItems(coll.items);
+            const pos = items.findIndex(v => equals(v, val));
+            if (pos >= 0) release(items.splice(pos, 1)[0]);
+            put(R, base + ins.a, new ZTuple(items)); break;
+          }
           case T_STR: {
             let cps = codePoints(coll), out = null;
             if (tagOf(val) === T_CHAR) { const pos = cps.indexOf(val.cp); if (pos >= 0) { cps.splice(pos, 1); out = cps; } }
@@ -2300,10 +2330,11 @@ export class Machine {
         break;
       }
       case 86: case 87: { // ArrayRemoveRange ArrayRemoveCount
+        needRun(R[base + ins.a], 'd$-[a..b]', noRunToRemove);
         const lo = intFor(R, base + ins.b, '$-[..] start');
-        const hiOrN = intFor(R, base + ins.b + 1, ins.op === 86 ? '$-[..] end' : '$-[..] count');
         if (lo <= 0) throw indexMsg(`$-[start..] start must be positive (1-based), got ${lo}`);
-        if (ins.op === 86 && hiOrN <= 0) throw indexMsg(`$-[..end] end must be positive (1-based), got ${hiOrN}`);
+        const hiOrN = intFor(R, base + ins.b + 1, ins.op === 86 ? '$-[..] end' : '$-[..] count');
+        if (ins.op === 86 && hiOrN <= 0 && hiOrN !== OPEN_END) throw indexMsg(`$-[..end] end must be positive (1-based), got ${hiOrN}`);
         if (ins.op === 87 && hiOrN < 0) throw indexMsg(`$-[..] count must be non-negative, got ${hiOrN}`);
         const coll = R[base + ins.a], t = tagOf(coll);
         const len = t === T_ARRAY || t === T_TUPLE ? coll.items.length : t === T_STR ? textLen(coll) : null;
@@ -2328,6 +2359,7 @@ export class Machine {
         break;
       }
       case 89: { // ArraySlice
+        needRun(R[base + ins.b], 'd$[a..b]', unsliceable);
         const lo = intFor(R, base + ins.c, 'slice start'), hi = intFor(R, base + ins.c + 1, 'slice end');
         const coll = R[base + ins.b];
         let r;
@@ -2346,6 +2378,7 @@ export class Machine {
         put(R, base + ins.a, r); break;
       }
       case 90: case 91: { // ArraySliceCount StrSliceCount
+        needRun(R[base + ins.b], 'd$[a..b]', unsliceable);
         const lo = intFor(R, base + ins.c, 'slice start'), n = intFor(R, base + ins.c + 1, 'slice count');
         const coll = R[base + ins.b], t = tagOf(coll);
         let r;
@@ -2383,20 +2416,13 @@ export class Machine {
         put(R, base + ins.a, r); break;
       }
       case 139: case 144: { // RoundFloat TruncFloat
-        const v = R[base + ins.b], round = ins.op === 139;
-        let f;
-        if (isInt(v)) f = Number(v);
-        else if (isFloat(v)) f = v.v;
-        else if (typeof v === 'string') {
-          f = parseF64(asciiDigits(v.trim()));
-          if (f === null) throw parseMsg(`cannot convert string '${v}' to number for ${round ? 'rounding' : 'truncation'}`);
-        } else throw typeMsg(`${round ? 'round' : 'truncate'} expressions only work with numbers or numeric strings, got ${typeLabel(v)}`);
+        const round = ins.op === 139, f = numberToCut(R[base + ins.b], round);
         put(R, base + ins.a, new ZFloat((round ? roundWritten : truncWritten)(f, ins.c))); break;
       }
       case 140: case 141: case 142: case 143: { // FmtThousandsDyn FmtScientificDyn RoundFloatDyn TruncFloatDyn
         const n = precisionFrom(R[base + (ins.op <= 141 ? ins.d : ins.c)]);
         const src = R[base + ins.b];
-        const f = ins.op <= 141 ? writtenFrom(src) : numberFrom(src);
+        const f = ins.op <= 141 ? writtenFrom(src) : numberToCut(src, ins.op === 142);
         if (f === null) throw typeMsg(`format expressions only work with numbers, got ${typeLabel(src)}`);
         let r;
         if (ins.op === 140) r = mapNumeralNumber(fmtThousands(f, ins.c, n), this.mode);
@@ -2404,7 +2430,7 @@ export class Machine {
         else r = new ZFloat((ins.op === 142 ? roundWritten : truncWritten)(f, n));
         put(R, base + ins.a, r); break;
       }
-      case 169: { // IterNextPair — `IterNext`, but for a dictionary
+      case 170: { // IterNextPair — `IterNext`, but for a dictionary
         const x = R[base + ins.b], at = R[base + ins.c];
         let v;
         if (typeof x === 'string') {
@@ -2424,7 +2450,7 @@ export class Machine {
         }
         put(R, base + ins.a, v); break;
       }
-      case 172: { // ShowCursor — `>>~ (row, col)` with nothing to print (D-16)
+      case 173: { // ShowCursor — `>>~ (row, col)` with nothing to print (D-16)
         const v = R[base + ins.a];
         let place;
         if (tagOf(v) === T_TUPLE && v.items.length === 2) {
@@ -2822,7 +2848,7 @@ export const IMPLEMENTED = new Set([
   'MatchInt', 'MatchRange', 'MatchCharRange', 'MatchStr', 'MatchBool',
   'TryBegin', 'TryEnd', 'TryLand', 'LoadErrorKind', 'TryHandled', 'TryRethrow', 'TryCause', 'IsError', 'MakeError',
   'ErrorKindIs', 'ErrorMessage', 'RaiseError', 'SetupOutputWriteback', 'DetachGlobal', 'LoadGlobal',
-  'StoreGlobal', 'ReadLine', 'HotInit', 'LoadCliArgs', 'DeepSet', 'DeepSetInPlace', 'SetOne', 'SetOneInPlace',
+  'StoreGlobal', 'ReadLine', 'HotInit', 'HotCheck', 'LoadCliArgs', 'DeepSet', 'DeepSetInPlace', 'SetOne', 'SetOneInPlace',
   'IterNextPair', 'AssertMutable', 'ReadKeyMods', 'DetachAt', 'AssertAppend', 'Halt',
   'StrContains', 'StrSlice', 'StrFindPos', 'StrInsert', 'StrRemove', 'StrReplace', 'StrReplaceN',
   'ArrayRemove', 'ArrayRemoveValue', 'ArrayRemoveAll', 'ArrayInsert', 'ArrayRemoveRange', 'ArrayRemoveCount',

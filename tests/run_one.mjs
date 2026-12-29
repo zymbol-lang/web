@@ -242,7 +242,7 @@ const ansiTui = {
       if (bg != null) codes.push(40 + Number(bg));
       if (codes.length) style = `\x1b[${codes.join(';')}m`;
     }
-    out += `\x1b[${row};${col}H${style}${text}${style ? '\x1b[0m' : ''}`;
+    out += `${row === null ? '' : `\x1b[${row};${col}H`}${style}${text}${style ? '\x1b[0m' : ''}`;
   },
   print(text) { out += text; },
   // The same fallback the engine uses when there is no terminal at all, so `>>?`

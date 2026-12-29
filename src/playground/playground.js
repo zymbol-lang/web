@@ -919,8 +919,12 @@ class BrowserTUI {
   }
 
   // Positioned output (>>~) — draws at absolute position and updates streaming cursor
+  // With no row and no column — `>>~ (,,, 196) > "red"` — it goes on from the cursor, as a
+  // terminal does; it was drawn at row `null`, which is nowhere, and so was the next `>>`.
   printAt(row, col, text, bks, fg, bg) {
     if (!this.ctx) return;
+    row ??= this.printRow;
+    col ??= this.printCol;
     for (const { text: ch, width } of cellsOf(String(text))) {
       if (width === 0) continue;
       this._drawChar(row, col, ch, width, bks, fg, bg);

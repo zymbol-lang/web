@@ -432,19 +432,18 @@ function numeralBool(b, base)  { return '#' + numeralInt(b ? 1 : 0, base); }
 // Twelve places asked this with `keys?.some(k => k)`, which reads "has at least
 // one key" and therefore called the empty dictionary a tuple. One rule, one
 // place.
-function isDict(v) { return v?.type === 'tuple' && v.keys != null; }
+function isDict(v) { return v?.type === 'tuple' && (v.holes !== undefined || v.keys != null); }
 
 // Where a key sits in a dictionary, by hash (GLB-132): `keys.indexOf` walked
 // the keys, so adding n of them cost n². The index is kept per keys ARRAY,
 // which is never changed in place — except by `dictPut` and `dictDrop` on a
 // dictionary its variable owns (ZYJS-014's mark), and they keep the index with
-// it. A key is at `at.get(k) - base`: taking keys from the front moves `base`
-// and not the rest of them (ZYJS-084).
+// it.
 const DICT_INDEX = new WeakMap();
 function dictIndex(keys) {
   let ix = DICT_INDEX.get(keys);
   if (!ix) {
-    ix = { at: new Map(), base: 0 };
+    ix = { at: new Map() };
     keys.forEach((k, i) => { if (!ix.at.has(k)) ix.at.set(k, i); });
     DICT_INDEX.set(keys, ix);
   }
@@ -452,26 +451,66 @@ function dictIndex(keys) {
 }
 function keyIndex(dict, k) {
   const ix = dictIndex(dict.keys), i = ix.at.get(k);
-  return i === undefined ? -1 : i - ix.base;
+  return i === undefined ? -1 : i;
 }
-// Add a key at the end of a dictionary this edit owns, in place.
+/** The value under `k`, or undefined. */
+function dictGet(dict, k) {
+  const { keys, v } = dict.holes ?? dict, ix = dictIndex(keys), i = ix.at.get(k);
+  return i === undefined ? undefined : v[i];
+}
+/** How many keys it has. */
+function dictSize(dict) { return dict.holes ? dict.holes.keys.length - dict.holes.gone : dict.keys.length; }
+// Write under `k` in a dictionary this edit owns, in place; a new key goes last.
 function dictPut(dict, k, val) {
-  const ix = dictIndex(dict.keys);
-  dict.v.push(val);
-  dict.keys.push(k);
-  ix.at.set(k, dict.keys.length - 1 + ix.base);
+  const { keys, v } = dict.holes ?? dict, ix = dictIndex(keys), i = ix.at.get(k);
+  if (i !== undefined) { v[i] = val; return; }
+  v.push(val);
+  keys.push(k);
+  ix.at.set(k, keys.length - 1);
 }
-// Take away the key at `i`, in place: whichever side of it is shorter moves.
-function dictDrop(dict, i) {
-  const { keys, v } = dict, ix = dictIndex(keys);
-  ix.at.delete(keys[i]);
-  if (i < keys.length / 2) {
-    for (let j = 0; j < i; j++) ix.at.set(keys[j], j + 1 + ix.base);
-    ix.base++;
-  } else {
-    for (let j = i + 1; j < keys.length; j++) ix.at.set(keys[j], j - 1 + ix.base);
+
+// Keys taken out of a big dictionary leave holes (ZYJS-087): closing each one
+// moved every key after it, so emptying a dictionary cost the square of its
+// size. While it has any, its lists are in `holes` and only the functions here
+// read them. Whoever reads `v` or `keys` — every other place does, and none has
+// to know — closes them all first, once; and so does the drop that leaves more
+// holes than keys, which is what keeps both the time and the memory linear.
+const FEW_KEYS = 64;
+const HOLED = {
+  v:    { configurable: true, enumerable: true, get() { return closeHoles(this).v; },    set(x) { closeHoles(this).v = x; } },
+  keys: { configurable: true, enumerable: true, get() { return closeHoles(this).keys; }, set(x) { closeHoles(this).keys = x; } },
+};
+function closeHoles(dict) {
+  const { keys, v } = dict.holes;
+  const plain = value => ({ configurable: true, enumerable: true, writable: true, value });
+  // New lists: a loop over this dictionary may be walking the old ones.
+  Object.defineProperties(dict, {
+    v: plain(v.filter((_, i) => keys[i] !== null)),
+    keys: plain(keys.filter(k => k !== null)),
+  });
+  delete dict.holes;
+  return dict;
+}
+/** Take the key `k` away, in place. */
+function dictDrop(dict, k) {
+  const { keys, v } = dict.holes ?? dict, ix = dictIndex(keys), i = ix.at.get(k);
+  ix.at.delete(k);
+  if (!dict.holes) {
+    if (i === keys.length - 1) { keys.pop(); v.pop(); return; }
+    if (keys.length <= FEW_KEYS) {
+      for (let j = i + 1; j < keys.length; j++) ix.at.set(keys[j], j - 1);
+      keys.splice(i, 1); v.splice(i, 1);
+      return;
+    }
+    Object.defineProperties(dict, HOLED);
+    dict.holes = { keys, v, gone: 0, first: 0 };
   }
-  if (i === 0) { keys.shift(); v.shift(); } else { keys.splice(i, 1); v.splice(i, 1); }
+  const h = dict.holes;
+  keys[i] = null;
+  v[i] = null;
+  h.gone++;
+  while (h.first < keys.length && keys[h.first] === null) h.first++;
+  if (h.gone * 2 > keys.length) closeHoles(dict);
 }
 
 /** What `own` says of a value lent to a call: see `Env.get`. */
@@ -483,7 +522,7 @@ const toEdit = v => { if (v?.own === LENT) v.own = false; return v; };
 
 const OUTPUT_STOP_OPS = {
   EQ: '==', NEQ: '<>', LT: '<', GT: '>', LTE: '<=', GTE: '>=',
-  AND: '&&', OR: '||', PIPE: '|>',
+  AND: '&&', OR: '||',
 };
 
 // The guidance for a comparison written bare in an output argument. `>>` has a
@@ -787,6 +826,8 @@ export class Lexer {
           // ##. → CAST_FLOAT, ### → CAST_INT_ROUND, ##! → CAST_INT_TRUNC,
           // ##" → CAST_TEXT, ##' → CAST_CHAR (input typespecs), else ##xxx IDENT
           const c2 = this.ch(2);
+          // `##0` is `#` and then `#0`: a kind does not begin with a digit.
+          if (isIdentContinue(c2) && !isIdentStart(c2)) { this.consume(); tok('HASH', '#'); continue; }
           this.consume(); this.consume(); // consume ##
           if (c2 === '.') { this.consume(); tok('CAST_FLOAT',     '##.'); continue; }
           if (c2 === '#') { this.consume(); tok('CAST_INT_ROUND', '###'); continue; }
@@ -797,13 +838,19 @@ export class Lexer {
           // One token for both, because they are one reading: `_` is what is
           // not specified (GAP-ZYB-009). The lookahead keeps `##_algo` an
           // error kind, since a name may begin with an underscore.
-          if (c2 === '_' && !/[A-Za-z0-9_]/.test(this.ch(1))) {
+          if (c2 === '_' && !isIdentContinue(this.ch(1))) {
             this.consume(); tok('UNIT', '##_'); continue;
           }
           // The kind is a name like any other, in any script — `:! ##Κανόνας`
           // and `##Κανόνας("…")` work in both Rust engines. It was ASCII here.
           let name = '##';
-          while (isIdentContinue(this.ch()) && this.ch() !== '°') { name += this.ch(); this.consume(); }
+          // A `°` inside it is a letter of it, as in any name; before it or
+          // after it, a mark, and a marked name is no kind.
+          let run = 0;
+          while (isIdentContinue(this.ch(run))) run++;
+          if (this.ch() === '°' && isIdentStart(this.ch(1))) run = 0;
+          else if (run > 1 && this.ch(run - 1) === '°') run--;
+          for (; run > 0; run--) name += this.consume();
           // `##Kind(` written together builds an error value (GAP-GOL-003).
           // Decided here, where a blank is still visible.
           // A kind is a name, in NFC like every other (D-20).
@@ -850,59 +897,59 @@ export class Lexer {
             kind = 'eval'; advance = 2;
           } else if (c1 === '.') {
             const { d, i } = readDigits(2);
-            if (d.length > 0 && this.ch(i) === '|') { kind = 'round'; prec = parseInt(d); advance = i + 1; }
+            if (d.length > 0 && this.barAt(i)) { kind = 'round'; prec = parseInt(d); advance = i + 1; }
             else {
               const n = readName(2);
-              if (n.d.length > 0 && this.ch(n.i) === '|') { kind = 'round'; prec = n.d; dynPrec = true; advance = n.i + 1; }
+              if (n.d.length > 0 && this.barAt(n.i)) { kind = 'round'; prec = n.d; dynPrec = true; advance = n.i + 1; }
             }
           } else if (c1 === '!') {
             const { d, i } = readDigits(2);
-            if (d.length > 0 && this.ch(i) === '|') { kind = 'trunc'; prec = parseInt(d); advance = i + 1; }
+            if (d.length > 0 && this.barAt(i)) { kind = 'trunc'; prec = parseInt(d); advance = i + 1; }
             else {
               const n = readName(2);
-              if (n.d.length > 0 && this.ch(n.i) === '|') { kind = 'trunc'; prec = n.d; dynPrec = true; advance = n.i + 1; }
+              if (n.d.length > 0 && this.barAt(n.i)) { kind = 'trunc'; prec = n.d; dynPrec = true; advance = n.i + 1; }
             }
           } else if (c1 === ',') {
             const c2 = this.ch(2);
             if (c2 !== '|' && c2 !== '.' && c2 !== '!') {
               const prefix = '#,';
-              throw new ZyStaticError(`expected '|' after format operator '${prefix}'`, this.at(),
+              throw new ZyStaticError(`expected '|' after format operator '${prefix}'`, this.posAhead(2),
                 `format expression syntax: ${prefix}|expr| or ${prefix}.N|expr|`);
             }
-            if (c2 === '|') { kind = 'comma'; advance = 3; }
+            if (this.barAt(2)) { kind = 'comma'; advance = 3; }
             else if (c2 === '.') {
               const { d, i } = readDigits(3);
-              if (d.length > 0 && this.ch(i) === '|') { kind = 'comma_round'; prec = parseInt(d); advance = i + 1; }
+              if (d.length > 0 && this.barAt(i)) { kind = 'comma_round'; prec = parseInt(d); advance = i + 1; }
               else {
                 const n = readName(3);
-                if (n.d.length > 0 && this.ch(n.i) === '|') { kind = 'comma_round'; prec = n.d; dynPrec = true; advance = n.i + 1; }
+                if (n.d.length > 0 && this.barAt(n.i)) { kind = 'comma_round'; prec = n.d; dynPrec = true; advance = n.i + 1; }
               }
             }
             else if (c2 === '!') {
               const { d, i } = readDigits(3);
-              if (d.length > 0 && this.ch(i) === '|') { kind = 'comma_trunc'; prec = parseInt(d); advance = i + 1; }
+              if (d.length > 0 && this.barAt(i)) { kind = 'comma_trunc'; prec = parseInt(d); advance = i + 1; }
               else {
                 const n = readName(3);
-                if (n.d.length > 0 && this.ch(n.i) === '|') { kind = 'comma_trunc'; prec = n.d; dynPrec = true; advance = n.i + 1; }
+                if (n.d.length > 0 && this.barAt(n.i)) { kind = 'comma_trunc'; prec = n.d; dynPrec = true; advance = n.i + 1; }
               }
             }
           } else if (c1 === '^') {
             const c2 = this.ch(2);
-            if (c2 === '|') { kind = 'sci'; advance = 3; }
+            if (this.barAt(2)) { kind = 'sci'; advance = 3; }
             else if (c2 === '.') {
               const { d, i } = readDigits(3);
-              if (d.length > 0 && this.ch(i) === '|') { kind = 'sci_round'; prec = parseInt(d); advance = i + 1; }
+              if (d.length > 0 && this.barAt(i)) { kind = 'sci_round'; prec = parseInt(d); advance = i + 1; }
               else {
                 const n = readName(3);
-                if (n.d.length > 0 && this.ch(n.i) === '|') { kind = 'sci_round'; prec = n.d; dynPrec = true; advance = n.i + 1; }
+                if (n.d.length > 0 && this.barAt(n.i)) { kind = 'sci_round'; prec = n.d; dynPrec = true; advance = n.i + 1; }
               }
             }
             else if (c2 === '!') {
               const { d, i } = readDigits(3);
-              if (d.length > 0 && this.ch(i) === '|') { kind = 'sci_trunc'; prec = parseInt(d); advance = i + 1; }
+              if (d.length > 0 && this.barAt(i)) { kind = 'sci_trunc'; prec = parseInt(d); advance = i + 1; }
               else {
                 const n = readName(3);
-                if (n.d.length > 0 && this.ch(n.i) === '|') { kind = 'sci_trunc'; prec = n.d; dynPrec = true; advance = n.i + 1; }
+                if (n.d.length > 0 && this.barAt(n.i)) { kind = 'sci_trunc'; prec = n.d; dynPrec = true; advance = n.i + 1; }
               }
             }
           }
@@ -1062,27 +1109,30 @@ export class Lexer {
 
       if (c === '_') {
         if (isIdentContinue(this.ch(1)) && this.ch(1) !== '°') { this.readIdent(toks); }
-        else { this.consume(); tok('ELSE', '_'); }
+        // `_` discards: it is no name, with a mark or without one.
+        else if (this.ch(1) === '°' && isIdentContinue(this.ch(2))) this.readIdent(toks);
+        else { this.consume(); if (this.ch() === '°') this.consume(); tok('ELSE', '_'); }
         continue;
       }
 
       if (c === '?') { this.consume(); tok('IF',     '?'); continue; }
       if (c === '@') {
         this.consume();
-        if (this.ch() === ':') {
-          // @:label — labeled loop, break, or continue
+        // `@:label` — a labelled loop, break or continue. The colon is what makes
+        // it one: `@n { … }` is `@ n { … }`, n times round. The glued `@label`
+        // left the language in v0.0.4 and this lexer kept it, so the browser
+        // turned that count into a loop with no end (ZYJS-093).
+        if (this.ch() === ':' && !isIdentStart(this.ch(1))) {
+          this.consume();
+          tok('AT', '@');
+        } else if (this.ch() === ':') {
           this.consume();
           let label = '';
-          while (isIdentContinue(this.ch()) && this.ch() !== '°') label += this.consume();
+          while (isIdentContinue(this.ch())) label += this.consume();
           label = nfc(label);   // a label is a name (D-20)
           if (this.ch() === '!') { this.consume(); tok('AT_BREAK', label); }
           else if (this.ch() === '>') { this.consume(); tok('AT_CONT',  label); }
           else tok('AT_LABEL', label);
-        } else if (isIdentStart(this.ch()) && this.ch() !== '°') {
-          // @label (legacy: label without colon)
-          let label = '';
-          while (isIdentContinue(this.ch()) && this.ch() !== '°') label += this.consume();
-          tok('AT_LABEL', nfc(label));
         } else {
           tok('AT', '@');
         }
@@ -1098,7 +1148,7 @@ export class Lexer {
         if (a === '?' && b === '?')         { this.consume(); this.consume(); this.consume(); tok('DFINDALL',  '$??'); continue; }
         if (a === '?')                      { this.consume(); this.consume();               tok('DCONTAINS',  '$?');  continue; }
         if (a === '-' && b === '-')         { this.consume(); this.consume(); this.consume(); tok('DREMOVEALL','$--'); continue; }
-        if (a === '-')                      { this.consume(); this.consume();               tok('DREMOVE',    '$-');  continue; }
+        if (a === '-')                      { this.consume(); this.consume();               tok('DREMOVE',    '$-'); toks[toks.length - 1].subscript = this.ch() === '['; continue; }
         // `$+[` with no space between them is the positional insert `$+[i] val`;
         // a space makes it a plain append whose operand happens to be an array
         // literal (`grid$+ [0, 0]`). Same split the Rust lexer makes with
@@ -1119,7 +1169,9 @@ export class Lexer {
         if (a === '[')                      { this.consume();                               tok('DSLICE',     '$[');  continue; }
         if (a === '!' && b === '!')         { this.consume(); this.consume(); this.consume(); tok('DERRORPROP','$!!'); continue; }
         if (a === '!')                      { this.consume(); this.consume();               tok('DERROR',     '$!');  continue; }
-        this.consume(); continue;
+        // A `$` with no operator after it. It vanished here, and `x = 3 $ 4` ran
+        // as `x = 3 4` (ZYJS-098).
+        throw new ZyStaticError(`unexpected character: '${this.ch()}'`, this.at());
       }
 
       if (/[0-9]/.test(c) || digitValue(c) >= 0) { this.readNumber(toks); continue; }
@@ -1164,14 +1216,14 @@ export class Lexer {
       // vanish here, so `1 ~ 2` printed `12` (ZYJS-020, step P4.5).
       if (c === '~') { this.consume(); tok('TILDE', '~'); continue; }
 
-      // A lone `&` is refused, as the Rust lexer refuses it; it used to vanish,
-      // and `1 & 2` printed `12` (ZYJS-020). It is the only operator character
-      // Rust has no token for.
+      // Whatever is left has no meaning, as in the Rust lexer: a lone `&` used
+      // to vanish, and `1 & 2` printed `12` (ZYJS-020), and so did every other
+      // character nobody had thought of (ZYJS-098).
       // An invisible character outside a name is refused too, and is named by
       // its code point (GLB-026 B) — quoting it would show the reader nothing.
       // (`\s` in JavaScript counts U+FEFF as space; Rust's is_whitespace does not.)
       const invisible = isInvisibleChar(c) && !/[\t\n\v\f\r]/.test(c);
-      if (c === '&' || c === '`' || invisible) {
+      if (invisible || !/\s/u.test(c)) {
         const shown = invisible
           ? `U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`
           : `'${c}'`;
@@ -1189,6 +1241,20 @@ export class Lexer {
     return toks;
   }
 
+  /** Whether a `|` stands `n` characters ahead. `||` and `|>` are other marks, whole. */
+  barAt(n) { return this.ch(n) === '|' && this.ch(n + 1) !== '|' && this.ch(n + 1) !== '>'; }
+
+  /** Takes `0x|`, `0b|`, `0o|` or `0d|`. */
+  baseBar(prefix) {
+    if (this.ch(2) !== '|') return false;
+    if (!this.barAt(2)) {
+      throw new ZyStaticError(`expected '|' after base prefix '${prefix}'`, this.posAhead(2),
+        `base conversion syntax: ${prefix}|expr|`);
+    }
+    for (let i = 0; i < 3; i++) this.consume();
+    return true;
+  }
+
   readNumber(toks) {
     // Handle base literals: 0x (hex), 0b (binary), 0o (octal), 0d (decimal explicit)
     //
@@ -1202,7 +1268,7 @@ export class Lexer {
     if (this.ch() === '0') {
       const next = this.ch(1);
       if (next === 'x') {
-        if (this.ch(2) === '|') { this.consume(); this.consume(); this.consume(); toks.push({ type: 'DATA_OP', value: { kind: 'base_conv', prec: 16 }, line: this.tokLine, col: this.tokCol }); return; }
+        if (this.baseBar('0x')) { toks.push({ type: 'DATA_OP', value: { kind: 'base_conv', prec: 16 }, line: this.tokLine, col: this.tokCol }); return; }
         this.consume(); this.consume();
         let hex = '';
         while (/[0-9a-fA-F]/.test(this.ch())) hex += this.consume();
@@ -1210,7 +1276,7 @@ export class Lexer {
         toks.push({ type: 'CHAR', value: this.codePointChar(hex, 16, 'hexadecimal'), line: this.tokLine, col: this.tokCol }); return;
       }
       if (next === 'b') {
-        if (this.ch(2) === '|') { this.consume(); this.consume(); this.consume(); toks.push({ type: 'DATA_OP', value: { kind: 'base_conv', prec: 2 }, line: this.tokLine, col: this.tokCol }); return; }
+        if (this.baseBar('0b')) { toks.push({ type: 'DATA_OP', value: { kind: 'base_conv', prec: 2 }, line: this.tokLine, col: this.tokCol }); return; }
         this.consume(); this.consume();
         let bin = '';
         while (this.ch() === '0' || this.ch() === '1') bin += this.consume();
@@ -1218,7 +1284,7 @@ export class Lexer {
         toks.push({ type: 'CHAR', value: this.codePointChar(bin, 2, 'binary'), line: this.tokLine, col: this.tokCol }); return;
       }
       if (next === 'o') {
-        if (this.ch(2) === '|') { this.consume(); this.consume(); this.consume(); toks.push({ type: 'DATA_OP', value: { kind: 'base_conv', prec: 8 }, line: this.tokLine, col: this.tokCol }); return; }
+        if (this.baseBar('0o')) { toks.push({ type: 'DATA_OP', value: { kind: 'base_conv', prec: 8 }, line: this.tokLine, col: this.tokCol }); return; }
         this.consume(); this.consume();
         let oct = '';
         while (/[0-7]/.test(this.ch())) oct += this.consume();
@@ -1226,7 +1292,7 @@ export class Lexer {
         toks.push({ type: 'CHAR', value: this.codePointChar(oct, 8, 'octal'), line: this.tokLine, col: this.tokCol }); return;
       }
       if (next === 'd') {
-        if (this.ch(2) === '|') { this.consume(); this.consume(); this.consume(); toks.push({ type: 'DATA_OP', value: { kind: 'base_conv', prec: 10 }, line: this.tokLine, col: this.tokCol }); return; }
+        if (this.baseBar('0d')) { toks.push({ type: 'DATA_OP', value: { kind: 'base_conv', prec: 10 }, line: this.tokLine, col: this.tokCol }); return; }
         this.consume(); this.consume();
         let dec = '';
         while (/[0-9]/.test(this.ch())) dec += this.consume();
@@ -1257,7 +1323,7 @@ export class Lexer {
     // (`٣٫٥`): that is what an active numeral mode writes, and a number the
     // program writes has to read back. `..` stays the range operator.
     const ownSeparator = decimalSeparator(activeBlock);
-    if ((this.ch() === '.' || this.ch() === ownSeparator) && this.ch(1) !== '.') {
+    if ((this.ch() === '.' || this.ch() === ownSeparator) && digitValue(this.ch(1)) >= 0) {
       this.consume();
       let fracText = '';
       while (this.pos < this.src.length) {
@@ -1392,7 +1458,7 @@ export class Lexer {
         if (inner === '') {
           throw new ZyStaticError(
             `empty string interpolation {}`,
-            startLine,
+            { line: startLine, col: this.tokCol },
             `provide a variable name: {varname}`);
         }
         // An identifier, by the rule the checker and `readIdent` use: never a
@@ -1410,7 +1476,7 @@ export class Lexer {
           }
           throw new ZyStaticError(
             'invalid character in string interpolation',
-            startLine,
+            { line: startLine, col: this.tokCol },
             'interpolation must be {identifier} — use \\{ for a literal brace');
         }
         // The name read, in NFC like every other (D-20); the text around it
@@ -1487,12 +1553,17 @@ export class Lexer {
     toks.push({ type: 'CHAR', value: ch, line: this.tokLine, col: this.tokCol });
   }
 
+  // `x`, `x°` or `°x`: one token each, as in the Rust lexer, so that whatever
+  // takes a plain name refuses a marked one. The prefix used to be a token of
+  // its own, an empty name, that each reader had to join to what followed: `°x`
+  // read inside an expression was then a juxtaposition (`5` + `°x` was `50`).
   readIdent(toks) {
+    const preHot = this.ch() === '°' && isIdentStart(this.ch(1));
+    if (preHot) this.consume();
     let s = '';
     while (true) {
       const c = this.ch();
       if (!c) break;
-      if (c === '°') break; // hot-def suffix — consumed below, not part of name
       // Mirrors Lexer::is_ident_continue: unlike the identifier-START check
       // (readNumber is tried first, at the tokenize() dispatch site), a
       // digit-block character does NOT end an identifier once it has begun —
@@ -1517,41 +1588,34 @@ export class Lexer {
       if ((c === '\u200d' || c === '\u200c') && s.length > 0) { s += this.consume(); continue; }
       break;
     }
-    const hot = this.ch() === '°';
-    if (hot) this.consume();
-    // `°x°` — both markers on the same name, which asks for two lifetimes at
-    // once: `°x` anchors ABOVE the loop and `x°` anchors AT it, so there is
-    // nothing to choose between. A prefix `°` lexes as an IDENT with an empty
-    // name (the sentinel just below), so the pair is visible right here — which
-    // is where both Rust engines refuse it, and this engine used to run the
-    // program and print an answer.
-    if (hot && s) {
-      const prev = toks[toks.length - 1];
-      if (prev && prev.type === 'IDENT' && prev.hot === true && prev.value === '') {
+    const hot = s.endsWith('°') && s.length > 1;
+    if (hot) s = s.slice(0, -1);
+    if (preHot) {
+      const at = { line: this.tokLine, col: this.tokCol };
+      // `°x°` asks for two lifetimes at once: `°x` anchors ABOVE the loop and
+      // `x°` anchors AT it.
+      if (hot) {
         throw new ZyStaticError(
           `ambiguous hot-definition markers on '${s}': ` +
           `use either '°${s}' (anchors above loop) or '${s}°' (anchors at loop), not both`,
-          this.at());
+          at, "remove one of the two '°' markers");
       }
-    }
-    // A prefix `°` anchors the name above the loop, so the value outlives it,
-    // and `_` keeps the name inside its block: a value nothing could ever read.
-    // The suffix `_k°` is the form that means something — it lives through the
-    // iterations and dies with the loop (GLB-039, decided 2026-09-25). The
-    // prefix arrives as the empty sentinel just before this name.
-    if (s.startsWith('_')) {
-      const prev = toks[toks.length - 1];
-      if (prev && prev.type === 'IDENT' && prev.hot === true && prev.value === '') {
+      // A prefix `°` anchors the name above the loop, so the value outlives it,
+      // and `_` keeps the name inside its block: a value nothing could ever read.
+      // The suffix `_k°` is the form that means something — it lives through the
+      // iterations and dies with the loop (GLB-039, decided 2026-09-25).
+      if (s.startsWith('_')) {
         throw new ZyStaticError(
           `'°${s}' anchors the name above the loop, where '_' makes it unreadable`,
-          prev, `write '${s}°' for a private value that lives through every iteration of the loop`);
+          at, `write '${s === '_' ? '_total' : s}°' for a private value that lives through every iteration of the loop`);
       }
     }
     // The name in NFC (D-20): `й` typed as U+0439 and as U+0438 U+0306 is one
     // name. The spelling is kept when it differs, for a module path — a path
     // names a file, and a file is found by its bytes. Both as in Rust.
     const name = nfc(s);
-    const t = { type: 'IDENT', value: name, hot, line: this.tokLine, col: this.tokCol };
+    const type = preHot ? 'PRE_HOT_IDENT' : hot ? 'HOT_IDENT' : 'IDENT';
+    const t = { type, value: name, line: this.tokLine, col: this.tokCol };
     if (name !== s) t.written = s;
     toks.push(t);
   }
@@ -1560,12 +1624,43 @@ export class Lexer {
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
 /** The marks after `##` that name a type, where the lexer has no token for the three together. */
+// The token an expression starts at, `(` included: where a diagnostic about the
+// whole of it points, as Rust's `span().start` does. Kept beside the node and
+// not in it, so nothing that walks a node meets it.
+const STARTS = new WeakMap();
+
+// What a pair of parentheses encloses starts after them: `(4 |> g())` starts at
+// the `(` for whoever uses it, and at the `4` for what is said of the pipe.
+const OWN_STARTS = new WeakMap();
+const ownStartOf = e => OWN_STARTS.get(e) ?? startOf(e);
+
+/** Where the expression `e` starts: `{ line, col }`. */
+function startOf(e) {
+  for (let n = e; n && typeof n === 'object';) {
+    const t = STARTS.get(n);
+    if (t) return { line: t.line, col: t.col ?? null };
+    const inner = n.left ?? n.obj ?? n.items?.[0] ?? (typeof n.callee === 'object' ? n.callee : null)
+      ?? (n.type === 'Pipe' ? n.value : null);
+    if (!inner) return { line: n.line ?? null, col: n.col ?? null };
+    n = inner;
+  }
+  return { line: null, col: null };
+}
+
+// A write reaches one place, and a range selects several (GLB-077).
+const RANGE_STEP = 'a write reaches one place, so its path has no ranges';
+
+/** `[1..2]`, `[1..2>1]`: one path with a range in it — `is_ranged_path` in Rust. */
+const rangedPath = spec => (spec.kind === 'path' ? spec.path
+  : spec.kind === 'flat' && spec.paths.length === 1 ? spec.paths[0] : []).some(a => a.kind === 'range');
+
 const TYPE_MARKS = new Set(['RBRACKET', 'LBRACKET', 'RPAREN', 'LPAREN', 'IF', 'ARROW']);
 
 export class Parser {
   constructor(tokens) {
     this.toks = tokens;
     this.pos  = 0;
+    this.marked = [];   // `{name, anchor}` of each `x°` and `°x` read in an expression
   }
 
   peek(n = 0) { return this.toks[Math.min(this.pos + n, this.toks.length - 1)]; }
@@ -1591,19 +1686,18 @@ export class Parser {
   }
 
   parse() {
-    const body = this.parseStmtList();
     // A module file is its block and nothing after it, as `Parser::parse`
     // requires. `# extra { … }` followed by `x = 1` used to load, and what
     // failed later was an unrelated "does not export" (ZYJS-021).
-    if (body[0]?.type === 'ModuleBlock') {
-      const extra = body.slice(1).find(st => st && st.type !== 'Noop');
-      if (extra) {
-        // The statement's own position, which `parseStmt` recorded as zyLine/zyCol.
-        throw new ZyStaticError('unexpected token after module block',
-          { line: extra.zyLine ?? extra.line, col: extra.zyCol ?? null },
+    if (this.check('HASH')) {
+      const body = [this.parseStmt()];
+      if (!this.check('EOF')) {
+        throw new ZyStaticError('unexpected token after module block', this.peek(),
           'a module file must contain only: # name { ... }');
       }
+      return { type: 'Program', body };
     }
+    const body = this.parseStmtList(true);
     this.checkImportsFirst(body);
     return { type: 'Program', body };
   }
@@ -1660,11 +1754,15 @@ export class Parser {
     }
   }
 
-  parseStmtList() {
+  // At the top level nothing is waiting for a `}`: a stray one is a statement
+  // that cannot start. Stopping on it left the rest of the program unread, and
+  // the part before it ran as if it were the whole (ZYJS-091).
+  parseStmtList(topLevel = false) {
     const stmts = [];
-    while (!this.check('EOF') && !this.check('RBRACE')) {
+    while (!this.check('EOF') && (topLevel || !this.check('RBRACE'))) {
       const s = this.parseStmt();
       if (s) stmts.push(s);
+      this.match('SEMI');            // one `;` ends a statement; it is not one
     }
     return stmts;
   }
@@ -1672,7 +1770,6 @@ export class Parser {
   parseBlock() {
     this.eat('LBRACE', "expected '{' to start block", 'blocks must be enclosed in braces');
     const stmts = this.parseStmtList();
-    this.eat('RBRACE');
     // A function is free in a script or part of a module — never of a block.
     // Both Rust engines refuse a declaration inside `? { }`, `@ { }` or a
     // function body, and this one ran it, so a program written in the playground
@@ -1682,12 +1779,13 @@ export class Parser {
     // wherever the block came from, so one place covers every block form.
     for (const s of stmts) {
       if (s?.type === 'FuncDecl') {
-        throw new ZyError(
+        throw new ZyStaticError(
           `a function cannot be declared inside a block: '${s.name}' is free in a ` +
           `script or part of a module, not of a '?', '@' or function body`,
-          s.line);
+          s);
       }
     }
+    this.eat('RBRACE', "expected '}' to close block", 'blocks must be enclosed in braces');
     return stmts;
   }
 
@@ -1818,7 +1916,10 @@ export class Parser {
   parseStmt() {
     const line = this.peek()?.line ?? null;
     const col  = this.peek()?.col ?? null;
+    // The marks read in this statement are its own business: see `anchorOf`.
+    const marked = this.marked.length;
     const s = this._parseStmt();
+    this.marked.length = marked;
     if (s && s.zyLine == null) s.zyLine = line;
     if (s && s.zyCol == null) s.zyCol = col;
     return s;
@@ -1828,18 +1929,16 @@ export class Parser {
     const t = this.peek();
 
     // `°name` opens a statement only as the target of an assignment, as in
-    // `Parser::parse_statement`. The prefix lexes to an empty hot IDENT just
-    // before the name; without this `°x` alone parsed as two statements — the
-    // sentinel and a bare `x` — and was refused later, as `undefined variable`
-    // with a "does nothing" warning (step P4.4). A `[` goes through: `°x[1] = 5`
-    // is refused for what it is, like `x[1] = 5` (GLB-035).
-    if (t.type === 'IDENT' && t.hot === true && t.value === '' && this.peek(1)?.type === 'IDENT') {
-      const ASSIGNING = new Set(['ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ', 'IDIV_EQ',
-                                 'MOD_EQ', 'POW_EQ', 'INC', 'DEC', 'LBRACKET']);
-      if (!ASSIGNING.has(this.peek(2)?.type)) {
+    // `Parser::parse_statement`. `°x[1] = 5` goes through: it is refused for
+    // what it is, like `x[1] = 5` (GLB-035).
+    if (t.type === 'PRE_HOT_IDENT') {
+      const target = (Parser.ASSIGNING.has(this.peek(1)?.type) && this.peek(1).type !== 'CONST_ASSIGN')
+        || (this.peek(1)?.type === 'LBRACKET' && this.isIndexedAssignment());
+      if (!target) {
         throw new ZyStaticError("'°name' is only valid as an assignment target", t,
           "use '°x += n' to anchor accumulation above the nearest loop");
       }
+      return this.parseIdentStmt();
     }
 
     // `s = s + 1  i = i + 1` on one line: the right-hand side of `=` takes
@@ -1851,7 +1950,7 @@ export class Parser {
     const JOINING = new Set(['ASSIGN', 'PLUS_EQ', 'MINUS_EQ', 'TIMES_EQ', 'DIV_EQ', 'IDIV_EQ',
                              'MOD_EQ', 'POW_EQ', 'INC', 'DEC']);
     const before = this.pos > 0 ? this.toks[this.pos - 1] : null;
-    if (JOINING.has(t.type) && before?.type === 'IDENT' && !before.hot) {
+    if (JOINING.has(t.type) && before?.type === 'IDENT') {
       throw new ZyStaticError(
         `unexpected ${Parser.tokenSpelling(t)}: '${before.value}' was read as part of the expression before it`,
         t, "a new statement starts on a new line, or after ';'");
@@ -1935,7 +2034,13 @@ export class Parser {
     if (t.type === 'IF')       return this.parseIf();
     if (t.type === 'MATCH')    return { type: 'ExprStmt', expr: this.parseMatchExpr() };
     if (t.type === 'AT')       { this.adv(); return this.parseLoop(); }
-    if (t.type === 'AT_LABEL') { return this.parseLabeledLoop(); }
+    if (t.type === 'AT_LABEL') { return this.parseLoop(this.adv().value); }
+    // `r$!!` on a name is a statement whole: nothing continues it.
+    if ((t.type === 'IDENT' || t.type === 'HOT_IDENT') && this.peek(1).type === 'DERRORPROP') {
+      const name = this.parsePrimary();
+      this.adv();
+      return { type: 'ExprStmt', expr: { type: 'CollectionOp', op: '$!!', obj: name } };
+    }
     if (t.type === 'TRY')      return this.parseTryCatch();
     if (t.type === 'BACKSLASH') {
       this.adv();
@@ -1949,12 +2054,12 @@ export class Parser {
       throw new ZyStaticError('expected variable name after \\', this.peek() ?? t,
         'syntax: \\variable to explicitly destroy a variable');
     }
-    if (t.type === 'LBRACKET' && this.isDestructuring()) return this.parseArrayDestruct();
-    if (t.type === 'LPAREN'   && this.isDestructuring()) return this.parseTupleDestruct();
+    if (t.type === 'LBRACKET' && this.isDestructuring()) return this.parseDestruct();
+    if (t.type === 'LPAREN'   && this.isDestructuring()) return this.parseDestruct();
     // `#(name: n) = …` — destructuring a dictionary. The pattern is written the
     // way the literal is: `#(` says "this is a dictionary" on both sides of the
     // `=`, so a reader never has to remember that they spell it differently.
-    if (t.type === 'HASH_LPAREN' && this.isDestructuring()) return this.parseTupleDestruct();
+    if (t.type === 'HASH_LPAREN' && this.isDestructuring()) return this.parseDestruct();
     // A statement that OPENS with a bracket or a paren and is not a
     // destructuring assignment is a mistake, and both Rust engines say so.
     // Reaching the `ExprStmt` fallthrough instead let this engine run two kinds
@@ -1984,8 +2089,16 @@ export class Parser {
       throw new ZyStaticError("unexpected '#(' at statement level", t,
         "use '#(name: n) = expr' to destructure a dictionary");
     }
-    if (t.type === 'IDENT')    return this.parseIdentStmt();
-    if (t.type === 'SEMI')     { this.adv(); return null; }
+    // `##t` is the kind of an error, one token here and `#` `#` `t` in Rust: it
+    // starts no statement, and first in a file its `#` is a module's.
+    if (t.type === 'ERRCON' || (t.type === 'IDENT' && t.value.startsWith('##'))) {
+      if (this.pos === 0) {
+        throw new ZyStaticError("expected module name after '#'", { line: t.line, col: t.col == null ? null : t.col + 1 });
+      }
+      throw new ZyStaticError(`unexpected token: ${Parser.tokenSpelling({ type: 'ERRCON' })}`, t,
+        'expected statement (>>, <<, ?, ??, @, @!, @>, !?, <~, ¶, \\\\, or identifier)');
+    }
+    if (t.type === 'IDENT' || t.type === 'HOT_IDENT') return this.parseIdentStmt();
     if (t.type === 'PILCROW' || t.type === 'NEWLINE_ESC') {
       this.adv();
       return { type: 'Output', items: [], newline: true, nlAt: { line: t.line, col: t.col ?? null }, nlBackslash: t.type === 'NEWLINE_ESC' };
@@ -2000,24 +2113,15 @@ export class Parser {
       throw new ZyStaticError(`unexpected token: ${Parser.tokenSpelling(t)}`, t,
         'expected statement (>>, <<, ?, ??, @, @!, @>, !?, <~, ¶, \\\\, or identifier)');
     }
-    // A `~` starts nothing either, and neither does a literal: `x[1] 5` is the
-    // statement `x[1]` and then a `5` that starts nothing, which both Rust
-    // engines refuse and this one ran in silence (ZYJS-021, step P4.5).
-    // A sign, a `!` or a `{` starts none either: `-x` and `!b` are refused by
-    // both Rust engines and this one ran them as expressions, and a bare block
-    // was refused here in other words.
-    // Nor does any other value: `##_`, an error value `##Kind("…")`, `#|…|`, a
-    // rounding or format `#.2|…|` `#,|…|` `#^|…|`, a base conversion `0x|…|`, or
-    // a subscript `</ … />` written alone. Both Rust engines refuse them where
-    // the statement starts; this one ran them and threw the value away
-    // (ZYJS-050).
-    if (t.type === 'TILDE' || ['NUM', 'FLOAT', 'STR', 'CHAR', 'BOOL', 'MINUS', 'PLUS', 'NOT', 'LBRACE',
-                               'UNIT', 'ERRCON', 'DATA_OP', 'EXECUTE'].includes(t.type)) {
-      throw new ZyStaticError(`unexpected token: ${Parser.tokenSpelling(t)}`, t,
-        'expected statement (>>, <<, ?, ??, @, @!, @>, !?, <~, ¶, \\\\, or identifier)');
-    }
-
-    return { type: 'ExprStmt', expr: this.parseExpr() };
+    // A command run for its effect. It is the only expression that opens a
+    // statement without a name: a value, an operator, a `}` with no block, a
+    // second `;` start nothing, and both Rust engines refuse them where they
+    // stand. The list used to be the other way round — what does NOT start one —
+    // and every kind of token it forgot ran here and nowhere else (ZYJS-021,
+    // ZYJS-050, GLB-188).
+    if (t.type === 'BASHOPEN') return { type: 'ExprStmt', expr: this.parseExpr() };
+    throw new ZyStaticError(`unexpected token: ${Parser.tokenSpelling(t)}`, t,
+      'expected statement (>>, <<, ?, ??, @, @!, @>, !?, <~, ¶, \\\\, or identifier)');
   }
 
   // The operators that cannot continue a `>>` argument, and are therefore a
@@ -2079,37 +2183,43 @@ export class Parser {
       if (items.length > 0 && this.peek().type === 'IDENT' &&
           Parser.ASSIGNING.has(this.peek(1)?.type)) break;
       const startLine = this.peek().line;
-      items.push(this.parseAdditive());
+      items.push(this.parseOutputItem());
       itemLines.push([startLine, this.toks[this.pos - 1]?.line ?? startLine]);
-      // Refusing has to be explicit. Narrowing the call alone was worse than the
-      // bug: `>> 1 == 1 ¶` printed `11`, because the loop simply started a new
-      // argument and the leftover `==` fell through the primary parser without a
-      // sound. A silent wrong answer beats a parse error in no reading of
-      // anything.
-      // `>>` has a narrower grammar than the rest of the language: arithmetic
-      // and below, not comparison and not the logical operators (REFERENCE.md
-      // L39). Refusing has to be explicit — narrowing the call alone was worse
-      // than the bug: `>> 1 == 1 ¶` printed `11`, because the loop simply
-      // started a new argument and the leftover `==` fell through the primary
-      // parser without a sound. A silent wrong answer beats a parse error in no
-      // reading of anything.
-      //
-      // The message is the Rust parser's, naming the token as it names it, and
-      // the guidance is a `= help:` line rather than a clause folded into the
-      // message. Both engines gained the help in the same commit; this one had
-      // it and could not share it, they had the message and no guidance.
-      const stray = OUTPUT_STOP_OPS[this.peek().type];
-      if (stray) {
-        const named = Parser.tokenSpelling(this.peek());
-        throw new ZyStaticError(
-          `expected expression, found ${named}`,
-          this.peek(),
-          OUTPUT_GRAMMAR_HELP(stray));
-      }
     }
     const nl = this.match('PILCROW', 'NEWLINE_ESC');
     return { type: 'Output', items, newline: !!nl, line: this.peek().line, outLine, itemLines,
              ...(nl ? { nlAt: { line: nl.line, col: nl.col ?? null }, nlBackslash: nl.type === 'NEWLINE_ESC' } : {}) };
+  }
+
+  // One item of `>>` or `>>~`. It ends with its line: `$#`, `.k` or `#?` on the
+  // next one continues nothing, unlike in an assignment. Inside parentheses,
+  // brackets or arguments an expression is what it is anywhere (`parseExpr`).
+  parseOutputItem() {
+    const saved = this.inOutputItem;
+    this.inOutputItem = true;
+    let item;
+    try { item = this.parseAdditive(); } finally { this.inOutputItem = saved; }
+    // `>>` has a narrower grammar than the rest of the language: arithmetic
+    // and below, not comparison and not the logical operators (REFERENCE.md
+    // L39). Refusing has to be explicit — narrowing the call alone was worse
+    // than the bug: `>> 1 == 1 ¶` printed `11`, because the loop simply
+    // started a new argument and the leftover `==` fell through the primary
+    // parser without a sound. A silent wrong answer beats a parse error in no
+    // reading of anything.
+    //
+    // The message is the Rust parser's, naming the token as it names it, and
+    // the guidance is a `= help:` line rather than a clause folded into the
+    // message. Both engines gained the help in the same commit; this one had
+    // it and could not share it, they had the message and no guidance.
+    const stray = OUTPUT_STOP_OPS[this.peek().type];
+    if (stray) {
+      const named = Parser.tokenSpelling(this.peek());
+      throw new ZyStaticError(
+        `expected expression, found ${named}`,
+        this.peek(),
+        OUTPUT_GRAMMAR_HELP(stray));
+    }
+    return item;
   }
 
   parseInput() {
@@ -2190,19 +2300,12 @@ export class Parser {
   }
 
   parseReturn() {
-    const opLine = this.adv().line;
-    if (this.check('RBRACE') || this.check('EOF') || this.peek().line > opLine)
+    this.adv();
+    // Empty only before what cannot begin a value, as `parse_return` reads it: a
+    // value on the next line is this return's.
+    if (['PILCROW', 'NEWLINE_ESC', 'RBRACE', 'EOF'].includes(this.peek().type))
       return { type: 'Return', value: null };
-    const items = [];
-    // Same rule as `>>`: the returned value is what stands on the `<~`'s line,
-    // and a multiline string carries the line on with it — `<~ "a⏎b" "c"`
-    // returns "a\nbc" in both Rust engines.
-    while (!this.check('RBRACE') && !this.check('EOF') &&
-           (this.peek().line === opLine || this.peek().line === this.prevEndLine())) {
-      items.push(this.parseExpr());
-    }
-    const value = items.length === 1 ? items[0] : { type: 'JuxtaConcat', items };
-    return { type: 'Return', value };
+    return { type: 'Return', value: this.juxtaposed(this.parseExpr(), true, 'JuxtaConcat') };
   }
 
   parseTryCatch() {
@@ -2210,25 +2313,30 @@ export class Parser {
     const tryBody = this.parseBlock();
     const catches = [];
     while (this.check('CATCH')) {
-      this.adv();
+      const mark = this.adv();
       // `##_` is its own token since it became the Unit literal, so the
       // wildcard is matched before the `##Kind` identifier path.
       if (this.check('UNIT')) { this.adv(); }
       // `:! #Div` — one `#`. The help lists all eleven kinds, as the Rust one
       // does since GLB-022 was fixed; it listed three.
       if (this.check('HASH')) {
-        throw new ZyStaticError("expected '##' for error type (missing second #)", this.peek(),
+        if (this.peek(1)?.type === 'HASH' && this.peek(2)?.type === 'IDENT')
+          throw new ZyStaticError(`an error kind is written together: ##${this.peek(2).value}`, this.peek());
+        throw new ZyStaticError("expected '##' for error type (missing second #)", this.peek(1),
           'error types use ## prefix: ##Div, ##Index, ##Key, ##Range, ##Type, ##Parse, ##IO, ##Network, ##DB, ##Time, ##_');
       }
       // `:! ## { }` — the mark with no kind after it. It was taken as a filter
       // named `##` that never matched, so the error went uncaught (ZYJS-021).
       if (this.check('IDENT') && this.peek().value === '##') {
-        throw new ZyStaticError("expected error type name after '##'", this.peek(),
+        // Written together, as in a `??` and in `##Kind("…")` (GLB-199).
+        if (this.peek(1)?.type === 'IDENT' && !this.peek(1).value.startsWith('##'))
+          throw new ZyStaticError(`an error kind is written together: ##${this.peek(1).value}`, this.peek());
+        throw new ZyStaticError("expected error type name after '##'", this.peek(1),
           'valid error types: ##Div, ##Index, ##Key, ##Range, ##Type, ##Parse, ##IO, ##Network, ##DB, ##Time, ##_');
       }
       const errType = (this.check('IDENT') && this.peek().value.startsWith('##'))
         ? this.adv().value : null;
-      catches.push({ errType, body: this.parseBlock() });
+      catches.push({ errType, line: mark.line, col: mark.col, body: this.parseBlock() });
     }
     let finallyBody = null;
     if (this.check('FINALLY')) {
@@ -2281,100 +2389,60 @@ export class Parser {
   // Python refuses it too: `SyntaxError: multiple starred expressions in
   // assignment`. Refusing while parsing means the static checker sees it, which
   // is where a pattern mistake belongs.
-  rejectSecondRest(targets, line) {
-    if (targets.some(t => t.rest))
-      throw new ZyError(
-        "only one '*rest' is allowed in a destructure pattern — " +
-        'two rests cannot be told apart: nothing says where the first ends',
-        line);
+  static secondRest(at) {
+    return new ZyStaticError("only one '*rest' is allowed in a destructure pattern", at,
+      'two rests cannot be told apart: nothing says where the first ends');
   }
 
-  // The pattern alone, without the `= value` an assignment adds. Split out so a
-  // loop head can use the very same pattern: `@ (k, v):pares` binds each element
-  // exactly as `(k, v) = par` binds one.
-  parseArrayDestructPattern() {
-    this.adv();
-    const targets = [];
-    while (!this.check('RBRACKET') && !this.check('EOF')) {
-      if (this.check('TIMES')) {
-        const line = this.peek().line;
-        this.adv();
-        this.rejectSecondRest(targets, line);
-        targets.push({ name: this.eat('IDENT').value, rest: true });
-      } else if (this.check('ELSE')) {
-        this.adv();
-        targets.push({ name: '_', rest: false });
-      } else {
-        targets.push({ name: this.eat('IDENT').value, rest: false });
-      }
-      this.match('COMMA');
-    }
-    this.eat('RBRACKET');
-    return { type: 'ArrayDestruct', targets };
-  }
-
-  parseTupleDestructPattern() {
-    // `@ (k: a):ps` — the same refusal the assignment gives (GLB-122).
+  // `[a, *r]`, `(a, _)` or `#(name: n)`: the pattern alone, without the `= value`
+  // an assignment adds, so a loop head reads the very same one —
+  // `@ (k, v):pares` binds each element exactly as `(k, v) = par` binds one.
+  parsePattern() {
+    const inArray = this.check('LBRACKET');
+    // A dictionary pattern is written `#(…)`, as the literal is (GLB-122): the
+    // bare `(name: n) = d` was the second spelling the mark had ended on the
+    // other side of `=`.
     if (this.check('LPAREN') && this.peek(1).type === 'IDENT' && this.peek(2).type === 'COLON') {
-      throw new ZyStaticError(
-        'a dictionary pattern is written `#(…)`', this.peek(0).line,
+      throw new ZyStaticError('a dictionary pattern is written `#(…)`', this.peek(0),
         'write `#(` here: `#(name: n) = d`. A bare `(…)` takes a tuple apart, by position');
     }
-    // `@ #(k: a, v: b):filas` — the dictionary pattern, as on the left of `=`.
-    if (this.check('HASH_LPAREN')) {
-      this.refusePositionalUnderTheMark();
-      this.adv();
-      const targets = [];
-      while (!this.check('RPAREN') && !this.check('EOF')) {
-        const field = this.eat('IDENT').value;
-        this.eat('COLON', "expected ':' after field name in named tuple destructure");
-        const name  = this.eat('IDENT', "expected variable name after ':' in named tuple destructure").value;
-        targets.push({ field, name });
-        this.match('COMMA');
-      }
-      this.eat('RPAREN');
-      return { type: 'NamedDestruct', targets };
+    // And the other half (GLB-123): under `#(` go `key: name` pairs.
+    const named = this.check('HASH_LPAREN');
+    if (named && !(this.peek(1).type === 'IDENT' && this.peek(2).type === 'COLON')) {
+      throw new ZyStaticError('a dictionary pattern takes `key: name` pairs', this.peek(0),
+        '`#(name: n) = d` unpacks a dictionary; write `(a, b) = t` to take a tuple apart, by position');
     }
     this.adv();
+    const close = inArray ? 'RBRACKET' : 'RPAREN';
+    const notItem = inArray ? "expected identifier, '*rest', or '_' in array destructure"
+                            : 'unexpected token in tuple destructure pattern';
     const targets = [];
-    while (!this.check('RPAREN') && !this.check('EOF')) {
-      if (this.check('TIMES')) {
-        const line = this.peek().line;
-        this.adv();
-        this.rejectSecondRest(targets, line);
-        targets.push({ name: this.eat('IDENT').value, rest: true });
-      } else if (this.check('ELSE')) {
-        this.adv();
+    while (!this.check(close)) {
+      if (named) {
+        const field = this.eat('IDENT', notItem).value;
+        this.eat('COLON', "expected ':' after field name in named tuple destructure");
+        targets.push({ field, name: this.eat('IDENT', "expected variable name after ':' in named tuple destructure").value });
+      } else if (this.check('TIMES')) {
+        const star = this.adv();
+        const name = this.eat('IDENT', "expected identifier after '*' in destructure").value;
+        if (targets.some(t => t.rest)) throw Parser.secondRest(star);
+        targets.push({ name, rest: true });
+      } else if (this.match('ELSE')) {
+        // `_` discards a position, in both patterns (decision 23, DI-16).
         targets.push({ name: '_', rest: false });
       } else {
-        targets.push({ name: this.eat('IDENT').value, rest: false });
+        targets.push({ name: this.eat('IDENT', notItem).value, rest: false });
       }
       this.match('COMMA');
     }
-    this.eat('RPAREN');
-    return { type: 'TupleDestruct', targets };
+    this.adv();
+    return { type: inArray ? 'ArrayDestruct' : named ? 'NamedDestruct' : 'TupleDestruct', targets };
   }
 
-  parseArrayDestruct() {
-    this.adv();
-    const targets = [];
-    while (!this.check('RBRACKET') && !this.check('EOF')) {
-      if (this.check('TIMES')) {
-        const line = this.peek().line;
-        this.adv();
-        this.rejectSecondRest(targets, line);
-        targets.push({ name: this.eat('IDENT', "expected identifier after '*' in destructure").value, rest: true });
-      } else if (this.check('ELSE')) {
-        this.adv();
-        targets.push({ name: '_', rest: false });
-      } else {
-        targets.push({ name: this.eat('IDENT', "expected identifier, '*rest', or '_' in array destructure").value, rest: false });
-      }
-      this.match('COMMA');
-    }
-    this.eat('RBRACKET');
+  parseDestruct() {
+    const pattern = this.parsePattern();
     this.eat('ASSIGN');
-    return { type: 'ArrayDestruct', targets, value: this.parseExpr() };
+    return { ...pattern, value: this.parseExpr() };
   }
 
   /**
@@ -2383,104 +2451,28 @@ export class Parser {
    */
   requireLambdaInParens() {
     if (this.isLambdaStart()) return;
-    // An arrow inside the parens means the lambda is there and one of its
-    // parameters is not a name (`(1, 2 -> #1)`); no arrow means the arrow
-    // itself is what is missing.
-    let depth = 0, arrow = false, after = null;
-    for (let i = 0; this.pos + i < this.toks.length; i++) {
-      const tk = this.toks[this.pos + i].type;
-      if (tk === 'LPAREN') depth++;
-      else if (tk === 'RPAREN' && --depth === 0) { after = this.toks[this.pos + i + 1] ?? null; break; }
-      else if (tk === 'ARROW' && depth === 1) { arrow = true; break; }
-      else if (tk === 'EOF') break;
+    // The names, as `parse_lambda` reads them in Rust.
+    const at = k => this.peek(k).type;
+    let i = 1;
+    while (at(i) !== 'RPAREN') {
+      if (at(i) !== 'IDENT') {
+        throw new ZyStaticError('expected parameter name in lambda', this.peek(i),
+          'lambda parameters must be identifiers: (a, b) -> expr');
+      }
+      if (at(++i) !== 'COMMA') break;
+      i++;
     }
-    if (arrow) {
-      throw new ZyStaticError('expected parameter name in lambda', this.peek(),
-        'lambda parameters must be identifiers: (a, b) -> expr');
+    if (at(i) !== 'RPAREN') {
+      throw new ZyStaticError("expected ')' after lambda parameters", this.peek(i), 'lambda syntax: (a, b) -> expr');
     }
-    // Where the `->` was expected — the token after the `)`, as the Rust
-    // parser reports it — not the `(` (step P4.5).
-    throw new ZyStaticError("expected '->' in lambda expression", after ?? this.peek(),
+    // Where the `->` was expected, not the `(` (step P4.5).
+    throw new ZyStaticError("expected '->' in lambda expression", this.peek(i + 1),
       'lambda syntax: x -> expr or (a, b) -> expr');
-  }
-
-  /**
-   * `#(a, b) = t`: the dictionary's mark over a positional pattern (GLB-123).
-   * This engine already refused it, with the words of a missing `:`; the two
-   * Rust engines ran it. One sentence in all three now.
-   */
-  refusePositionalUnderTheMark() {
-    if (!this.check('HASH_LPAREN')) return;
-    if (this.peek(1).type === 'IDENT' && this.peek(2).type === 'COLON') return;
-    throw new ZyStaticError('a dictionary pattern takes `key: name` pairs', this.peek(0).line,
-      '`#(name: n) = d` unpacks a dictionary; write `(a, b) = t` to take a tuple apart, by position');
-  }
-
-  parseTupleDestruct() {
-    const isNamed = this.peek(0).type === 'HASH_LPAREN'
-      || (this.peek(1).type === 'IDENT' && this.peek(2).type === 'COLON');
-    // A dictionary pattern is written `#(…)`, as the literal is (GLB-122): the
-    // bare `(name: n) = d` was the second spelling the mark had ended on the
-    // other side of `=`.
-    if (isNamed && this.peek(0).type !== 'HASH_LPAREN') {
-      throw new ZyStaticError(
-        'a dictionary pattern is written `#(…)`', this.peek(0).line,
-        'write `#(` here: `#(name: n) = d`. A bare `(…)` takes a tuple apart, by position');
-    }
-    // And the other half (GLB-123): under `#(` go `key: name` pairs.
-    this.refusePositionalUnderTheMark();
-    this.adv();
-    if (isNamed) {
-      const targets = [];
-      while (!this.check('RPAREN') && !this.check('EOF')) {
-        const field = this.eat('IDENT').value;
-        this.eat('COLON', "expected ':' after field name in named tuple destructure");
-        const name  = this.eat('IDENT', "expected variable name after ':' in named tuple destructure").value;
-        targets.push({ field, name });
-        this.match('COMMA');
-      }
-      this.eat('RPAREN');
-      this.eat('ASSIGN');
-      return { type: 'NamedDestruct', targets, value: this.parseExpr() };
-    } else {
-      const targets = [];
-      while (!this.check('RPAREN') && !this.check('EOF')) {
-        if (this.check('TIMES')) {
-          const line = this.peek().line;
-          this.adv();
-          this.rejectSecondRest(targets, line);
-          targets.push({ name: this.eat('IDENT', "expected identifier after '*' in destructure").value, rest: true });
-        } else if (this.check('ELSE')) {
-          // `_` discards a position — decision 23. It already worked in the
-          // ARRAY pattern and was an error here, which is an inconsistency
-          // between two patterns that say the same thing (DI-16).
-          this.adv();
-          targets.push({ name: '_', rest: false });
-        } else {
-          targets.push({ name: this.eat('IDENT', 'unexpected token in tuple destructure pattern').value, rest: false });
-        }
-        this.match('COMMA');
-      }
-      this.eat('RPAREN');
-      this.eat('ASSIGN');
-      return { type: 'TupleDestruct', targets, value: this.parseExpr() };
-    }
-  }
-
-  // A condition that opens with a prefix `°` — `? °n > 0 { … }` — parses the way
-  // the right-hand side of an assignment does, where the sentinel the prefix
-  // lexes to governs what follows it. `parseExpr` stopped at the sentinel and
-  // read the name as the start of the block (step P4.4; decided 2026-09-25: a
-  // `°` read inside an expression is allowed, it is the accumulator idiom).
-  parseCond() {
-    const t = this.peek();
-    return (t?.type === 'IDENT' && t.hot === true && t.value === '')
-      ? this.parseExprJuxt() : this.parseExpr();
   }
 
   parseIf() {
     this.adv();
-    const cond = this.parseCond();
+    const cond = this.parseExpr();
     const then = this.parseBlock();
     const elseifs = [];
     let elseBranch = null;
@@ -2492,7 +2484,7 @@ export class Parser {
       if (this.check('LBRACE'))
         throw new ZyStaticError("'_?' requires a condition", this.peek(),
           "use '_' (without '?') for an unconditional else branch");
-      elseifs.push({ cond: this.parseCond(), body: this.parseBlock() });
+      elseifs.push({ cond: this.parseExpr(), body: this.parseBlock() });
     }
     if (this.check('ELSE')) {
       this.adv();
@@ -2632,7 +2624,7 @@ export class Parser {
         }
         elems.push({ kind: 'literal', expr, line: at.line, col: at.col });
       }
-      this.match('COMMA');
+      if (!this.match('COMMA')) break;
     }
     this.eat('RBRACKET', "expected ']' to close list pattern");
     return { type: 'list', elems };
@@ -2686,12 +2678,6 @@ export class Parser {
         const shown = Parser.tokenSpelling(this.peek());
         throw new ZyStaticError(`expected pattern, found ${shown}`, this.peek());
       }
-      // A hot name is not a pattern: `acc° =>` would create the name it is
-      // supposed to compare with. The Rust parser refuses it; this engine read
-      // it as an identifier pattern over a name it had just invented (ZYJS-062).
-      if (this.check('IDENT') && this.peek().hot && this.peek().value) {
-        throw new ZyStaticError(`expected pattern, found '${this.peek().value}°'`, this.peek());
-      }
       // One token, two with a sign, as `parse_pattern_primary` reads it: what
       // follows is `=>`, `..` after an Int or a Char, `||` or `,`. Reading an
       // expression here let `1 + 2 =>`, `f(3) =>` and `a[1] =>` run where both
@@ -2731,10 +2717,11 @@ export class Parser {
     return pattern;
   }
 
-  parseLoop() {
+  // `@ …` or `@:label …`, whose `@` or label is behind the cursor.
+  parseLoop(label = null) {
     const line = this.peek().line;
     if (this.check('LBRACE')) {
-      return { type: 'Loop', kind: 'infinite', label: null, line, body: this.parseBlock() };
+      return { type: 'Loop', kind: 'infinite', label, line, body: this.parseBlock() };
     }
     // `@ (k, v):pares { … }` — a destructuring pattern where a single name
     // would go. It desugars to `@ __zy_par:pares { (k, v) = __zy_par; … }`,
@@ -2745,16 +2732,14 @@ export class Parser {
     // disambiguator is the `:` after the `)`, the same scan `isDestructuring`
     // already does for `=`.
     if ((this.check('LPAREN') || this.check('LBRACKET') || this.check('HASH_LPAREN')) && this.isLoopPattern()) {
-      const pat = this.check('LBRACKET') ? this.parseArrayDestructPattern()
-                                         : this.parseTupleDestructPattern();
+      const pat = this.parsePattern();
       this.eat('COLON');
-      const iterable = this.parseAdditive();
+      const iterable = this.parseIterable();
       // D4: `@ (a, b):1..3` is refused for what it IS — a pattern over a range,
       // which yields whole numbers and has nothing to take apart — and not for
       // failing to parse. The range is read here so the refusal can be the
       // sentence the two Rust engines give.
-      if (this.check('RANGE')) {
-        this.adv();
+      if (this.match('RANGE')) {
         this.parseAdditive();
         if (this.match('COLON')) this.parseAdditive();
         throw new ZyStaticError("tuple pattern '( … )' requires a tuple, got Int",
@@ -2764,59 +2749,41 @@ export class Parser {
       const body = this.parseBlock();
       const tmp = '__zy_par';
       body.unshift({ ...pat, value: { type: 'Ident', name: tmp, line }, line });
-      return { type: 'Loop', kind: 'foreach', label: null, var: tmp, line,
+      return { type: 'Loop', kind: 'foreach', label, var: tmp, line,
                iterable, pairs: true, body };
     }
 
-    // @ IDENT COLON  → unlabeled range/foreach (@ var:start..end)
     if (this.check('IDENT') && this.peek(1).type === 'COLON') {
       const varName = this.adv().value;
       this.adv();
       const startTok = this.peek();
-      const startExpr = this.parseAdditive();
+      const iterable = this.parseIterable();
       if (this.match('RANGE')) {
-        const endExpr = this.parseAdditive();
-        let stepExpr = null;
-        if (this.match('COLON')) stepExpr = this.parseAdditive();
+        const to = this.parseAdditive();
+        const step = this.match('COLON') ? this.parseAdditive() : null;
         // Where the range begins: the warning about its direction points
         // there, as Rust's does (ZYJS-045). A literal carries no position.
-        return { type: 'Loop', kind: 'range', label: null, var: varName, line,
-                 rangeAt: { line: startTok.line, col: startTok.col ?? null },
-                 from: startExpr, to: endExpr, step: stepExpr, body: this.parseBlock() };
-      }
-      return { type: 'Loop', kind: 'foreach', label: null, var: varName, line,
-               iterable: startExpr, body: this.parseBlock() };
-    }
-    const cond = this.parseExpr();
-    return { type: 'Loop', kind: 'while', label: null, cond, line, body: this.parseBlock() };
-  }
-
-  parseLabeledLoop() {
-    const line = this.peek().line;
-    const label = this.adv().value; // consume AT_LABEL token
-    if (this.check('LBRACE')) {
-      return { type: 'Loop', kind: 'infinite', label, line, body: this.parseBlock() };
-    }
-    // @label var:start..end
-    if (this.check('IDENT') && this.peek(1).type === 'COLON') {
-      const varName = this.adv().value;
-      this.adv(); // consume ':'
-      const startTok = this.peek();
-      const startExpr = this.parseAdditive();
-      if (this.match('RANGE')) {
-        const endExpr = this.parseAdditive();
-        let stepExpr = null;
-        if (this.match('COLON')) stepExpr = this.parseAdditive();
         return { type: 'Loop', kind: 'range', label, var: varName, line,
                  rangeAt: { line: startTok.line, col: startTok.col ?? null },
-                 from: startExpr, to: endExpr, step: stepExpr, body: this.parseBlock() };
+                 from: iterable, to, step, body: this.parseBlock() };
       }
-      return { type: 'Loop', kind: 'foreach', label, var: varName, line,
-               iterable: startExpr, body: this.parseBlock() };
+      return { type: 'Loop', kind: 'foreach', label, var: varName, line, iterable, body: this.parseBlock() };
     }
-    // @label cond { }
     const cond = this.parseExpr();
     return { type: 'Loop', kind: 'while', label, cond, line, body: this.parseBlock() };
+  }
+
+  // What a for-each walks: the start of a range, left at its `..`, or any
+  // expression. `..` binds looser than the arithmetic (D-31), and what is left
+  // after an additive expression that is neither `..` nor the block belongs to
+  // the expression: `@ i:a || b { … }`, `@ i:xs |> f(_) { … }`.
+  parseIterable() {
+    const start = this.pos, marks = this.marked.length;
+    const e = this.parseAdditive();
+    if (this.check('RANGE') || this.check('LBRACE')) return e;
+    this.pos = start;
+    this.marked.length = marks;
+    return this.parseExpr();
   }
 
   isFuncDecl() {
@@ -2836,36 +2803,63 @@ export class Parser {
     const line = nameTok.line;
     this.eat('LPAREN');
     const params = [];
-    while (!this.check('RPAREN') && !this.check('EOF')) {
-      const pname = this.eat('IDENT', 'expected parameter name', 'parameters must be identifiers').value;
+    while (!this.check('RPAREN')) {
+      const { value: pname, line, col } = this.eat('IDENT', 'expected parameter name', 'parameters must be identifiers');
       let isOut = false, isMut = false;
       // `a~`, the working copy. The tree-walker has nothing to do with the
       // mark — every parameter is a copy here — but the compiler does: Rust's
       // `ParameterKind::Mutable` keeps the parameter out of the auto-free.
       if (this.match('TILDE')) isMut = true;
       else if (this.match('RETURN')) isOut = true;
-      params.push({ name: pname, isOut, isMut });
+      params.push({ name: pname, isOut, isMut, line, col });
       // `f(a b) { }` is not two parameters: both Rust parsers stop at the `b`,
       // and this one declared two and failed at the call (ZYJS-021).
-      if (!this.match('COMMA') && !this.check('RPAREN')) {
+      if (!this.match('COMMA')) {
+        if (this.check('RPAREN')) break;
         throw new ZyStaticError("expected ')' after parameters", this.peek(), 'function syntax: name(params) { }');
       }
+      // A comma announces another parameter: `f(a, b,) { }` is refused, as in
+      // both Rust engines.
+      if (this.check('RPAREN')) this.eat('IDENT', 'expected parameter name', 'parameters must be identifiers');
     }
     this.eat('RPAREN');
     return { type: 'FuncDecl', name, params, body: this.parseBlock(), line };
   }
 
-  // Whether the bracket at the cursor has a `..` at its own depth.
-  bracketHasRange() {
-    let depth = 0;
-    for (let i = this.pos; i < this.toks.length; i++) {
-      const t = this.toks[i].type;
-      if (t === 'LBRACKET' || t === 'LPAREN') depth++;
-      else if (t === 'RBRACKET' || t === 'RPAREN') { depth--; if (depth === 0) return false; }
-      else if (t === 'RANGE' && depth === 1) return true;
-      else if (t === 'EOF') return false;
+  // `name[…]… =`: every bracket group after the name, and then an assignment.
+  isIndexedAssignment() {
+    let i = 1;
+    while (this.peek(i)?.type === 'LBRACKET') {
+      let depth = 0;
+      do {
+        const t = this.peek(i)?.type;
+        if (t === undefined || t === 'EOF') return false;
+        if (t === 'LBRACKET') depth++;
+        else if (t === 'RBRACKET') depth--;
+        i++;
+      } while (depth > 0);
     }
-    return false;
+    const after = this.peek(i)?.type;
+    return after !== 'INC' && after !== 'DEC' && after !== 'CONST_ASSIGN' && Parser.ASSIGNING.has(after);
+  }
+
+  // How many bracket groups stand between the cursor and an assignment operator:
+  // 1 for `[i] = v`, 2 for `[i][j] += v`, 0 when what follows is anything else —
+  // `is_indexed_assignment` in the Rust parser.
+  indexedAssignment(compound) {
+    let i = 0, groups = 0;
+    while (this.peek(i).type === 'LBRACKET') {
+      groups++;
+      let depth = 0;
+      do {
+        const t = this.peek(i++)?.type;
+        if (!t || t === 'EOF') return 0;
+        if (t === 'LBRACKET') depth++;
+        else if (t === 'RBRACKET') depth--;
+      } while (depth > 0);
+    }
+    const after = this.peek(i)?.type;
+    return after === 'ASSIGN' || compound[after] ? groups : 0;
   }
 
   parseIdentStmt() {
@@ -2874,170 +2868,69 @@ export class Parser {
     const start = this.pos;
     const tok0 = this.adv();
     const name = tok0.value;
-    const hot  = tok0.hot ?? false;
+    const hot  = tok0.type === 'HOT_IDENT';
+    const preHot = tok0.type === 'PRE_HOT_IDENT';
+    // Where a mark on the left puts the name (GUIDE § 4): `x°` at the nearest
+    // loop, `°x` above it.
+    const onLeft = preHot ? 'above' : hot ? 'loop' : null;
     const line = this.peek().line;
 
-    if (this.match('CONST_ASSIGN')) {
+    if (tok0.type === 'IDENT' && this.match('CONST_ASSIGN')) {
       return { type: 'ConstAssign', name, value: this.parseRHS(), line };
     }
 
     const compound = { PLUS_EQ:'+', MINUS_EQ:'-', TIMES_EQ:'*', DIV_EQ:'/', IDIV_EQ:'/!', MOD_EQ:'%', POW_EQ:'^' };
     const cop = compound[this.peek().type];
-    if (cop) { this.adv(); return { type: 'CompoundAssign', name, hot, op: cop, value: this.parseExpr(), line }; }
+    if (cop) { this.adv(); return { type: 'CompoundAssign', name, hot, preHot, anchor: onLeft, op: cop, value: this.parseExpr(), line }; }
 
-    if (this.match('INC')) return { type: 'Increment', name, hot, op: '++', line };
-    if (this.match('DEC')) return { type: 'Increment', name, hot, op: '--', line };
+    if (this.match('INC')) return { type: 'Increment', name, hot, preHot, anchor: onLeft, op: '++', line };
+    if (this.match('DEC')) return { type: 'Increment', name, hot, preHot, anchor: onLeft, op: '--', line };
 
     if (this.match('ASSIGN')) {
-      return { type: 'VarAssign', name, hot, value: this.parseRHS(), line };
+      // Without a mark on the left, the one on the name's own occurrence in the
+      // value decides: `total = °total + n` is `°total += n` written in full.
+      const marked = this.marked.length;
+      const value = this.parseRHS();
+      const anchor = onLeft ?? this.marked.slice(marked).find(m => m.name === name)?.anchor ?? null;
+      return { type: 'VarAssign', name, hot, preHot, anchor, value, line };
     }
 
-    // A bracket with a range in it — `a[1..2]$+ 5`, `m[1..2>1]$~ 9` — selects
-    // several places, and a write reaches one (GLB-077, decided 2026-10-03).
-    // The branch below reads the index as one expression and could not parse a
-    // range; the expression path reads it as the navigator does, and the edit
-    // is then refused with the Rust texts.
-    if (this.check('LBRACKET') && this.peek().line === this.prevEndLine() && this.bracketHasRange()) {
-      const left = { type: 'Ident', name, hot, line: tok0.line, col: tok0.col ?? null };
-      const stmtExpr = this.parsePostfixRest(left);
-      const RANGE_STEP = 'a write reaches one place, so its path has no ranges';
-      if (stmtExpr?.type === 'FuncUpdate' || stmtExpr?.type === 'DeepUpdate' || this.check('DUPDATE')) {
-        throw new ZyStaticError('collection update ($~) requires a place to write', line, RANGE_STEP);
-      }
-      return this.editStmtOrExpr(this.continueStmtExpr(stmtExpr, start), line);
-    }
-
-    // subscript assign: name[idx] = val
+    // Decision 6: the indexed assignment is withdrawn, in all three collections.
+    // `=` means "this NAME now holds this value", and `u["k"] = v` names
+    // nothing — it reaches inside a structure and changes a part. Modifying is
+    // `$~`, which says so, and nesting is navigated with `>`: `m[1>2]`.
+    //
+    // Anything else that opens with a bracket is the expression it is, read by
+    // the navigator that reads one anywhere. This branch used to read the index
+    // by itself and build the node again from a comparison, and every shape it
+    // had not thought of — a group, a `;`, a `- -1` — ran here or was refused
+    // here and nowhere else.
     if (this.check('LBRACKET') && this.peek().line === this.prevEndLine()) {
-      this.adv();
-      let idx = this.parseExpr();
-      // `m[i>j>k]$~ v` — a nav path of three steps or more (ZYJS-012).
-      //
-      // At statement position the bracket is consumed before the nav parser
-      // sees it, so the path arrives here as a `>` COMPARISON and the branches
-      // below rebuild it with `flattenGtChain`. But `parseExpr` reads exactly
-      // ONE comparison — `>` does not chain — so `m[1>2>1]` left a `>` sitting
-      // in front of the `]` and the whole statement died on
-      // `Expected RBRACKET, got '>'`. The READ `>> m[1>2>1] ¶` was fine all
-      // along: it goes through `parseNavContent`, which loops over `>` itself.
-      //
-      // Keep folding to the left, which is the shape `flattenGtChain` already
-      // flattens, so the rebuild below is unchanged. `parseAdditive` for the
-      // operand, for the reason `parseNavAtom` gives: at this position `>` is a
-      // separator and not an operator, so a full comparison would swallow it.
-      while (this.check('GT')) {
-        this.adv();
-        idx = { type: 'BinOp', op: '>', left: idx, right: this.parseAdditive() };
+      const groups = this.indexedAssignment(compound);
+      if (groups > 0) {
+        throw new ZyStaticError(
+          `indexed assignment does not exist: '${name}[…] =' is not a form of Zymbol`, tok0,
+          groups > 1
+            ? `nesting is navigated with '>', so this is '${name}[i>j]$~ value' — '=' gives a value to a NAME, '$~' changes part of a collection`
+            : `use '${name}[i]$~ value' to modify in place — '=' gives a value to a NAME, '$~' changes part of a collection`);
       }
-      // One text per failure: a bracket opened for an index and never closed is
-      // the same failure here as in any expression, so it gets `closeNav`'s
-      // words and not a third private set. This branch used to have its own
-      // — "expected ']' after index expression", with no help at all — and it
-      // agreed with nothing but the Rust statement path that said the same and
-      // is gone (GLB-027). Which of the two helps is `is_nav_index`'s choice in
-      // Rust; here the `>` fold above has already answered it.
-      this.eat('RBRACKET', "expected ']' after index",
-        (idx?.type === 'BinOp' && idx.op === '>')
-          ? 'array indexing must use brackets: arr[index] or arr[i>j]'
-          : 'array indexing must use brackets: arr[index]');
-      // A hot name opening a statement with `[` used to be read as an
-      // assignment by both Rust parsers, where nothing but `=` could follow,
-      // and this engine copied the refusal (ZYJS-021). The message it copied
-      // was the last caller of the withdrawn indexed assignment and its help
-      // taught `arr[i] = val`, a form that does not exist (COL-2), so the help
-      // was never copied — GLB-027. The refusal itself is gone now: the gate
-      // that routed `x°[` there was the asymmetry, not the wording. `x°[1]$~ 5`
-      // and the bare read `x°[1]` are the same forms as their cold twins and
-      // take the same branches below, so nothing here asks about `hot` any
-      // more — it rides along on the receiver instead.
-      // Decision 6: the indexed assignment is withdrawn, in all three
-      // collections. `=` means "this NAME now holds this value", and
-      // `u["k"] = v` names nothing — it reaches inside a structure and changes a
-      // part. Two different operations under one sign. Modifying is `$~`, which
-      // says so.
-      //
-      // It could not be withdrawn until `u["k"]$~ v` worked as a statement
-      // (decision 12), which landed first: prohibiting the old form while the
-      // new one did nothing would have left no way to change an element at all.
-      if (this.check('ASSIGN') || compound[this.peek().type]) {
-        throw new ZyError(
-          `indexed assignment does not exist: '${name}[…] =' is not a form of Zymbol\n` +
-          `= help: use '${name}[i]$~ value' to modify in place — ` +
-          `'=' gives a value to a NAME, '$~' changes part of a collection`,
-          line);
-      }
-      // `m[1][2] = 77` — chained brackets. The indexed assignment does not exist
-      // at ANY depth, and nesting is navigated with `>`: `m[1>2]`. This engine
-      // ran the line and changed nothing — a silent no-op, which is worse than a
-      // program that does not compile, and it is the oldest red in the gate.
-      //
-      // Both halves belong in the message: a reader who wrote this needs the
-      // notation as well as the rule.
-      if (this.check('LBRACKET')) {
-        let i = 0, depth = 0;
-        while (this.pos + i < this.toks.length) {
-          const t = this.toks[this.pos + i++];
-          if (t.type === 'LBRACKET') depth++;
-          else if (t.type === 'RBRACKET') { depth--; if (depth === 0 && this.toks[this.pos + i]?.type !== 'LBRACKET') break; }
-        }
-        const after = this.peek(i)?.type;
-        if (after === 'ASSIGN' || compound[after]) {
-          throw new ZyError(
-            `indexed assignment does not exist: '${name}[…] =' is not a form of Zymbol\n` +
-            `= help: nesting is navigated with '>', so this is '${name}[i>j]$~ value' — ` +
-            `'=' gives a value to a NAME, '$~' changes part of a collection`,
-            line);
-        }
-      }
-      // `name[i]$~ v` as a statement. The bracket was consumed above, so the
-      // `$~` never reached the nav-index parser that builds FuncUpdate — which
-      // is why this form was a silent no-op here while neither Rust engine
-      // could even parse it. Build the node directly (decision 12).
-      if (this.check('DUPDATE')) {
-        this.adv();
-        /* BUG-ZYB-002: the value is a whole expression, juxtaposition included — the
-           same thing the right-hand side of `=` accepts, because `d[k]$~ v` IS an
-           assignment. `parseUnary` took one operand and left the rest of the line to
-           be parsed as its own statement, where a bare identifier is a statement with
-           no effect and no diagnostic, so `d["a"]$~ "" v` assigned `""` and dropped
-           `v` in silence. */
-        const val = this.parseExprJuxt();
-        const obj = { type: 'Ident', name, hot, line: tok0.line, col: tok0.col ?? null };
-        // `m[i>j]$~ v` — the deep form. `parseExpr` above read `i>j` as a
-        // COMPARISON, because at statement position the bracket is consumed
-        // before the nav parser ever sees it, so `m[1>2]$~ 77` indexed with the
-        // boolean and raised "index out of bounds" while both Rust engines
-        // navigated two levels. Rebuild the path from the comparison.
-        if (idx?.type === 'BinOp' && idx.op === '>') {
-          return this.editStmtOrExpr(
-            { type: 'DeepUpdate', obj, path: Parser.flattenGtChain(idx), value: val }, line);
-        }
-        return this.editStmtOrExpr({ type: 'FuncUpdate', obj, index: idx, value: val }, line);
-      }
-      // `m[i>j]` at STATEMENT position, followed by anything other than `$~`:
-      // `parseExpr` above read `i>j` as a COMPARISON, because the bracket is
-      // consumed before the nav parser ever sees it. The `$~` branch already
-      // rebuilt the path from it; every other edit fell through here with a
-      // boolean for an index, so `d["n">"l"]$+ 9` raised "a navigation step is
-      // a position or a key, got bool" while both Rust engines navigated two
-      // levels. Same rebuild, one branch earlier.
-      const spec = (idx?.type === 'BinOp' && idx.op === '>')
-        ? { kind: 'path', path: Parser.flattenGtChain(idx) }
-        : { kind: 'simple', index: idx };
-      let left = { type: 'NavIndex', obj: { type: 'Ident', name, hot, line: tok0.line, col: tok0.col ?? null }, spec };
-      return this.editStmtOrExpr(this.continueStmtExpr(this.parsePostfixRest(left), start), line);
     }
 
-    let left = { type: 'Ident', name, hot, line: tok0.line, col: tok0.col ?? null };
+    // A name before `->` is a parameter: a lambda nobody keeps.
+    if (this.check('ARROW')) return { type: 'ExprStmt', expr: this.continueFrom(start) };
+
+    let left = { type: 'Ident', name, hot, preHot, line: tok0.line, col: tok0.col ?? null };
+    const opensCall = this.check('SCOPE') || (this.check('LPAREN') && this.peek().line === this.prevEndLine());
     const stmtExpr = this.parsePostfixRest(left);
     // A statement that opens with a call is that call and nothing more, as
     // `parse_function_call_statement` requires. `f(1) + 2` used to end at the
     // `)` and leave `+ 2` for a statement of its own (ZYJS-021). On the next
     // line too, as Rust reads it: no binary operator starts a statement.
-    const BINARY = ['PLUS', 'MINUS', 'TIMES', 'DIV', 'IDIV', 'MOD', 'POW', 'EQ', 'NEQ', 'LT', 'GT', 'LTE', 'GTE', 'AND', 'OR'];
-    if ((stmtExpr?.type === 'Call' || stmtExpr?.type === 'CallExpr')
-        && BINARY.includes(this.peek().type)) {
-      throw new ZyStaticError('expected function call', line, 'only function calls can be used as statements');
+    // An edit of what it returns has its own refusal, in `editStmtOrExpr`.
+    const CONTINUES = ['PLUS', 'MINUS', 'TIMES', 'DIV', 'IDIV', 'MOD', 'POW', 'EQ', 'NEQ', 'LT', 'GT', 'LTE', 'GTE', 'AND', 'OR', 'PIPE'];
+    const called = ['Call', 'CallExpr'].includes(stmtExpr?.type);
+    if (called ? CONTINUES.includes(this.peek().type) : opensCall && !Parser.isEditNode(stmtExpr)) {
+      throw new ZyStaticError('expected function call', tok0, 'only function calls can be used as statements');
     }
     return this.editStmtOrExpr(this.continueStmtExpr(stmtExpr, start), line);
   }
@@ -3060,6 +2953,11 @@ export class Parser {
     // one followed by an operator is refused above.
     if (expr?.type === 'Call' || expr?.type === 'CallExpr') return expr;
     if (!Parser.STMT_CONTINUES.has(this.peek().type)) return expr;
+    return this.continueFrom(start);
+  }
+
+  /** The whole expression from `start`, read again. */
+  continueFrom(start) {
     this.pos = start;
     return this.parseExpr();
   }
@@ -3067,14 +2965,6 @@ export class Parser {
   // The editing half of the `$` family. The consulting half — `$#`, `$?`, `$[..]`,
   // `$>`, `$|`, `$<`, … — never modifies anything, so discarding its result is
   // dead code (decision 19) and not a modification.
-  // `i>j>k` read as a chain of `>` comparisons, rebuilt as a navigation path.
-  // Path atoms are `{kind, expr}`, the shape `parseNavContent` produces.
-  static flattenGtChain(e) {
-    return (e?.type === 'BinOp' && e.op === '>')
-      ? [...Parser.flattenGtChain(e.left), ...Parser.flattenGtChain(e.right)]
-      : [{ kind: 'index', expr: e }];
-  }
-
   // The CONSULTING half. It always builds and never modifies, so discarding one
   // as a statement is dead code — COLLECTIONS.md § 1, decision 19. It was
   // documented and enforced nowhere: `s$~~["a":"X"]` on its own line ran and
@@ -3127,7 +3017,6 @@ export class Parser {
     // A bracket directly after a bracket never reaches here: it is refused when
     // it is READ (GLB-072), so the `CHAINED` help this had was deleted with its
     // Rust twin (GLB-077). The dot composes freely.
-    const RANGE_STEP = 'a write reaches one place, so its path has no ranges';
     // Two causes, two headlines — the Rust engines distinguish them and this
     // engine gave the bracket-after-bracket message to both, so `f()[1]$~ 5`
     // was reported as a path problem it does not have.
@@ -3139,12 +3028,15 @@ export class Parser {
     // `°` is not decoration on the receiver: it says which scope the name lives
     // in. The desugaring assigns to that name, so it has to assign with the
     // same anchoring or `x°[1]$~ 5` would write somewhere else than `x°` reads.
-    let rootHot = false;
+    let mark = { hot: false, preHot: false, anchor: null };
     const flatten = (e) => {
       const steps = [];
       const go = (n) => {
         if (!n) return { err: NO_NAME };
-        if (n.type === 'Ident') { rootHot = n.hot ?? false; return n.name; }
+        if (n.type === 'Ident') {
+          mark = { hot: !!n.hot, preHot: !!n.preHot, anchor: n.preHot ? 'above' : n.hot ? 'loop' : null };
+          return n.name;
+        }
         if (n.type === 'NavIndex') {
           const root = go(n.obj);
           if (typeof root !== 'string') return root;
@@ -3159,7 +3051,7 @@ export class Parser {
                      && n.spec.paths[0].some(a => a.kind === 'range')) {
             // `a[1..2]`: one bracket whose path has a range (GLB-077).
             return { err: RANGE_STEP };
-          } else return { err: NO_NAME };
+          } else return { err: EXPR_NO_NAME };
           return root;
         }
         if (n.type === 'FieldAccess' && !n.scoped) {
@@ -3180,29 +3072,51 @@ export class Parser {
       // Decision 20: an edit with nowhere to write is refused, rather than run
       // for a result nothing holds.
       if (f.err) {
-        throw new ZyStaticError(f.err === NO_NAME ? NO_NAME_HEAD : 'this edit has nothing to write into', line, f.err);
+        throw new ZyStaticError(f.err === NO_NAME ? NO_NAME_HEAD : 'this edit has nothing to write into', startOf(expr), f.err);
       }
-      if (f.steps.length === 0) return { type: 'InPlaceEdit', name: f.root, hot: rootHot, expr, line };
+      if (f.steps.length === 0) return { type: 'InPlaceEdit', name: f.root, ...mark, expr, line };
 
       // The receiver is inside the name. `$~` carries its own final step, so it
       // moves onto the whole path; every other edit keeps its shape and is put
       // back where it came from.
-      const obj = { type: 'Ident', name: f.root, hot: rootHot, line };
+      const obj = { type: 'Ident', name: f.root, hot: mark.hot, preHot: mark.preHot, line };
       if (expr.type === 'FuncUpdate') {
         const last = expr.key !== undefined
           ? { kind: 'index', key: expr.key }
           : { kind: 'index', expr: expr.index, single: true };
         const deep = { type: 'DeepUpdate', obj, path: [...f.steps, last], value: expr.value };
-        return { type: 'InPlaceEdit', name: f.root, hot: rootHot, expr: deep, line };
+        return { type: 'InPlaceEdit', name: f.root, ...mark, expr: deep, line };
       }
       if (expr.type === 'DeepUpdate') {
         const deep = { type: 'DeepUpdate', obj, path: [...f.steps, ...expr.path], value: expr.value };
-        return { type: 'InPlaceEdit', name: f.root, hot: rootHot, expr: deep, line };
+        return { type: 'InPlaceEdit', name: f.root, ...mark, expr: deep, line };
       }
       const deep = { type: 'DeepUpdate', obj, path: f.steps, value: expr };
-      return { type: 'InPlaceEdit', name: f.root, hot: rootHot, expr: deep, line };
+      return { type: 'InPlaceEdit', name: f.root, ...mark, expr: deep, line };
     }
     return { type: 'ExprStmt', expr };
+  }
+
+  // What can stand right after a complete expression, on its line, and be joined
+  // to it — `can_juxtapose` in zymbol-parser/src/variables.rs, the same list.
+  static JUXTAPOSED = new Set(['STR', 'CHAR', 'NUM', 'FLOAT', 'BOOL', 'IDENT', 'HOT_IDENT',
+    'CAST_FLOAT', 'CAST_INT_ROUND', 'CAST_INT_TRUNC', 'CAST_CHAR', 'DATA_OP', 'NOT']);
+
+  // `first` and what is juxtaposed to it. A `(` joins only where `paren` says so
+  // and only a literal or an operation: after anything else it is ambiguous.
+  juxtaposed(first, paren, type = 'ImplicitConcat') {
+    const items = [first];
+    const joins = () => {
+      const t = this.peek();
+      if (t.line !== this.prevEndLine()) return false;
+      if (Parser.JUXTAPOSED.has(t.type)) return true;
+      // A `|` opens the bare bars `|n|` (D-25) unless it closes the bars it is in.
+      if (t.type === 'VBAR') return !this.barDepth;
+      return paren && t.type === 'LPAREN'
+        && (items.length > 1 || first.type === 'Literal' || first.type === 'BinOp');
+    };
+    while (joins()) items.push(this.parseExpr());
+    return items.length === 1 ? first : { type, items };
   }
 
   // Parse an expression in a delimited position — a call argument, an array
@@ -3211,44 +3125,24 @@ export class Parser {
   // Unlike parseRHS, a following '(' never continues the chain here: it is
   // ambiguous with a lambda, a tuple and a grouped expression (HLZ-007).
   parseExprJuxt() {
-    const first = this.parseExpr();
-    const juxtStart = new Set(['STR', 'IDENT', 'NUM', 'FLOAT', 'CHAR', 'BOOL']);
-    const items = [first];
-    // A `|` opens the bare bars `|n|` (D-25) unless it closes the bars it is
-    // in, as in parseRHS: `f("ab" |0x41|)` and `["x" |0x41|]` were refused
-    // here while both Rust engines ran them (found writing C-2's probes).
-    while (this.peek().line === this.prevEndLine()
-           && (juxtStart.has(this.peek().type) || (this.check('VBAR') && !this.barDepth))) {
-      items.push(this.parseExpr());
-    }
-    if (items.length === 1) return first;
-    return { type: 'ImplicitConcat', items };
+    return this.juxtaposed(this.parseExpr(), false);
   }
 
+  // The value of `=`, `:=` and `<~`.
   parseRHS() {
-    const first = this.parseExpr();
-    if (this.check('COMMA')) {
-      const items = [first];
-      while (this.match('COMMA')) items.push(this.parseExpr());
-      return { type: 'CommaJoin', items };
-    }
-    // Implicit string concatenation: collect multiple expressions on the same line
-    const implicitExprStart = new Set(['STR','IDENT','NUM','FLOAT','CHAR','BOOL','LPAREN','LBRACKET','MINUS','NOT','CAST_FLOAT','CAST_INT_ROUND','CAST_INT_TRUNC','CAST_CHAR','DATA_OP','MATCH','ELSE']);
-    const items = [first];
-    // A `|` opens the bare bars `|n|` (D-25) unless it closes the bars it is in.
-    while (this.peek().line === this.prevEndLine()
-           && (implicitExprStart.has(this.peek().type) || (this.check('VBAR') && !this.barDepth))) {
-      items.push(this.parseExpr());
-    }
-    if (items.length === 1) return first;
-    return { type: 'ImplicitConcat', items };
+    return this.juxtaposed(this.parseExpr(), true);
   }
 
   // ─── Expression grammar ──────────────────────────────────────────────────
 
   parseExpr() {
-    if (this.isLambdaStart() && !this.isGroupedLambda()) return this.parseLambda();
-    return this.parsePipe();
+    // What is inside the brackets of a `|>`'s target is an expression like any other.
+    // So is what is inside an item of `>>`.
+    const saved = this.inPipeTarget, item = this.inOutputItem;
+    this.inPipeTarget = this.inOutputItem = false;
+    try {
+      return this.parsePipe();
+    } finally { this.inPipeTarget = saved; this.inOutputItem = item; }
   }
 
   /**
@@ -3276,20 +3170,23 @@ export class Parser {
       if (t.type === 'LPAREN') depth++;
       else if (t.type === 'RPAREN') depth--;
     }
-    if (this.peek(i).type === 'ARROW') return true;
-    i = 1;
-    while (this.pos + i < this.toks.length) {
-      const t = this.toks[this.pos + i];
-      if (t.type === 'ARROW') return true;
-      if (t.type === 'RPAREN' || t.type === 'EOF') return false;
-      if (t.type !== 'IDENT' && t.type !== 'COMMA') return false;
-      i++;
+    if (this.peek(i).type === 'ARROW') {
+      // `(a, b) ->`: names, one comma between each two and none after the last.
+      const inside = this.toks.slice(this.pos + 1, this.pos + i - 1).map(t => t.type);
+      return inside.length === 0 || (inside.length % 2 === 1
+        && inside.every((t, k) => t === (k % 2 ? 'COMMA' : 'IDENT')));
+    }
+    // `(a, b -> …)`: the same names and commas, with the arrow inside.
+    for (i = 1; this.peek(i).type === 'IDENT'; i += 2) {
+      if (this.peek(i + 1).type === 'ARROW') return true;
+      if (this.peek(i + 1).type !== 'COMMA') return false;
     }
     return false;
   }
 
   parseLambda() {
     const params = [];
+    const start = this.peek();
     let parensWrapped = false, sawParen = false;
     if (this.check('LPAREN')) {
       sawParen = true;
@@ -3326,7 +3223,9 @@ export class Parser {
     if (parensWrapped) this.match('RPAREN');
     // For zymbol_vm.js's compiler, Rust's shape: `(a, b) -> e` has its
     // parameters in parentheses; `(a -> e)` is a lambda in a group.
-    return { type: 'Lambda', params, body, paramsParen: sawParen && !parensWrapped, ...(parensWrapped ? { paren: true } : {}) };
+    const lambda = { type: 'Lambda', params, body, paramsParen: sawParen && !parensWrapped, ...(parensWrapped ? { paren: true } : {}) };
+    STARTS.set(lambda, start);
+    return lambda;
   }
 
   parsePipe() {
@@ -3335,33 +3234,70 @@ export class Parser {
       const saved = this.inPipeTarget;
       this.inPipeTarget = true;
       let rhs;
-      try { rhs = this.parseOr(); } finally { this.inPipeTarget = saved; }
+      try { rhs = this.parsePipeTarget(); } finally { this.inPipeTarget = saved; }
       left = { type: 'Pipe', value: left, rhs };
     }
     return left;
   }
 
+  /**
+   * What `|>` hands its value to: something callable and, once, its arguments —
+   * `parse_postfix_without_calls` in Rust. It was read as a whole expression, so
+   * `v |> f(_)$#` and `v |> f(_) + 1` ran here and nowhere else (GLB-188).
+   */
+  parsePipeTarget() {
+    const target = this.isLambdaStart() && !this.isGroupedLambda() ? this.parseLambda()
+      : this.parsePostfixRest(this.parsePrimary(), true);
+    // On the next line a `(` starts a statement, as after any other callable.
+    if (!this.check('LPAREN') || this.peek().line !== this.prevEndLine()) return target;
+    this.adv();
+    const args = [];
+    if (!this.check('RPAREN')) for (;;) {
+      if (this.match('ELSE')) args.push({ type: 'Ident', name: '_' });
+      else {
+        const saved = this.inPipeTarget;
+        this.inPipeTarget = false;
+        try { args.push(this.parseOr()); } finally { this.inPipeTarget = saved; }
+      }
+      if (!this.match('COMMA')) break;
+    }
+    args.outArgs = [];
+    this.closeCallArgs(target);
+    return target.type === 'Ident' ? Parser.callOf(target, args)
+      : { type: 'CallExpr', callee: target, args, line: target.line ?? this.peek()?.line ?? null };
+  }
+
   parseOr()             { return this.parseBinLeft(['OR'],  () => this.parseAnd()); }
   parseAnd()            { return this.parseBinLeft(['AND'], () => this.parseComparison()); }
+  // An index of `$[…]` or `$-[…]`: an addition, as either side of any `..` is
+  // (D-31). `a$-[1 |> f(_)]` ran here and in neither Rust engine (ZYJS-099).
+  parseBound() {
+    const saved = this.inPipeTarget, item = this.inOutputItem;
+    this.inPipeTarget = this.inOutputItem = false;
+    try { return this.parseAdditive(); } finally { this.inPipeTarget = saved; this.inOutputItem = item; }
+  }
+
   parseComparison() {
     const line = this.peek()?.line ?? null;
-    let left = this.parseAdditive();
+    let left = this.notRange(this.parseAdditive());
     if (this.inMatchBody) return left;
     const cmp = { EQ:'==', NEQ:'<>', LT:'<', GT:'>', LTE:'<=', GTE:'>=' };
-    const op  = cmp[this.peek().type];
-    if (op) {
+    for (let op; (op = cmp[this.peek().type]);) {
       this.adv();
-      left = { type:'BinOp', op, left, right: this.parseAdditive(), line };
-      // D-31: `..` binds tighter than a comparison, so `a < b..c` compares
-      // with a range, and a range is not a value (D4). The Rust engines refuse
-      // it with this sentence; without this, the `..` was left for the
-      // statement and `? 1 < 2..3 { … }` said "expected '{' to start block".
-      if (this.check('RANGE')) {
-        throw new ZyStaticError('ranges can only be used in for-each loops',
-          this.peek(), "write '@ name:a..b { … }'; a range is not a value");
-      }
+      left = { type:'BinOp', op, left, right: this.notRange(this.parseAdditive()), line };
     }
     return left;
+  }
+
+  // D-31: `..` binds tighter than a comparison, so in `a < b..c` and in
+  // `x = 1..2` what follows the additive is a range, and a range is not a value
+  // (D4). The Rust engines say so wherever it is written; the `..` was left here
+  // to whoever came next, and `x = 1..2` said "unexpected token" (ZYJS-097).
+  notRange(e) {
+    if (this.check('RANGE'))
+      throw new ZyStaticError('ranges can only be used in for-each loops', startOf(e) ?? this.peek(),
+        "write '@ name:a..b { … }'; a range is not a value");
+    return e;
   }
   parseAdditive()       { return this.parseBinLeft(['PLUS','MINUS'], () => this.parseMultiplicative()); }
   parseMultiplicative() { return this.parseBinLeft(['TIMES','DIV','IDIV','MOD'], () => this.parseExponent()); }
@@ -3395,12 +3331,17 @@ export class Parser {
   // argument of `$+`, `[1] $+ -4 $+ 5` is `([1] $+ -4) $+ 5`, and dropping the
   // flag here made it `[1] $+ -(4 $+ 5)` — an append to an Int.
   parseUnary(noCollectionChain) {
-    const uline = this.peek()?.line ?? null;
-    if (this.match('MINUS')) return { type: 'UnaryOp', op: '-', operand: this.parseUnary(noCollectionChain), line: uline };
+    const start = this.peek(), uline = start?.line ?? null;
+    const unary = op => {
+      const e = { type: 'UnaryOp', op, operand: this.parseUnary(noCollectionChain), line: uline };
+      STARTS.set(e, start);
+      return e;
+    };
+    if (this.match('MINUS')) return unary('-');
     // `+x` — a form of the language (decided 2026-09-15, GLB-019 B). Both Rust
     // parsers read it and this one said `expected expression, found Plus`.
-    if (this.match('PLUS'))  return { type: 'UnaryOp', op: '+', operand: this.parseUnary(noCollectionChain), line: uline };
-    if (this.match('NOT'))   return { type: 'UnaryOp', op: '!', operand: this.parseUnary(noCollectionChain), line: uline };
+    if (this.match('PLUS'))  return unary('+');
+    if (this.match('NOT'))   return unary('!');
     if (noCollectionChain && this.isLambdaStart()) return this.parseLambda();
     return noCollectionChain ? this.parsePostfixNoChain() : this.parsePostfix();
   }
@@ -3426,14 +3367,12 @@ export class Parser {
   //
   // Only `simple` and `path` specs: those reach into a collection, while
   // `arr[[i>j]]` and `arr[p ; q]` build a new one out of it.
-  rejectChainedIndex(left, line) {
+  rejectChainedIndex(left) {
     if (left?.type !== 'NavIndex') return;
     if (left.spec?.kind !== 'simple' && left.spec?.kind !== 'path') return;
     const name = this.indexRootName(left);
-    throw new ZyError(
-      `chained index does not exist: '${name}[…][…]' is not a form of Zymbol\n` +
-      `= help: nesting is navigated with '>', so this is '${name}[i>j]' — one bracket group addresses one element, however deep it lies`,
-      line);
+    throw new ZyStaticError(`chained index does not exist: '${name}[…][…]' is not a form of Zymbol`, startOf(left),
+      `nesting is navigated with '>', so this is '${name}[i>j]' — one bracket group addresses one element, however deep it lies`);
   }
 
   // The name the chained access hangs off. Anything but an identifier at the
@@ -3453,12 +3392,15 @@ export class Parser {
     const primary = this.parsePrimary();
     const sameLine = () => this.peek().line === this.prevEndLine();
     let left = primary;
-    while (true) {
+    while (!(this.inOutputItem && !sameLine())) {
       if (this.check('LBRACKET') && sameLine()) {
-        this.rejectChainedIndex(left, this.peek().line);
+        this.rejectChainedIndex(left);
         const navAhead = this.isNavIndexAhead();
         this.adv(); const spec = this.parseNavContent(); this.closeNav(spec, navAhead);
         left = { type: 'NavIndex', obj: left, spec };
+      } else if (this.check('SCOPE') && (left.type !== 'Ident' || left.paren)) {
+        break;   // only a module's name has functions inside
+
       } else if (this.check('DOT') || this.check('SCOPE')) {
         // Record which operator produced this node. `::` and `.` build the same shape but
         // are not interchangeable: `alias::fn` and `alias.CONST` address the module
@@ -3470,8 +3412,8 @@ export class Parser {
         left = { type: 'FieldAccess', obj: left, field, scoped, fieldLine: ft.line, fieldCol: ft.col ?? null };
       } else if (this.check('LPAREN') && sameLine() && left.type === 'Ident') {
         this.adv(); const args = this.parseArgList(); this.closeCallArgs(left);
-        left = { type: 'Call', callee: left.name, args, line: left.line ?? this.peek()?.line ?? null, ...(left.paren ? { calleeParen: true } : {}) };
-      } else if (this.check('LPAREN') && sameLine() && left.type !== 'Ident') {
+        left = Parser.callOf(left, args);
+      } else if (this.check('LPAREN') && sameLine() && left.type !== 'Ident' && left.type !== 'Literal') {
         this.adv(); const args = this.parseArgList(); this.closeCallArgs(left);
         left = { type: 'CallExpr', callee: left, args, line: left.line ?? this.peek()?.line ?? null };
       } else break;
@@ -3479,7 +3421,7 @@ export class Parser {
     return left;
   }
 
-  parsePostfixRest(left) {
+  parsePostfixRest(left, pipeTarget = false) {
     const COL_TOKENS = new Set(['DLEN','DAPPEND','DAPPEND_AT','DREMOVEALL','DREMOVE',
       'DFINDALL','DCONTAINS','DSORTASC','DSORTDESC','DSORT',
       'DMAP','DFILTER','DREDUCE','DSLICE','DERROR','DERRORPROP','DREPLACE',
@@ -3487,6 +3429,7 @@ export class Parser {
 
     while (true) {
       const sameLine = () => this.peek().line === this.prevEndLine();
+      if (this.inOutputItem && !sameLine()) break;
 
       if (this.check('LBRACKET') && sameLine()) {
         // Before the group is read, so it lands whatever follows: a chained
@@ -3494,25 +3437,23 @@ export class Parser {
         // after the `$~` branch left `arr[1][1]$~ 0` and `x = arr[1][1]$~ 0`
         // running, because those have somewhere to put the result and so never
         // reached the edit refusal that was supposed to catch them.
-        this.rejectChainedIndex(left, this.peek().line);
+        this.rejectChainedIndex(left);
         const navAhead = this.isNavIndexAhead();
         this.adv();
         const spec = this.parseNavContent();
         this.closeNav(spec, navAhead);
-        if ((spec.kind === 'simple' || spec.kind === 'path') && this.check('DUPDATE')) {
-          this.adv();
-          // See BUG-ZYB-002 above: the value is a full expression.
-          const val = this.parseExprJuxt();
-          if (spec.kind === 'simple') {
-            // arr[i]$~ val — single-level functional update
-            left = { type: 'FuncUpdate', obj: left, index: spec.index, value: val };
-          } else {
-            // arr[i>j]$~ val — deep functional update (G1)
-            left = { type: 'DeepUpdate', obj: left, path: spec.path, value: val };
-          }
-        } else {
-          left = { type: 'NavIndex', obj: left, spec };
-        }
+        left = { type: 'NavIndex', obj: left, spec };
+
+      } else if (pipeTarget && (this.check('LPAREN') || this.check('SCOPE'))) {
+        break;
+
+      // `.k` goes on to the next line after a name or a call — a chain — and not
+      // after a `$` operation or `#?`, which ends with its line.
+      } else if (this.check('DOT') && !sameLine() && !left.paren && ['CollectionOp', 'TypeMetadata'].includes(left.type)) {
+        break;
+
+      } else if (this.check('SCOPE') && (left.type !== 'Ident' || left.paren)) {
+        break;   // only a module's name has functions inside
 
       } else if (this.check('DOT') || this.check('SCOPE')) {
         const scoped = this.check('SCOPE');
@@ -3532,21 +3473,15 @@ export class Parser {
         // `::` addresses a module namespace, which is not a place, so it is out.
         // Carrying the key as a plain string rather than a synthesised literal
         // node keeps it out of the checker's expression walk.
-        if (!scoped && this.check('DUPDATE')) {
-          this.adv();
-          const val = this.parseExprJuxt();
-          left = { type: 'FuncUpdate', obj: left, key: field, value: val };
-        } else {
-          // Where the name after the operator is: the `std/` refusals point at
-          // it, as `check_stdlib_access` does (ZYVM-008).
-          left = { type: 'FieldAccess', obj: left, field, scoped, fieldLine: ft.line, fieldCol: ft.col ?? null };
-        }
+        // Where the name after the operator is: the `std/` refusals point at
+        // it, as `check_stdlib_access` does (ZYVM-008).
+        left = { type: 'FieldAccess', obj: left, field, scoped, fieldLine: ft.line, fieldCol: ft.col ?? null };
 
       } else if (this.check('LPAREN') && sameLine() && left.type === 'Ident') {
         this.adv();
         const args = this.parseArgList();
         this.closeCallArgs(left);
-        left = { type: 'Call', callee: left.name, args, line: left.line ?? this.peek()?.line ?? null, ...(left.paren ? { calleeParen: true } : {}) };
+        left = Parser.callOf(left, args);
 
       } else if (this.check('LPAREN') && sameLine() && left.type !== 'Ident' && left.type !== 'Literal') {
         this.adv();
@@ -3561,16 +3496,40 @@ export class Parser {
         this.adv();
         left = { type: 'TypeMetadata', obj: left };
 
-      } else if (this.check('DUPDATE') && !['NavIndex', 'FieldAccess'].includes(left?.type)) {
-        // An index or a key is built into an edit above; anything else has no
-        // place to write, and `5$~ 9` said "expected expression" (ZYJS-021).
-        throw new ZyStaticError('collection update ($~) requires a place to write', this.peek(),
-          'use: arr[i]$~ value, arr[i>j]$~ value, or d.key$~ value');
+      } else if (this.check('DUPDATE')) {
+        left = this.parseUpdate(left);
       } else {
         break;
       }
     }
     return left;
+  }
+
+  /**
+   * `place$~ value`. The place is one element or one key, in parentheses or
+   * not; anything else has nowhere to write, and `5$~ 9` said "expected
+   * expression" (ZYJS-021). The value is a full expression, juxtaposition
+   * included (BUG-ZYB-002).
+   */
+  parseUpdate(place) {
+    const kind = place?.type === 'NavIndex' ? place.spec.kind : place?.type === 'FieldAccess' && !place.scoped ? 'key' : null;
+    const ranged = place?.type === 'NavIndex' && rangedPath(place.spec);
+    if (ranged || !['simple', 'path', 'key'].includes(kind)) {
+      throw new ZyStaticError('collection update ($~) requires a place to write', startOf(place),
+        ranged ? RANGE_STEP : 'use: arr[i]$~ value, arr[i>j]$~ value, or d.key$~ value');
+    }
+    this.adv();
+    const value = this.parseExprJuxt();
+    if (kind === 'simple') return { type: 'FuncUpdate', obj: place.obj, index: place.spec.index, value };
+    if (kind === 'path') return { type: 'DeepUpdate', obj: place.obj, path: place.spec.path, value };
+    return { type: 'FuncUpdate', obj: place.obj, key: place.field, value };
+  }
+
+  /** `name(args)`; it starts where the name does. */
+  static callOf(name, args) {
+    const call = { type: 'Call', callee: name.name, args, line: name.line ?? null, ...(name.paren ? { calleeParen: true } : {}) };
+    STARTS.set(call, startOf(name));
+    return call;
   }
 
   // ─── Navigation index parsing ─────────────────────────────────────────────
@@ -3587,7 +3546,7 @@ export class Parser {
     switch (t1?.type) {
       case 'LBRACKET': return true;
       case 'NUM': return sep(t2);
-      case 'IDENT': return !t1.hot && sep(t2);
+      case 'IDENT': return sep(t2);
       case 'STR': return (Array.isArray(t1.value) ? t1.value.every(p => p.t === 'lit') : true) && sep(t2);
       case 'MINUS': return t2?.type === 'NUM' && sep(this.peek(3));
       case 'LPAREN': {
@@ -3719,7 +3678,7 @@ export class Parser {
       return { type: 'Literal', kind: 'int', value: -n.value };
     }
     if (t.type === 'NUM' || t.type === 'IDENT' || t.type === 'STR') return this.parsePrimary();
-    if (t.type === 'LPAREN' && !this.isLambdaStart()) {
+    if (t.type === 'LPAREN') {
       this.adv();
       const e = this.parseExpr();
       if (!this.check('RPAREN')) {
@@ -3768,11 +3727,11 @@ export class Parser {
   parseNavStructured() {
     const groups = [];
     do {
-      this.eat('LBRACKET');
+      this.eat('LBRACKET', "expected '[' to open extraction group", 'each group must be wrapped: [path] or [path1, path2]');
       const paths = [];
       do {
-        const path = [this.parseNavAtom()];
-        while (this.match('GT')) path.push(this.parseNavAtom());
+        const path = [this.parseNavStep()];
+        while (this.match('GT')) path.push(this.parseNavStep());
         paths.push(path);
       } while (this.match('COMMA'));
       this.eat('RBRACKET', "expected ']' to close extraction group", 'each group must be wrapped: [path] or [path1, path2]');
@@ -3811,6 +3770,19 @@ export class Parser {
     if (hit) throw new ZyStaticError(hit[0], next, hit[1]);
   }
 
+  // What `$>`, `$|` and `$<` apply: a lambda written here or the name of a
+  // function, and no other expression — `parse_lambda_or_ident` in Rust. A name
+  // ends there: `xs$| f()` calls what the filter gives.
+  parseLambdaOrName() {
+    const t = this.peek();
+    if (this.isLambdaStart()) return this.parseLambda();
+    if (t.type === 'LPAREN') { this.requireLambdaInParens(); return this.parseLambda(); }
+    this.eat('IDENT', 'expected parameter name in lambda', 'lambda syntax: x -> expr');
+    const name = { type: 'Ident', name: t.value, line: t.line, col: t.col ?? null };
+    STARTS.set(name, t);
+    return name;
+  }
+
   parseCollectionOp(left) {
     const op = this.adv().type;
 
@@ -3841,24 +3813,25 @@ export class Parser {
         return { type: 'CollectionOp', op: '$--', obj: left, arg: this.parseUnary() };
 
       case 'DREMOVE':
-        if (this.check('LBRACKET')) {
+        // `$-[` in one piece; `$- [5, 6]` takes that value out.
+        if (this.toks[this.pos - 1].subscript) {
           this.adv();
           // Open-start: $-[..N]
           if (this.match('RANGE')) {
-            const to = this.parseExpr();
+            const to = this.check('RBRACKET') ? null : this.parseBound();
             this.eat('RBRACKET', "expected ']' after range", 'range syntax: $-[..end] or $-[..]');
             return { type: 'CollectionOp', op: '$-[i..j]', obj: left, range: { from: null, to } };
           }
-          const from = this.parseExpr();
+          const from = this.parseBound();
           if (this.match('RANGE')) {
             // Open-end: $-[N..]  or  $-[N..M]
-            const toNode = (!this.check('RBRACKET')) ? this.parseExpr() : null;
+            const toNode = (!this.check('RBRACKET')) ? this.parseBound() : null;
             this.eat('RBRACKET', "expected ']' after range", 'range syntax: $-[start..end] or $-[start..]');
             return { type: 'CollectionOp', op: '$-[i..j]', obj: left, range: { from, to: toNode } };
           }
           if (this.match('COLON')) {
             // Count-based: $-[start:count]
-            const count = this.parseExpr();
+            const count = this.parseBound();
             this.eat('RBRACKET', "expected ']' after count", 'count-based range syntax: $-[start:count]');
             return { type: 'CollectionOp', op: '$-[i:n]', obj: left, start: from, count };
           }
@@ -3891,38 +3864,36 @@ export class Parser {
         // An opening paren is a lambda being written, so what is missing is its
         // arrow — `a$^ (v)` parsed here and failed at run time (ZYJS-021).
         this.requireLambdaInParens();
-        return { type: 'CollectionOp', op: '$^',  obj: left, arg: this.parseUnary() };
+        return { type: 'CollectionOp', op: '$^',  obj: left, arg: this.parseLambda() };
 
       // `nums$> (double)`: the same rule (ZYJS-061). A named function goes
       // without parentheses — `nums$> double` — because `(` opens a lambda.
       // This engine alone read the parenthesised name as a grouping and ran it.
       case 'DMAP':
-        if (this.check('LPAREN')) this.requireLambdaInParens();
-        return { type: 'CollectionOp', op: '$>',  obj: left, arg: this.parseUnary(true) };
+        return { type: 'CollectionOp', op: '$>',  obj: left, arg: this.parseLambdaOrName() };
       case 'DFILTER':
-        if (this.check('LPAREN')) this.requireLambdaInParens();
-        return { type: 'CollectionOp', op: '$|',  obj: left, arg: this.parseUnary(true) };
+        return { type: 'CollectionOp', op: '$|',  obj: left, arg: this.parseLambdaOrName() };
 
       case 'DREDUCE':
-        this.eat('LPAREN');
+        this.eat('LPAREN', "expected '(' after $<", 'reduce syntax: collection$< (initial, lambda)');
         { const init = this.parseExpr();
           this.eat('COMMA', "expected ',' after initial value", 'reduce syntax: collection$< (initial, lambda)');
-          const fn   = this.parseExpr();
+          const fn   = this.parseLambdaOrName();
           this.eat('RPAREN', "expected ')' after lambda", 'reduce syntax: collection$< (initial, lambda)');
           return { type: 'CollectionOp', op: '$<', obj: left, init, arg: fn }; }
 
       case 'DSLICE':
         this.eat('LBRACKET');
         // $[start..end], $[..end] (open-start), $[start..] (open-end), $[start:count]
-        { const from = this.check('RANGE') ? null : this.parseExpr();
+        { const from = this.check('RANGE') ? null : this.parseBound();
           if (this.match('RANGE')) {
-            const to = this.check('RBRACKET') ? null : this.parseExpr();
+            const to = this.check('RBRACKET') ? null : this.parseBound();
             this.eat('RBRACKET', "expected ']' after slice range");
             return { type: 'CollectionOp', op: '$[i..j]', obj: left, range: { from, to } };
           }
           this.eat('COLON', "expected '..', or ':' in slice",
             'slice syntax: $[start..end], $[..end], $[start..], or $[start:count]');
-          const count = this.parseExpr();
+          const count = this.parseBound();
           this.eat('RBRACKET', "expected ']' after count", 'count-based slice syntax: $[start:count]');
           return { type: 'CollectionOp', op: '$[i:n]', obj: left, range: { from, count } }; }
 
@@ -3961,13 +3932,12 @@ export class Parser {
         // rule is about the literal, which is where a stray bracket shows up.
         const canStart = () => {
           const t = this.peek().type;
-          return ['NUM','FLOAT','BOOL','CHAR','STR','IDENT','LPAREN','ELSE',
-                  'CAST_FLOAT','CAST_INT_ROUND','CAST_INT_TRUNC','CAST_CHAR'].includes(t)
+          return t === 'LPAREN' || Parser.JUXTAPOSED.has(t)
             || (t === 'VBAR' && !this.barDepth);
         };
         while (this.peek().line === opLine && !this.check('PILCROW') &&
                !this.check('RBRACE') && !this.check('EOF') && canStart()) {
-          items.push(this.parsePostfix());
+          items.push(this.parseUnary());
         }
         if (items.length === 0) this.refuseAfterOperandless(op);
         return { type: 'CollectionOp', op: '$++', obj: left, items };
@@ -4003,13 +3973,12 @@ export class Parser {
 
   parseOutputPos() {
     const opTok = this.adv(); // consume >>~
-    const opLine = opTok.line;
     let slots, opParen = false;
     if (this.check('LPAREN')) {
       opParen = true;
       this.adv(); // consume (
       slots = [];
-      while (!this.check('RPAREN') && !this.check('EOF')) {
+      while (!this.check('RPAREN')) {
         const slotTok = this.peek();
         if (this.check('COMMA')) { slots.push(null); this.adv(); }
         else { slots.push(this.parseExpr()); if (this.check('COMMA')) this.adv(); }
@@ -4021,8 +3990,9 @@ export class Parser {
       }
       this.eat('RPAREN');
     } else {
-      const name = this.eat('IDENT', "expected '(' or variable after >>~", 'syntax: >>~ (fila, col [, BKS [, fg [, bg]]]) > items').value;
-      slots = [{ type: 'Ident', name, hot: false }]; // sentinel: variable mode
+      // `at`, or a place read from somewhere: `d.at`, `ps[1]`.
+      if (!this.check('IDENT')) this.eat('IDENT', "expected '(' or variable after >>~", 'syntax: >>~ (fila, col [, BKS [, fg [, bg]]]) > items');
+      slots = [this.parsePostfix()];
     }
     // Nothing to print: `>>~ (row, col)` shows the terminal's cursor there, and
     // `>>~ (0, 0)` hides it (D-16, DIS-ZYE-004) — the Rust parser's words.
@@ -4033,11 +4003,11 @@ export class Parser {
       }
       return { type: 'OutputPos', slots, items: [], parenthesized: opParen, caret: true };
     }
-    this.adv(); // consume >
+    const opLine = this.adv().line; // consume >
     const items = [];
     while (!this.check('PILCROW') && !this.check('RBRACE') &&
            !this.check('EOF') && this.peek().line === opLine) {
-      items.push(this.parseExpr());
+      items.push(this.parseOutputItem());
     }
     return { type: 'OutputPos', slots, items, parenthesized: opParen };
   }
@@ -4048,6 +4018,10 @@ export class Parser {
   // `args` keeps working unchanged.
   // The name after `.` or `::`, with the Rust words when it is missing.
   eatMemberName(scoped) {
+    // `##` and a kind are one token here and three in Rust: no name either way.
+    if (this.check('IDENT') && this.peek().value.startsWith('##'))
+      throw scoped ? new ZyStaticError("expected function name after '::'", this.peek())
+        : new ZyStaticError("expected field name after '.'", this.peek(), 'member access requires a field name: object.field');
     return scoped
       ? this.eat('IDENT', "expected function name after '::'").value
       : this.eat('IDENT', "expected field name after '.'", 'member access requires a field name: object.field').value;
@@ -4073,7 +4047,9 @@ export class Parser {
   parseArgList() {
     const args = [];
     const outArgs = [];
-    while (!this.check('RPAREN') && !this.check('EOF')) {
+    // A comma announces another argument, so what follows it is read as one:
+    // `f(1, )` is refused at the `)`.
+    if (!this.check('RPAREN')) for (;;) {
       args.push(this.parseExprJuxt());
       if (this.check('RETURN')) { this.adv(); outArgs.push(args.length - 1); }
       // An argument not followed by a comma is the last one, as in Rust; the
@@ -4097,6 +4073,8 @@ export class Parser {
       // As `TokenKind::quoted` spells them in Rust: a value operator by the
       // mark it opens with, an error value by its `#`, a subscript whole.
       case 'UNIT': return "'##_'";
+      case 'HOT_IDENT': return `'${t.value}°'`;
+      case 'PRE_HOT_IDENT': return `'°${t.value}'`;
       case 'ERRCON': return "'#'";
       case 'EXECUTE': return `'</ ${t.value} />'`;
       case 'DATA_OP': {
@@ -4110,6 +4088,11 @@ export class Parser {
         break;
       }
       case 'CHAR': return `'${t.value}'`;
+      case 'BASHCLOSE': return "'\\>'";
+      case 'AT_LABEL': return `'@:${t.value}'`;
+      case 'AT_BREAK': return `'@${t.value ? ':' + t.value : ''}!'`;
+      case 'AT_CONT': return `'@${t.value ? ':' + t.value : ''}>'`;
+      case 'DREMOVE': return t.subscript ? "'$-['" : "'$-'";
       case 'STR':
         return `"${(t.value ?? []).map(p => (p.t === 'lit' ? p.v : `{${p.v}}`)).join('')}"`;
       case 'BOOL': return t.value ? "'#1'" : "'#0'";
@@ -4118,7 +4101,17 @@ export class Parser {
   }
 
   parsePrimary() {
-    if (this.peek().type === 'LPAREN' && this.isLambdaStart()) return this.parseLambda();
+    const start = this.peek();
+    const e = this.primary();
+    if (start.type === 'LPAREN' && e.paren && !OWN_STARTS.has(e)) OWN_STARTS.set(e, startOf(e));
+    STARTS.set(e, start);
+    return e;
+  }
+
+  primary() {
+    // A lambda is a value like another: what follows the `}` of one with a
+    // block applies to it, as in Rust.
+    if (this.isLambdaStart()) return this.parseLambda();
 
     const t = this.peek();
 
@@ -4161,8 +4154,13 @@ export class Parser {
           `write it together, with the message in parentheses: ##${kind}("what went wrong") — \`:! ##${kind}\` is where a kind stands alone`);
       }
     }
-    if (t.type === 'IDENT')        { this.adv(); return { type: 'Ident',       name: t.value, hot: t.hot ?? false, line: t.line, col: t.col ?? null }; }
-    if (t.type === 'ELSE')         { this.adv(); return { type: 'Ident',       name: '_'      }; }
+    if (t.type === 'IDENT')        { this.adv(); return { type: 'Ident',       name: t.value, hot: false, line: t.line, col: t.col ?? null }; }
+    if (t.type === 'HOT_IDENT' || t.type === 'PRE_HOT_IDENT') {
+      this.adv();
+      const preHot = t.type === 'PRE_HOT_IDENT';
+      this.marked.push({ name: t.value, anchor: preHot ? 'above' : 'loop' });
+      return { type: 'Ident', name: t.value, hot: !preHot, preHot, line: t.line, col: t.col ?? null };
+    }
     if (t.type === 'OUTPUT_QUERY') { this.adv(); return { type: 'TerminalSize' }; }
     if (t.type === 'BASHOPEN') {
       const open = this.adv();
@@ -4265,7 +4263,7 @@ export class Parser {
             'a dictionary holds each key once: keep the one you mean, or rename the other');
         }
         this.adv(); // consume ':'
-        items.push(this.parseExprJuxt());
+        items.push(this.parseExpr());
         if (!this.match('COMMA')) break;
         if (this.check('RPAREN')) break;   // trailing comma
       }
@@ -4287,11 +4285,9 @@ export class Parser {
       // because `()` would have to be both. Refused rather than accepted
       // quietly: two spellings for one thing is what the mark ended.
       if (this.check('IDENT') && this.peek(1).type === 'COLON') {
-        throw new ZyStaticError(
-          'a dictionary is written `#(…)`: write `#(` here, as in #(nombre: valor). ' +
-          'A bare `(…)` is a positional tuple, and `#()` is the empty dictionary — ' +
-          'which `()` cannot be, since it would have to be the empty tuple as well',
-          t.line);
+        throw new ZyStaticError('a dictionary is written `#(…)`', t,
+          'write `#(` here: `#(nombre: valor)`. A bare `(…)` is a positional tuple, and `#()` is the empty dictionary — ' +
+          'which `()` cannot be, since it would have to be the empty tuple as well');
       }
       const firstKey = null;
       const firstVal = this.parseExprJuxt();
@@ -4338,21 +4334,21 @@ export class Parser {
       let arg;
       try { arg = this.parseExpr(); } finally { this.barDepth--; }
       // The operator as written, as the Rust parser fills its templates.
-      const fmtPrefix = '#,';
       const baseOpPrefix = '0' + ({ 16: 'x', 2: 'b', 8: 'o', 10: 'd' }[t.value.prec] ?? 'x');
+      const fmt = t.value.kind.startsWith('sci') ? '#^' : '#,';
       const CLOSE = {
         base_conv: ["expected '|' to close base conversion expression", `base conversion syntax: ${baseOpPrefix}|expr|`],
-        comma:     ["expected '|' to close format expression", `format expression syntax: ${fmtPrefix}|expr|`],
+        comma:     ["expected '|' to close format expression", `format expression syntax: ${fmt}|expr|`],
+        sci:       ["expected '|' to close format expression", `format expression syntax: ${fmt}|expr|`],
         eval:      ["expected '|' to close numeric evaluation", 'numeric evaluation syntax: #|expr|'],
         round:     ["expected '|' to close round expression", 'round expression syntax: #.N|expr|'],
         trunc:     ["expected '|' to close truncate expression", 'truncate expression syntax: #!N|expr|'],
-      }[t.value.kind];
-      if (CLOSE) this.eat('VBAR', CLOSE[0], CLOSE[1]);
-      else this.eat('VBAR');
+      }[t.value.kind === 'base_conv' ? t.value.kind : t.value.kind.replace(/_.*/, '')];
+      this.eat('VBAR', CLOSE[0], CLOSE[1]);
       // GAP-ZYB-001: a count written as a name is kept as an expression and
       // evaluated when the program runs; a written count stays a number.
       const precExpr = t.value.dynPrec
-        ? { type: 'Ident', name: String(t.value.prec), line: t.line }
+        ? { type: 'Ident', name: String(t.value.prec), line: t.line, col: t.col == null ? null : t.col + 2 }
         : null;
       return { type: 'DataOp', kind: t.value.kind, prec: t.value.prec, precExpr, arg };
     }
@@ -4516,6 +4512,10 @@ class Env {
   }
 
   set(name, value) {
+    // A function is not a variable: `r = 5` in a block, or `@ r:1..3`, makes
+    // the block's own `r`, and after it the name is the function again
+    // (GLB-198). It was overwritten here.
+    if (this.functions?.has(name)) return false;
     if (this.vars.has(name)) {
       if (this.consts.has(name)) throw new ZyError(`Cannot reassign constant '${name}'`);
       this.vars.set(name, value);
@@ -4544,13 +4544,29 @@ class Env {
     return false;
   }
 
+  /** What a loop leaves in `name`: a `_name` too, which is written where the loop stands. */
+  leave(name, value) {
+    let home = this;
+    if (name.startsWith('_')) {
+      while (!home.vars.has(name) && !home.funcBoundary && home.parent) home = home.parent;
+    }
+    return home.set(name, value);
+  }
+
   _setHotAnchored(name, value) {
     if (this.vars.has(name) && this.hotNames?.has(name)) { this.vars.set(name, value); return true; }
     if (this.funcBoundary || !this.parent) return false;
     return this.parent._setHotAnchored(name, value);
   }
 
+  /** The function `name` of a file or a module. */
+  declare(name, value) {
+    this.def(name, value);
+    (this.functions ??= new Set()).add(name);
+  }
+
   def(name, value, isConst = false) {
+    this.functions?.delete(name);
     this.vars.set(name, value);
     if (isConst) this.consts.add(name);
     // `\` ends a life; it does not burn the name. Assigning revives it — in the
@@ -4561,19 +4577,26 @@ class Env {
     this.destroyed?.delete(name);
   }
 
-  hotDef(name, value) {
-    // Walk to nearest function boundary or root so hot-def vars survive loop iterations
+  /**
+   * A name born of a `°`, where its mark anchors it (GUIDE § 4): `x°` in the
+   * nearest loop, `°x` above it — the loop around, or the function or file. A
+   * lambda is a frame of its own, as a function is.
+   */
+  hotDef(name, value, anchor) {
     let scope = this;
-    while (scope.parent && !scope.funcBoundary) scope = scope.parent;
+    const up = () => { while (!scope.isLoop && !scope.isFrame && scope.parent) scope = scope.parent; };
+    up();
+    if (anchor === 'above' && scope.isLoop) { scope = scope.parent; up(); }
     scope.vars.set(name, value);
+    scope.functions?.delete(name);
     // Remembered, so the `_` rule in `get` can tell a value anchored ON PURPOSE
     // from one that escaped its block: see `_findHotAnchored`.
     (scope.hotNames ??= new Set()).add(name);
   }
 
-  // A `_k°` is stored where every hot value is — at the function or the root —
-  // because that is what lets it survive each iteration. Its block is still the
-  // loop's, and the loop body reads it every turn. The `_` rule below refused
+  // A `_k°` is stored in its loop's scope, around the one of each turn, because
+  // that is what lets it survive each iteration. Its block is still the loop's,
+  // and the loop body reads it every turn. The `_` rule below refused
   // that read as "from inner scope", so `_k°` could be written and never used
   // (GLB-039, decided 2026-09-25). Reading it from a block NESTED in the loop is
   // refused before anything runs, by the checker, as in both Rust engines.
@@ -4581,6 +4604,15 @@ class Env {
     if (this.vars.has(name) && this.hotNames?.has(name)) return this.vars.get(name);
     if (this.funcBoundary || !this.parent) return undefined;
     return this.parent._findHotAnchored(name);
+  }
+
+  /** Whether a read of `name` from here finds a variable, whatever it holds; a function is not one. */
+  reaches(name) {
+    for (let e = this; e; e = e.parent) {
+      if (e.vars.has(name)) return !e.functions?.has(name);
+      if (e.funcBoundary) return false;
+    }
+    return false;
   }
 
   has(name) {
@@ -4723,7 +4755,6 @@ export class Checker {
     this.ast         = ast;
     this.diagnostics = [];
     this.stack       = [];
-    this.pendingHot  = false; // prefix hot-def sentinel (°name)
     this.funcDepth   = 0;     // >0 inside a function or lambda body — see lifetimeWarnForIterator
     this.guardedBounds = [];  // range bounds an enclosing `?` vouches for
     this.lifetimeWarned = new Set();
@@ -4735,15 +4766,12 @@ export class Checker {
     // checked, so a call may precede the declaration it names.
     //   funcArity : local function name  → parameter count
     //   aliasPath : import alias         → module path ('std/math', './lib')
-    //   reassigned: names later bound to something else, so `f(…)` is no longer
-    //               known to be that function and is left unchecked
     this.funcArity  = new Map();
     //   funcOutSlots : local function name → indices of its `<~` parameters
     this.funcOutSlots = new Map();
     // Constants declared with an integer written in the source (W_RANGE_DIR).
     this.literalIntConsts = new Set();
     this.aliasPath  = new Map();
-    this.reassigned = new Set();
     // alias → (function → arity) for user modules. Empty unless a caller
     // supplies it; a qualified call is left unchecked rather than guessed at,
     // exactly as TypeChecker::set_module_arities does in Rust.
@@ -4753,6 +4781,12 @@ export class Checker {
     //   moduleExports : alias → { constants, functions } for user modules
     //                   (ZYVM-008); built by `moduleExportsFor`
     this.moduleExports = new Map();
+    // What each function of the file takes and gives, by `inferParamTypes`.
+    this.paramTypes = new Map();
+    this.retTypes = new Map();
+    // `typeOf`'s answers, good while no name changes what it holds.
+    this.typesSeen = new WeakMap();
+    this.epoch = 0;
   }
 
   /**
@@ -4783,17 +4817,17 @@ export class Checker {
    * crates/zymbol-semantic/src/type_check.rs: the two are compared by
    * web/tests/test_check.mjs.
    */
-  checkOutputArgs(name, args, line) {
+  checkOutputArgs(name, args) {
     const slots = this.funcOutSlots.get(name);
     if (!slots) return;
     for (const i of slots) {
       const arg = args[i];
       if (arg === undefined) continue;
-      const node = arg.value ?? arg;
+      const node = arg.type ? arg : arg.value;
       if (node?.type === 'Ident') continue;
       this.error('E017',
         `argument ${i + 1} of '${name}' is an output parameter '<~' and needs a variable, not an expression`,
-        line, { name, index: i + 1 },
+        startOf(node), { name, index: i + 1 },
         "'<~' writes the change back into the caller's variable; there is nowhere to write an expression back to — assign it to a variable first");
     }
   }
@@ -4817,12 +4851,12 @@ export class Checker {
       if (declared) {
         this.error('E018',
           `argument ${i + 1} of '${name}' is an output parameter and must be marked '<~' at the call site`,
-          line, { name, index: i + 1 },
+          startOf(args[i]), { name, index: i + 1 },
           "write the argument as 'name<~' — the mark says the value comes back changed, so a reader does not have to open the function to find out");
       } else {
         this.error('E019',
           `argument ${i + 1} of '${name}' is marked '<~' but the function does not declare it as an output parameter`,
-          line, { name, index: i + 1 },
+          startOf(args[i]), { name, index: i + 1 },
           "drop the '<~', or declare the parameter as an output in the signature");
       }
     }
@@ -4838,7 +4872,7 @@ export class Checker {
       if (seen.has(a.name)) {
         this.error('E020',
           `'${a.name}' is given to '${name}' as an output argument twice`,
-          line, { variable: a.name, name },
+          startOf(a), { variable: a.name, name },
           "an output parameter is the caller's own variable while the call lasts, so one variable cannot be two of them — what one wrote would be lost to the other; give each '<~' a variable of its own");
       } else {
         seen.add(a.name);
@@ -4880,8 +4914,8 @@ export class Checker {
    */
   checkNameCollisions(stmts) {
     if (!Array.isArray(stmts)) return;
-    const functions = new Map();     // name -> line
-    const fileVars = new Map();      // name -> line
+    const functions = new Map();     // name -> its declaration
+    const fileVars = new Map();      // name -> its first assignment
 
     for (const s of stmts) {
       if (!s) continue;
@@ -4889,9 +4923,9 @@ export class Checker {
         if (functions.has(s.name)) {
           this.error('E_NAME', `'${s.name}' is defined twice in this file`, s,
             { name: s.name },
-            `inside one strong environment a name designates one thing (first defined at line ${functions.get(s.name)}) — rename one, or delete the definition this one replaces`);
+            `inside one strong environment a name designates one thing (first defined at line ${functions.get(s.name).line}) — rename one, or delete the definition this one replaces`);
         } else {
-          functions.set(s.name, s.line);
+          functions.set(s.name, s);
         }
         const seen = new Map();
         for (const param of (s.params ?? [])) {
@@ -4911,20 +4945,19 @@ export class Checker {
             seen.set(pn, s.line);
           }
         }
-      } else if (s.type === 'VarAssign' && s.name && !fileVars.has(s.name)) {
-        fileVars.set(s.name, s.line);
+      } else if (['VarAssign', 'CompoundAssign', 'Increment', 'InPlaceEdit'].includes(s.type) && s.name && !fileVars.has(s.name)) {
+        fileVars.set(s.name, s);
       }
     }
 
     // A variable and a function under one name. They live in separate tables and
     // never meet, so both work and a reader cannot tell which a bare name is.
-    for (const [name, fnLine] of functions) {
+    for (const [name, fn] of functions) {
       if (!fileVars.has(name)) continue;
-      const varLine = fileVars.get(name);
-      const first = Math.min(varLine, fnLine), second = Math.max(varLine, fnLine);
+      const [first, second] = [fn, fileVars.get(name)].sort((a, b) => a.line - b.line);
       this.error('E_NAME', `'${name}' is both a variable and a function in this file`,
-        second, { name },
-        `a file is one strong environment and a name designates one thing in it (the other is at line ${first}) — they do not collide today only because they are looked up in different tables`);
+        second, { name, both: true },
+        `a file is one strong environment and a name designates one thing in it (the other is at line ${first.line}) — they do not collide today only because they are looked up in different tables`);
     }
   }
 
@@ -4957,10 +4990,6 @@ export class Checker {
         case 'Import':
           if (s.alias && s.path) this.aliasPath.set(s.alias, s.path);
           if (s.alias) (this.aliasLine ??= new Map()).set(s.alias, s.line ?? '?');
-          break;
-        case 'VarAssign':
-        case 'ConstAssign':
-          if (s.name) this.reassigned.add(s.name);
           break;
         case 'Loop':      this.collectArities(s.body); break;
         case 'TuiBlock':  this.collectArities(s.body); break;
@@ -4996,12 +5025,17 @@ export class Checker {
     const label = stmt.label ?? null;
     if (label === null || label === '') {
       if (this.loopLabels.length === 0) {
-        this.error('E014', `'${sym}' outside a loop`, stmt, { sym, verb });
+        this.error('E014', `'${sym}' outside a loop`, stmt, { sym, verb },
+          `'${sym}' ${verb}s the enclosing '@' loop; there is none here. A function or lambda body does not see the caller's loops.`);
       }
       return;
     }
     if (!this.loopLabels.includes(label)) {
-      this.error('E015', `no enclosing loop is labelled '${label}'`, stmt, { label, sym });
+      const inScope = [...new Set(this.loopLabels.filter(Boolean))];
+      this.error('E015', `no enclosing loop is labelled '${label}'`, stmt, { label, sym },
+        inScope.length ? `labels in scope here: ${inScope.map(l => `'${l}'`).join(', ')}`
+          : this.loopLabels.length ? `the enclosing loops have no labels — write '@:${label} { }' on the one you mean to target`
+          : `'${sym}' is inside no loop at all. A function or lambda body does not see the caller's loops.`);
     }
   }
 
@@ -5011,10 +5045,12 @@ export class Checker {
     // means something else here (it is what lets `_name` be read across a call
     // frame). 'function' or 'lambda' when this frame opens a strong
     // environment, null otherwise.
+    this.epoch++;
     this.stack.push({ vars: new Map(), funcBoundary, moduleScope, isLoop, strong });
   }
 
   pop() {
+    this.epoch++;
     const frame = this.stack.pop();
     for (const [name, info] of frame.vars) {
       // Neither Rust analyser warns about a module alias nobody used or a
@@ -5055,6 +5091,7 @@ export class Checker {
     // about VARIABLES: calling a function defined in the file is not reaching
     // out of scope, it is what a file of functions is for. The Rust analyser
     // keeps the two in separate tables and never had to say so.
+    this.epoch++;
     this.stack[this.stack.length - 1].vars.set(name, { line, col, isConst, used: false, isFn, isAlias });
   }
 
@@ -5096,51 +5133,44 @@ export class Checker {
    * way `type_check.rs` decides it — on a lambda written in place or a variable
    * holding one; a named function is not checked there either (ZYJS-039).
    */
-  checkHofArity(expr) {
+  checkHof(expr) {
+    // Each sentence whole, as Rust writes it: `messages/extract.py` compares them.
     const RULE = {
-      '$>': [1, n => `map lambda must have exactly 1 parameter, got ${n}`],
-      '$|': [1, n => `filter lambda must have exactly 1 parameter, got ${n}`],
-      '$<': [2, n => `reduce lambda must have exactly 2 parameters (acc, elem), got ${n}`],
+      '$>': [1, t => `map operation requires a lambda, got ${t}`,
+             n => `map lambda must have exactly 1 parameter, got ${n}`],
+      '$|': [1, t => `filter operation requires a lambda, got ${t}`,
+             n => `filter lambda must have exactly 1 parameter, got ${n}`],
+      '$<': [2, t => `reduce operation requires a lambda, got ${t}`,
+             n => `reduce lambda must have exactly 2 parameters (acc, elem), got ${n}`],
     }[expr.op];
     if (!RULE || !expr.arg) return;
-    const arg = expr.arg;
-    const n = arg.type === 'Lambda' ? (arg.params ?? []).length
-            : arg.type === 'Ident' ? this.peekVar(arg.name)?.lambdaArity
-            : undefined;
-    if (n === undefined || n === RULE[0]) return;
-    this.error('E_HOF_ARITY', RULE[1](n), { line: arg.line ?? expr.obj?.line, col: arg.col ?? null }, { n });
+    const [takes, notOne, wrongCount] = RULE;
+    const t = this.typeOf(expr.arg);
+    const at = startOf(expr.arg);
+    const T = Checker.parseTypeName(t);
+    if (T?.k !== 'fn') {
+      if (Checker.known(t)) this.error('E_HOF_LAMBDA', notOne(t), at, { verb: notOne(t).split(' ')[0], type: t });
+      return;
+    }
+    const n = T.params.length;
+    if (n !== takes) this.error('E_HOF_ARITY', wrongCount(n), at, { n });
+    const ret = Checker.typeName(T.ret);
+    if (expr.op === '$|' && Checker.known(ret) && ret !== 'Bool') {
+      this.warn('W_FILTER_BOOL', `filter lambda should return Bool, got ${ret}`, at, { type: ret });
+    }
+    if (expr.op === '$<') {
+      const init = this.typeOf(expr.init);
+      if (!Checker.typesCompatibleStatic(init, ret)) {
+        this.warn('W_REDUCE_INIT', `reduce initial value (${init}) may be incompatible with lambda return (${ret})`,
+          startOf(expr.init), { init, ret });
+      }
+    }
   }
 
   refuseNonBoolCondition(cond) {
-    const name = this.staticTypeName(cond);
-    if (!name) return;                       // Bool, or a type this pass cannot decide
-    this.error('E_COND_TYPE', `a condition must be a Bool, got ${name}`,
-               { line: cond.line ?? null, col: cond.col ?? null }, { type: name });
-  }
-
-  /** The type of an expression when it is decided without inference, else null. */
-  staticTypeName(e) {
-    const OF = { int: 'Int', float: 'Float', str: 'String', char: 'Char' };
-    if (e?.type === 'Literal') return OF[e.kind] ?? null;   // bool → null: it is fine
-    if (e?.type === 'Ident' && e.name) {
-      for (let i = this.stack.length - 1; i >= 0; i--) {
-        const info = this.stack[i].vars.get(e.name);
-        // `Bool` is what a condition is SUPPOSED to be. `noteLiteralType` records
-        // it like any other so that a later `n = 1` can clear the record on
-        // conflict; returning it here produced `if condition should be Bool, got
-        // Bool`, which says nothing and is plainly a bug.
-        // What the name holds after its LAST assignment, as the Rust type
-        // environment keeps it — `x = 1` then `x = ##_` is Unit, which the
-        // agreeing-literals record (`litType`) had cleared to "unknown" and so
-        // warned nothing (ZYJS-036, step P4.4).
-        if (info) {
-          const now = info.infType ?? info.litType;
-          return now && now !== 'Bool' && now !== 'Any' ? now : null;
-        }
-        if (this.stack[i].funcBoundary && !e.name.startsWith('_')) break;
-      }
-    }
-    return null;
+    const name = this.typeOf(cond);
+    if (name === 'Bool' || !Checker.known(name)) return;
+    this.error('E_COND_TYPE', `a condition must be a Bool, got ${name}`, startOf(cond), { type: name });
   }
 
   /**
@@ -5159,66 +5189,6 @@ export class Checker {
   }
 
   /**
-   * The type of an expression, when it can be decided without inference.
-   *
-   * Scalar literals, an array literal whose elements agree (`[Int]`, and
-   * recursively `[[Int]]`), and a variable whose last assignment was one of
-   * those. `null` everywhere else — this is a checker, not a type system, and
-   * saying nothing is always allowed.
-   *
-   * Mirrors what the Rust analyser decides statically, which is what makes the
-   * two agree on which programs are refused.
-   */
-  staticKind(e) {
-    const OF = { int: 'Int', float: 'Float', str: 'String', char: 'Char', bool: 'Bool' };
-    if (!e) return null;
-    if (e.type === 'Literal') return OF[e.kind] ?? null;
-    if (e.type === 'Ident') {
-      const info = this.peekVar(e.name);
-      return info?.elemKind ? `[${info.elemKind}]` : (info?.litType ?? null);
-    }
-    if (e.type === 'Array') {
-      const k = this.arrayElemKind(e);
-      return k ? `[${k}]` : null;
-    }
-    // A unary keeps the kind of an operand it applies to: `!` a Bool, `-`/`+`
-    // a number. Without this, `[1] $+ !#1` and `[#1] $+ -3` ran here while both
-    // Rust analysers refuse them (ZYJS-069) — a refusal, not a warning, so the
-    // engines stopped running the same programs. Any other operand: say nothing.
-    if (e.type === 'UnaryOp') {
-      const k = this.staticKind(e.operand);
-      if (e.op === '!') return k === 'Bool' ? 'Bool' : null;
-      return k === 'Int' || k === 'Float' ? k : null;
-    }
-    return null;
-  }
-
-  /**
-   * The COLLECTION SHAPE of a value as a type symbol — `##]`, `##)` or `##(` —
-   * or `null` when this pass cannot decide it.
-   *
-   * A literal decides it in place; a variable decides it when its last
-   * assignment was one (recorded by `noteLiteralType`). Nothing else: a
-   * parameter, an element of a collection and the result of a call are all
-   * `null` here, and saying nothing is always allowed.
-   *
-   * The Rust analyser decides two more, because it has a type system and this
-   * pass does not: the return of a function declared in the same file, and an
-   * element of an array literal (`a = [(1,2)]` then `[x, y] = a[1]`). Both
-   * engines say the same thing where both decide; where only Rust decides,
-   * `zymbol check` warns and the playground does not. Neither refuses the
-   * program, so the two still RUN every program identically — which is the
-   * property the three engines are held to.
-   */
-  shapeOf(e) {
-    if (!e) return null;
-    if (e.type === 'Array') return '##]';
-    if (e.type === 'Tuple') return e.keys ? '##(' : '##)';
-    if (e.type === 'Ident') return this.peekVar(e.name)?.shape ?? null;
-    return null;
-  }
-
-  /**
    * `[a, b] = (1, 2)` — the pattern is typed (REFERENCE.md L32) and this one
    * fails at run time. Warned rather than refused: the failure is catchable
    * with `!?`, and this pass knows the shape of a value in only some of the
@@ -5228,7 +5198,9 @@ export class Checker {
    * are compared on the text of what they say.
    */
   warnDestructShape(stmt, want, accepts) {
-    const got = this.shapeOf(stmt.value);
+    const t = this.typeOf(stmt.value);
+    const got = t.startsWith('[') ? '##]' : t.startsWith('#(') ? '##('
+              : Checker.parseTypeName(t)?.k === 'tuple' ? '##)' : null;
     if (!got) return;
     const OK = { "array '[ … ]'": '##]', "tuple '( … )'": '##)', "dictionary '#( … )'": '##(' };
     if (OK[want] === got) return;
@@ -5245,63 +5217,17 @@ export class Checker {
    */
   warnUnaryOperandType(expr) {
     const operand = expr.operand ?? expr.value;
-    const name = this.operandTypeName(operand);
-    if (!name) return;
+    const name = this.typeOf(operand);
+    if (!Checker.known(name)) return;
     if (expr.op === '-' || expr.op === '+') {
       if (name === 'Int' || name === 'Float' || name === 'Number') return;
       this.warn('W_UNARY_TYPE', `unary ${expr.op} on non-numeric type: ${name}`,
-                operand?.line ?? expr.line ?? null, { op: expr.op, type: name });
+                startOf(operand), { op: expr.op, type: name });
     } else if (expr.op === '!') {
       if (name === 'Bool') return;
       this.warn('W_UNARY_TYPE', `logical not on non-boolean type: ${name}`,
-                operand?.line ?? expr.line ?? null, { op: expr.op, type: name });
+                startOf(operand), { op: expr.op, type: name });
     }
-  }
-
-  /**
-   * The type of a binary operand as `zymbol-semantic`'s `ZymbolType::name()`
-   * spells it — `Int`, `[Int]`, `(Int, Int)`, `(x: Int)`, `Unit` — or `null`
-   * when this pass cannot decide it, which is always allowed.
-   *
-   * Separate from `staticKind` on purpose: that one feeds the array-element and
-   * `$+` checks, and teaching it about tuples would change what those decide.
-   * This one exists only for `warnBinaryOperandType`.
-   */
-  operandTypeName(e) {
-    if (!e) return null;
-    if (e.type === 'Literal' && e.kind === 'unit') return 'Unit';
-    // `[]` is `[Any]`, as Rust names it: `staticKind` takes the type the
-    // elements share, and an empty array has none to share (ZYJS-049). Held in a
-    // name it was already `[Any]`, through `argType`.
-    if (e.type === 'Array' && (e.items ?? e.elements ?? []).length === 0) return '[Any]';
-    // A name is read for what it holds NOW, as Rust reads it from its type
-    // environment: `x = 1`, `x = "a"`, then `x - 1` warns there. This read the
-    // literal type the name was given (`staticKind`), which a change of type
-    // clears to "cannot tell", so it warned only while the name never changed
-    // (GLB-096, decided 2026-10-06; GLB-089 had decided it for Unit, which
-    // leaves no literal type at all). `infType` is what the name holds now, as
-    // `argType` names it — `null`, and Rust's `Any`, are "cannot tell", and
-    // cannot-tell never warns. A name nothing assigned here, a parameter, has
-    // no `infType`, and is read as before.
-    if (e.type === 'Ident') {
-      const info = this.peekVar(e.name);
-      if (info && info.infType !== undefined) return info.infType === 'Any' ? null : info.infType;
-    }
-    // `x#?` is always the triple (symbol, count, display), and Rust's analyser
-    // names it so: `-x#?`, which is `-(x#?)` since GLB-145, warned there and
-    // not here.
-    if (e.type === 'TypeMetadata') return '(String, Int, Any)';
-    if (e.type === 'Tuple') {
-      const items = e.items ?? [];
-      if (items.length === 0) return null;
-      const kinds = items.map(x => this.staticKind(x));
-      if (kinds.some(k => k === null)) return null;
-      return e.keys
-        // `#(k: Int)`, as a dictionary is written (GLB-033).
-        ? `#(${e.keys.map((k, i) => `${k}: ${kinds[i]}`).join(', ')})`
-        : `(${kinds.join(', ')})`;
-    }
-    return this.staticKind(e);
   }
 
   /**
@@ -5321,244 +5247,353 @@ export class Checker {
     const ARITH   = new Set(['-', '*', '/', '/!', '%', '^']);
     const LOGICAL = new Set(['&&', '||']);
     if (!ARITH.has(expr.op) && !LOGICAL.has(expr.op)) return;
-    const name = this.operandTypeName(expr.left);
-    if (!name) return;
+    const name = this.typeOf(expr.left);
+    if (!Checker.known(name)) return;
     if (ARITH.has(expr.op)) {
       // `Number` is Int-or-Float undetermined, numeric as in Rust's `is_numeric`;
       // a name holds one after `x = a`, with `a` a parameter inferred numeric.
       if (name === 'Int' || name === 'Float' || name === 'Number') return;
       this.warn('W_ARITH_TYPE', `arithmetic operation on non-numeric type: ${name}`,
-                expr.left.line ?? expr.line ?? null, { type: name });
+                startOf(expr.left), { type: name });
     } else {
       if (name === 'Bool') return;
       this.warn('W_LOGIC_TYPE', `logical operation on non-boolean type: ${name}`,
-                expr.left.line ?? expr.line ?? null, { type: name });
+                startOf(expr.left), { type: name });
     }
   }
 
-  /**
-   * The single element type of an array literal, or `null` when it cannot be
-   * decided — including when the elements disagree, which the `Array` check
-   * reports separately.
-   *
-   * Int and Float mix freely, as they do in every arithmetic position and as
-   * both Rust engines allow: `[1, 2] $+ 3.5` is not a mix.
-   */
-  arrayElemKind(e) {
-    const items = e.items ?? e.elements ?? [];
-    if (items.length === 0) return null;
-    const kinds = items.map(x => this.staticKind(x));
-    if (kinds.some(k => k === null)) return null;
-    const norm = (k) => k.replace(/Float/g, 'Int');
-    const first = kinds[0];
-    return kinds.every(k => norm(k) === norm(first)) ? first : null;
+  // ─── The type of an expression ─────────────────────────────────────────────
+  //
+  // `infer_expr` of crates/zymbol-semantic/src/type_check.rs, arm by arm, giving
+  // the names `ZymbolType::name()` gives: `Int`, `[Int]`, `(Int, String)`,
+  // `#(k: Int)`, `(Any) -> Int`, `Any`, and `?` for what an error left unknown.
+  // `known(t)` is false for the last two, and what is not known is neither
+  // refused nor warned about.
+  //
+  // One function. There were six — the element check, the reassignment warning,
+  // the operands, the arguments, the shapes and the conditions had one each —
+  // and every one of them stopped at a different expression, so the browser ran
+  // `[10, 20 30]` and `["a" 1, 2]` which both Rust engines refuse (ZYJS-092).
+  //
+  // It only answers: what is wrong inside `e` is `checkExpr`'s to say. `env` is a
+  // chain of names nobody declared in `this.stack` — the inside of a lambda or of
+  // a function whose signature is being read; without one the answer is kept
+  // until the next change of a name's type, so asking at every level of a deep
+  // expression costs its length and not its square.
+  typeOf(e, env = null) {
+    if (!e) return 'Any';
+    if (env) return this.typeOfNode(e, env);
+    const kept = this.typesSeen.get(e);
+    if (kept && kept.epoch === this.epoch) return kept.type;
+    const type = this.typeOfNode(e, null);
+    this.typesSeen.set(e, { epoch: this.epoch, type });
+    return type;
   }
 
-  // ─── Type of an expression, the way the Rust type checker infers it ────────
-  //
-  // Used by the reassignment warning, and nothing else (GLB-043, decided
-  // 2026-09-24). This engine used to warn only literal-against-literal, so
-  // `marca = "@"` then `marca = trazo[1]` — String then Char — was flagged by
-  // both Rust engines and passed in silence here, in 110 programs.
-  //
-  // `null` is Rust's Any/Unknown: "cannot tell", and cannot-tell never warns.
-  // Each branch is `infer_expr` in crates/zymbol-semantic/src/type_check.rs,
-  // including where it is NOT conservative — `n / 4` is Int even when `n` is
-  // unknown, because that is what Rust answers.
-  inferType(e, locals = null) {
-    if (!e) return null;
-    const isNum = t => t === 'Int' || t === 'Float';
+  /** Nothing in it is cannot-tell, at any depth: `is_determined` in Rust. */
+  static determined(t) { return !/\bAny\b|\?/.test(t); }
+  static known(t) { return t !== 'Any' && t !== '?'; }
+  static numeric(t) { return t === 'Int' || t === 'Float' || t === 'Number'; }
+  /** What an array of type `t` holds, or null when `t` is not one. */
+  static elemOf(t) { return t.startsWith('[') ? t.slice(1, -1) : null; }
+
+  typeOfNode(e, env) {
+    const of = x => this.typeOf(x, env);
     switch (e.type) {
       case 'Literal':
-        return { int: 'Int', float: 'Float', str: 'String', char: 'Char', bool: 'Bool', unit: 'Unit' }[e.kind] ?? null;
-      case 'Ident': {
-        // Inside a function body the names are the body's own; a parameter is
-        // unknown, as it is in Rust. A lambda's body also reads the names
-        // around it — it is a light environment (MEM-6) — which its `locals`
-        // say with `seesOuter`.
-        if (locals) {
-          if (locals.has(e.name)) return locals.get(e.name);
-          if (!locals.seesOuter) return null;
-        }
-        return this.peekVar(e.name)?.infType ?? null;
-      }
+        return { int: 'Int', float: 'Float', str: 'String', char: 'Char', bool: 'Bool', unit: 'Unit' }[e.kind] ?? 'Any';
+      case 'Ident':
+        return this.typeOfName(e.name, env);
       case 'UnaryOp': {
-        const t = this.inferType(e.operand ?? e.expr ?? e.value, locals);
+        const t = of(e.operand);
         return e.op === '!' ? 'Bool' : t;
       }
       case 'BinOp': {
-        const l = this.inferType(e.left, locals), r = this.inferType(e.right, locals);
+        const l = of(e.left), r = of(e.right);
+        const float = l === 'Float' || r === 'Float' ? 'Float' : 'Int';
         switch (e.op) {
-          case '+':
-            // `+` only when both sides are known numbers: it does not
-            // concatenate, and with an unknown side Rust says Any. Said here
-            // only when a side IS `Any` — a lambda's parameter — so that
-            // `(a, b) -> a + b` is named `(Any, Any) -> Any` as in Rust, and
-            // nothing outside a lambda's body changes.
-            if (isNum(l) && isNum(r)) return l === 'Float' || r === 'Float' ? 'Float' : 'Int';
-            return l === 'Any' || r === 'Any' ? 'Any' : null;
-          case '/': return 'Float';   // two Ints included (D-01)
+          case '+': return Checker.numeric(l) && Checker.numeric(r) ? float : 'Any';
+          case '/': return 'Float';     // two Ints included (D-01)
           case '/!': return 'Int';
-          case '-': case '*': case '%': case '^':
-            return l === 'Float' || r === 'Float' ? 'Float' : 'Int';
-          case '==': case '<>': case '<': case '<=': case '>': case '>=':
-          case '&&': case '||':
-            return 'Bool';
-          default:
-            return null;
+          case '-': case '*': case '%': case '^': return float;
+          default: return 'Bool';
         }
       }
-      // A cast's type is its target, whatever the operand — as `infer_expr`
-      // answers it in Rust. Not knowing it here left every reassignment through
-      // a cast without the type-change warning the CLI gives (GLB-109).
+      case 'JuxtaConcat': case 'ImplicitConcat':
+        return 'String';
+      case 'Array': {
+        const items = e.items ?? [];
+        return e.declaredMixed || items.length === 0 ? '[Any]' : `[${of(items[0])}]`;
+      }
+      case 'Tuple': {
+        const ts = (e.items ?? []).map(of);
+        return e.keys ? `#(${ts.map((t, i) => `${e.keys[i]}: ${t}`).join(', ')})` : `(${ts.join(', ')})`;
+      }
+      // A cast's type is its target, whatever the operand (GLB-109).
       case 'CastOp':
-        return { '##.': 'Float', '###': 'Int', '##!': 'Int' }[e.op];
-      // Three doors (D-25): a base gives its text, the bare bars (prec 0) the
-      // character, and `#|…|` of a Char or an Int the number — as `infer_expr`
-      // answers it in Rust.
-      case 'DataOp': {
-        if (e.kind === 'eval') {
-          const t = this.inferType(e.arg, locals);
-          return t === 'Char' || t === 'Int' ? 'Int' : null;
+        return e.op === '##.' ? 'Float' : 'Int';
+      case 'DataOp':
+        switch (e.kind) {
+          case 'eval': { const t = of(e.arg); return t === 'Char' || t === 'Int' ? 'Int' : 'Any'; }
+          case 'base_conv': return e.prec ? 'String' : 'Char';     // three doors (D-25)
+          case 'round': case 'trunc': return 'Float';
+          default: return 'String';
         }
-        if (e.kind !== 'base_conv') return null;
-        this.inferType(e.arg, locals);
-        return e.prec ? 'String' : 'Char';
-      }
       case 'NavIndex': {
-        // A navigation path is Any in Rust; only a single step is typed.
-        if (e.spec?.kind !== 'simple') return null;
-        const obj = e.obj;
-        if (this.inferType(obj, locals) === 'String') return 'Char';
-        // An array hands over its element type, when it is known.
-        if (obj?.type === 'Array') return this.arrayElemKind(obj) ?? null;
-        if (obj?.type === 'Ident' && !locals) {
-          const k = this.peekVar(obj.name)?.elemKind ?? null;
-          return k && !k.startsWith('[') ? k : null;
-        }
-        return null;
+        const { kind, index, path, groups } = e.spec ?? {};
+        if (kind === 'path') return path.some(st => st.kind === 'range') ? '[Any]' : 'Any';
+        if (kind === 'flat') return '[Any]';
+        if (kind === 'structured') return groups.length === 1 ? '[Any]' : '[[Any]]';
+        const t = of(e.obj);
+        if (t === 'String') return 'Char';
+        const elem = Checker.elemOf(t);
+        if (elem !== null) return elem;
+        const at = Checker.literalInt(index);
+        const T = at > 0 ? Checker.parseTypeName(t) : null;
+        return T?.k === 'tuple' && at <= T.items.length ? Checker.typeName(T.items[at - 1]) : 'Any';
+      }
+      case 'FieldAccess': {
+        if (e.scoped || (e.obj?.type === 'Ident' && this.isAliasHere(e.obj.name))) return 'Any';
+        const T = Checker.parseTypeName(of(e.obj));
+        if (T?.k !== 'dict') return 'Any';
+        const f = T.fields.find(x => x.name === e.field);
+        return f ? Checker.typeName(f.t) : '?';
       }
       case 'Call':
-        return typeof e.callee === 'string' ? this.funcReturnType(e.callee) : null;
-      case 'CollectionOp':
-        return e.op === '$#' ? 'Int' : null;
+        return typeof e.callee === 'string' ? this.typeOfCall(e.callee, env) : 'Any';
       case 'Lambda':
-        return this.lambdaType(e, locals);
+        return this.typeOfLambda(e, env);
+      case 'CollectionOp':
+        switch (e.op) {
+          case '$#': return 'Int';
+          case '$?': case '$!': return 'Bool';
+          case '$??': return '[Int]';
+          case '$~~': case '$*': return 'String';
+          case '$/': return '[String]';
+          case '$+': {
+            // An array that does not know what it holds learns it (`refine_element`).
+            const t = of(e.obj);
+            if (t !== '[?]') return t;
+            const put = of(e.arg);
+            return Checker.known(put) ? `[${put}]` : t;
+          }
+          case '$++': { const t = of(e.obj); return t === 'String' || Checker.elemOf(t) !== null ? t : '?'; }
+          case '$>': case '$<': {
+            const T = Checker.parseTypeName(of(e.arg));
+            if (T?.k !== 'fn') return of(e.op === '$>' ? e.obj : e.init);
+            const ret = Checker.typeName(T.ret);
+            return e.op === '$>' ? `[${ret}]` : ret;
+          }
+          default: return of(e.obj);     // an edit, a slice, a sort, a filter, `$!!`
+        }
+      // `d.k$~ v` and `a[i]$~ v` give the receiver; a deeper path is not followed.
+      case 'FuncUpdate': return of(e.obj);
+      case 'TypeMetadata': return '(String, Int, Any)';
+      case 'ErrorConstruct': return 'Error';
+      case 'Execute': case 'BashExec': return 'String';
+      case 'TerminalSize': return '(Int, Int)';
+      case 'Match':
+        return Checker.unify((e.arms ?? []).flatMap(arm => {
+          const bind = arm.pattern?.type === 'errkind' ? arm.pattern.bind : null;
+          const inside = bind ? { vars: new Map([[bind, 'String']]), outer: env } : env;
+          const block = arm.body?.type === 'block' ? arm.body.stmts : arm.body?.effect;
+          const given = arm.body?.type === 'expr' ? [this.typeOf(arm.body.value, inside)] : [];
+          if (block && env) this.walkLambda(block, { vars: new Map(), outer: inside });
+          return given;
+        }));
+      case 'Pipe': {
+        const T = Checker.parseTypeName(this.typeOfPiped(e.rhs, env));
+        return T?.k === 'fn' ? Checker.typeName(T.ret) : 'Any';
+      }
       default:
-        return null;
+        return 'Any';
     }
   }
 
-  /**
-   * The type of a lambda as `infer_expr` names it in Rust: `(Any, …) -> R` —
-   * every parameter `Any`, and `R` what the body gives with them, an expression
-   * or the `<~` of a block (Unit when it has none). The body reads the names
-   * around it (MEM-6). `null` when this pass cannot tell what the body gives:
-   * naming it otherwise than Rust would be worse than saying nothing (ZYJS-049).
-   */
-  lambdaType(e, outer = null) {
+  typeOfName(name, env) {
+    for (let s = env; s; s = s.outer) {
+      if (s.vars.has(name)) return s.vars.get(name);
+      if (s.sealed) return this.paramTypes.has(name) ? 'Any' : '?';
+    }
+    const info = this.peekVar(name);
+    return !info || info.isAlias ? '?' : info.holds ?? 'Any';
+  }
+
+  /** The type `name(…)` gives: a function's own, and cannot-tell for a name that hides it. */
+  typeOfCall(name, env) {
+    for (let s = env; s; s = s.outer) {
+      if (s.vars.has(name)) return 'Any';
+      if (s.sealed) return this.retTypes.get(name) ?? '?';
+    }
+    const info = this.peekVar(name);
+    return !info ? '?' : info.isFn ? this.retTypes.get(name) ?? 'Any' : 'Any';
+  }
+
+  /** The type of what a `|>` calls: `f` in `x |> f(_)`, and all of it in `x |> (f)`. */
+  typeOfPiped(rhs, env = null) {
+    if (rhs?.type === 'Call' && !rhs.paren) return this.typeOfName(rhs.callee, env);
+    if (rhs?.type === 'CallExpr' && !rhs.paren) return this.typeOf(rhs.callee, env);
+    return this.typeOf(rhs, env);
+  }
+
+  /** `(Any, …) -> R`: every parameter `Any`, and `R` what the body gives with them. */
+  typeOfLambda(e, env) {
     const params = (e.params ?? []).map(p => (typeof p === 'string' ? p : p?.name));
-    const locals = new Map(outer ?? []);
-    for (const p of params) locals.set(p, 'Any');
-    locals.seesOuter = outer ? outer.seesOuter === true : true;
-    const body = e.body;
-    const ret = body?.type === 'block'
-      ? this.returnTypeOfBlock(body.stmts, locals)
-      : this.valueType(body?.type === 'expr' ? body.value : body, locals);
-    if (!ret) return null;
+    const inside = { vars: new Map(params.map(p => [p, 'Any'])), outer: env, given: [] };
+    let ret;
+    if (e.body?.type === 'block') {
+      this.walkLambda(e.body.stmts, inside);
+      ret = Checker.unify(inside.given);
+    } else ret = this.typeOf(e.body?.type === 'expr' ? e.body.value : e.body, inside);
     return `(${params.map(() => 'Any').join(', ')}) -> ${ret}`;
   }
 
-  /** `inferType`, naming a collection literal the way `argType` does. */
-  valueType(e, locals) {
-    if (e?.type === 'Array') {
-      const items = e.items ?? [];
-      if (items.length === 0) return '[Any]';
-      const t = this.valueType(items[0], locals);
-      return t ? `[${t}]` : null;
+  // The statements of a lambda's block, for the types its `<~` give where each
+  // stands: a name written in it lives in it (MEM-6), in the block that first
+  // writes it (MEM-7).
+  walkLambda(stmts, env) {
+    const bind = (name, type) => {
+      if (!name) return;
+      for (let s = env; s; s = s.outer) {
+        if (s.vars.has(name)) { s.vars.set(name, type); return; }
+        if (s.given) break;
+      }
+      env.vars.set(name, type);
+    };
+    const block = (body, names = []) => {
+      if (body) this.walkLambda(body, { vars: new Map(names), outer: env });
+    };
+    for (const st of (stmts ?? [])) {
+      switch (st?.type) {
+        case 'VarAssign': case 'ConstAssign': bind(st.name, this.typeOf(st.value, env)); break;
+        case 'InPlaceEdit': bind(st.name, this.typeOf(st.expr, env)); break;
+        case 'CompoundAssign': case 'Increment': bind(st.name, this.typeOf(Checker.compound(st), env)); break;
+        case 'ArrayDestruct': case 'TupleDestruct': case 'NamedDestruct':
+          for (const t of (st.targets ?? [])) if (t.name !== '_') bind(t.name, 'Any');
+          break;
+        case 'Input': bind(st.varName, Checker.typeRead(st.cast)); break;
+        case 'CliArgs': bind(st.variable, '[String]'); break;
+        case 'KeyInput': bind(st.variable, 'Char'); bind(st.modifiers, 'Int'); break;
+        case 'Return': {
+          let s = env;
+          while (!s.given) s = s.outer;
+          s.given.push(st.value ? this.typeOf(st.value, env) : 'Unit');
+          break;
+        }
+        case 'If':
+          block(st.then);
+          for (const b of (st.elseifs ?? [])) block(b.body);
+          block(st.else);
+          break;
+        case 'Loop': {
+          const each = st.kind === 'range' ? 'Int' : st.kind === 'foreach' ? this.typeOfElement(st.iterable, env) : null;
+          block(st.body, st.var ? [[st.var, each]] : []);
+          break;
+        }
+        case 'TryCatch':
+          block(st.tryBody);
+          for (const c of (st.catches ?? [])) block(c.body, [['_err', 'Error']]);
+          block(st.finallyBody);
+          break;
+        case 'TuiBlock': block(st.body); break;
+        case 'ExprStmt': this.typeOf(st.expr, env); break;
+        default: break;
+      }
     }
-    if (e?.type === 'Tuple') {
-      const ts = (e.items ?? []).map(it => this.valueType(it, locals));
-      if (ts.some(t => !t)) return null;
-      return e.keys
-        ? `#(${ts.map((t, i) => `${e.keys[i]}: ${t}`).join(', ')})`
-        : `(${ts.join(', ')})`;
-    }
-    return this.inferType(e, locals);
   }
 
-  // The type a call returns: every `<~` in the body, through its blocks and
-  // loops but not into a nested function or lambda. None is Unit, one is itself,
-  // several unify — equal stays, Int with Float is Float, anything else is Any.
-  // `infer_return_type_from_block` and `unify_types_static` in Rust.
-  funcReturnType(name) {
-    const decl = this.funcDecls?.get(name);
-    if (!decl) return null;
-    if (!this.retTypes) { this.retTypes = new Map(); this.retBusy = new Set(); }
-    if (this.retTypes.has(name)) return this.retTypes.get(name);
-    if (this.retBusy.has(name)) return null;          // recursion: cannot tell
-    this.retBusy.add(name);
-    const locals = new Map();
-    for (const p of (decl.params ?? [])) locals.set(p.name, null);
-    // A local of a named function has no type for its return: Rust defines
-    // every one as `Any` before reading the `<~` (`define_local_vars_from_block`).
-    // Typed by the last assignment walked, whatever the path, `f(c) { r = 5
-    // ? c > 0 { r = "a" } <~ r }` was a function of String, and `g(f(0))` —
-    // 6 in the Rust engines — was refused here before it ran (ZYJS-053).
-    const t = this.returnTypeOfBlock(decl.body, locals, { localsUnknown: true });
-    this.retBusy.delete(name);
-    this.retTypes.set(name, t);
-    return t;
+  /** What a for-each hands its iterator: an element, a Char of a String. */
+  typeOfElement(iterable, env = null) {
+    const t = this.typeOf(iterable, env);
+    return Checker.elemOf(t) ?? (t === 'String' ? 'Char' : 'Any');
+  }
+
+  /** What `<<` reads, by its marker (GLB-098): the line decides under `#|…|`. */
+  static typeRead(cast) {
+    return { string: 'String', text: 'String', int: 'Int', float: 'Float', decimal: 'Float', char: 'Char' }[cast?.kind ?? 'string'] ?? 'Any';
+  }
+
+  /** `x += v` and `x++` as the operation they write. */
+  static compound(st) {
+    const left = { type: 'Ident', name: st.name, line: st.line ?? null, col: st.col ?? null };
+    return st.type === 'Increment'
+      ? { type: 'BinOp', op: st.op === '--' ? '-' : '+', left, right: { type: 'Literal', kind: 'int', value: 1 } }
+      : { type: 'BinOp', op: st.op, left, right: st.value };
+  }
+
+  /** The value of an integer written in the source, or null. */
+  static literalInt(e) {
+    return e?.type === 'Literal' && e.kind === 'int' ? Number(e.value) : null;
+  }
+
+  /** One type for several: `unify_types` in Rust. Cannot-tell absorbs the rest. */
+  static unify(types) {
+    if (types.length === 0) return 'Unit';
+    return types.reduce((a, b) => {
+      if (a === b) return a;
+      if ((a === 'Int' && b === 'Float') || (a === 'Float' && b === 'Int')) return 'Float';
+      const x = Checker.elemOf(a), y = Checker.elemOf(b);
+      return x !== null && y !== null ? `[${Checker.unify([x, y])}]` : 'Any';
+    });
   }
 
   /**
-   * What the `<~` of a block give, unified; Unit when there is none. A lambda's
-   * locals keep the type of their assignment, as Rust checks a block body
-   * before it reads it; a named function's do not (`localsUnknown`, ZYJS-053).
+   * What the function `decl` returns, read the way `infer_function_signature`
+   * reads it: before the file is, so a name of the file is not there, and every
+   * local of its own is cannot-tell — `f(c) { r = 5  ? c > 0 { r = "a" }  <~ r }`
+   * is no function of String (ZYJS-053).
    */
-  returnTypeOfBlock(body, locals, { localsUnknown = false } = {}) {
-    const found = [];
-    // The blocks `collect_return_types` descends into, and no others: the
-    // branches of a `?`, a loop's body, the `!?` block and each `:!` (not the
-    // `:>`), and the arms of a `??` written as a statement — their blocks, not
-    // their values, which the statement discards (GLB-102).
-    // The `!?` and the `??` were missing here, so `risky(a) { !? { <~ a[1] } :!
-    // { <~ _err } }` was taken to return Unit (GLB-089).
-    const walk = stmts => {
+  typeReturned(decl) {
+    const vars = new Map((decl.params ?? []).map(p => [p.name ?? p, 'Any']));
+    const know = (name, type = 'Any') => { if (name && !vars.has(name)) vars.set(name, type); };
+    const locals = (stmts) => {
       for (const st of (stmts ?? [])) {
-        if (!st) continue;
-        if (st.type === 'FuncDecl' || st.type === 'Lambda') continue;
-        if (st.type === 'VarAssign' && st.name) {
-          locals.set(st.name, localsUnknown ? null : this.inferType(st.value, locals));
+        switch (st?.type) {
+          case 'VarAssign': case 'InPlaceEdit': case 'CompoundAssign': case 'Increment': know(st.name); break;
+          case 'ArrayDestruct': case 'TupleDestruct': case 'NamedDestruct':
+            for (const t of (st.targets ?? [])) if (t.name !== '_') know(t.name);
+            break;
+          case 'If':
+            locals(st.then);
+            for (const b of (st.elseifs ?? [])) locals(b.body);
+            locals(st.else);
+            break;
+          case 'Loop': locals(st.body); break;
+          case 'KeyInput': know(st.variable, 'Char'); know(st.modifiers, 'Int'); break;
+          default: break;
         }
-        if (st.type === 'Return') { found.push(st.value ? this.inferType(st.value, locals) : 'Unit'); continue; }
-        if (st.type === 'TryCatch') {
-          walk(st.tryBody ?? st.try);
-          for (const c of (st.catches ?? [])) walk(c.body);
-          continue;
-        }
-        // An arm's value is not a return: the statement discards it, as the
-        // engines run it; a `<~` inside an arm's block — or the block after a
-        // value, `pattern => value { … }` — does return (GLB-102).
-        if (st.type === 'ExprStmt' && st.expr?.type === 'Match' && !st.expr.paren) {
-          for (const arm of (st.expr.arms ?? [])) {
-            if (arm?.body?.type === 'block') walk(arm.body.stmts);
-            else if (arm?.body?.effect) walk(arm.body.effect);
-          }
-          continue;
-        }
-        walk(st.then); walk(st.else); walk(st.body);
-        for (const b of (st.elseifs ?? [])) walk(b.body);
       }
     };
-    walk(body);
-    if (found.length === 0) return 'Unit';
-    return found.reduce((a, b) => {
-      if (a === null || b === null) return null;
-      if (a === b) return a;
-      if ((a === 'Int' && b === 'Float') || (a === 'Float' && b === 'Int')) return 'Float';
-      return null;
-    });
+    locals(decl.body);
+    const env = { vars, outer: null, sealed: true, given: [] };
+    const given = [];
+    // The blocks `collect_return_types` descends into, and no others (GLB-089,
+    // GLB-102).
+    const walk = (stmts) => {
+      for (const st of (stmts ?? [])) {
+        switch (st?.type) {
+          case 'Return': given.push(st.value ? this.typeOf(st.value, env) : 'Unit'); break;
+          case 'If':
+            walk(st.then);
+            for (const b of (st.elseifs ?? [])) walk(b.body);
+            walk(st.else);
+            break;
+          case 'Loop': walk(st.body); break;
+          case 'TryCatch':
+            walk(st.tryBody);
+            for (const c of (st.catches ?? [])) walk(c.body);
+            break;
+          case 'ExprStmt':
+            if (st.expr?.type === 'Match' && !st.expr.paren) {
+              for (const arm of (st.expr.arms ?? [])) walk(arm.body?.type === 'block' ? arm.body.stmts : arm.body?.effect);
+            }
+            break;
+          default: break;
+        }
+      }
+    };
+    walk(decl.body);
+    return Checker.unify(given);
   }
 
   // ─── Parameter types inferred from the body (ZYJS-048, decided 2026-10-05) ──
@@ -5577,7 +5612,6 @@ export class Checker {
   //
   // `null` is Rust's Any: cannot tell, and cannot-tell never refuses.
   inferParamTypes(body) {
-    this.paramTypes = new Map();
     const decls = [];
     for (const st of (body ?? [])) {
       if (st?.type === 'FuncDecl') decls.push(st);
@@ -5586,10 +5620,18 @@ export class Checker {
       }
     }
     this.sigDecls = new Set(decls);
-    // First pass: every top-level function, its parameters unknown.
-    for (const d of decls) this.paramTypes.set(d.name, (d.params ?? []).map(() => null));
+    // First pass: every top-level function, nothing of it known.
+    for (const d of decls) {
+      this.paramTypes.set(d.name, (d.params ?? []).map(() => null));
+      this.retTypes.set(d.name, 'Any');
+    }
     // Second pass, in order: each signature sees the ones before it.
-    for (const d of decls) this.paramTypes.set(d.name, this.inferSignatureParams(d));
+    for (const d of decls) {
+      const params = this.inferSignatureParams(d);
+      const returned = this.typeReturned(d);
+      this.paramTypes.set(d.name, params);
+      this.retTypes.set(d.name, returned);
+    }
   }
 
   inferSignatureParams(decl) {
@@ -5899,52 +5941,6 @@ export class Checker {
     }
   }
 
-  // The type `infer_expr` gives an argument, as far as the message has to name
-  // it. Kept apart from `inferType`, which the reassignment warning reads and
-  // which this must not change. `null`: cannot tell, and nothing is refused.
-  argType(e) {
-    if (!e) return null;
-    switch (e.type) {
-      case 'Literal':
-        return { int: 'Int', float: 'Float', str: 'String', char: 'Char', bool: 'Bool', unit: 'Unit' }[e.kind] ?? null;
-      case 'Array': {
-        const items = e.items ?? [];
-        if (items.length === 0) return '[Any]';
-        const t = this.argType(items[0]);
-        return t ? `[${t}]` : null;
-      }
-      case 'Tuple': {
-        const items = e.items ?? [];
-        const ts = items.map(it => this.argType(it));
-        if (ts.some(t => !t)) return null;
-        return e.keys
-          ? `#(${ts.map((t, i) => `${e.keys[i]}: ${t}`).join(', ')})`
-          : `(${ts.join(', ')})`;
-      }
-      case 'JuxtaConcat': case 'ImplicitConcat': {
-        // `°x + 1` and `°l$+ v` arrive as the prefix hot-def sentinel — an
-        // unnamed hot Ident — followed by the expression it governs: the value
-        // is that expression, not a juxtaposition. Taking every one of these for
-        // a String turned an accumulator into a type change and an indexed read
-        // of it into a Char (GLB-093).
-        const items = e.items ?? [];
-        if (items[0]?.type === 'Ident' && items[0].hot && items[0].name === '') {
-          return items.length === 2 ? this.argType(items[1]) : 'String';
-        }
-        return 'String';
-      }
-      case 'Ident': {
-        const info = this.peekVar(e.name);
-        if (!info) return null;
-        if (info.isParam) return info.paramType ?? null;
-        if (info.elemKind) return `[${info.elemKind}]`;
-        return info.infType ?? null;
-      }
-      default:
-        return this.inferType(e);
-    }
-  }
-
   // `types_compatible_static`: cannot-tell is compatible, Int and Float are,
   // and Number is either of them and nothing else.
   static argCompatible(a, p) {
@@ -6027,55 +6023,49 @@ export class Checker {
         if (eat(' -> ')) { const ret = type(); return ret === undefined ? undefined : { k: 'fn', params: items, ret }; }
         return { k: 'tuple', items };
       }
-      if (eat('?')) return { k: 'any' };
+      if (eat('?')) return { k: 'any', n: '?' };
       const m = /^[A-Za-z]+/.exec(src.slice(i));
       if (!m) return undefined;
       i += m[0].length;
-      return m[0] === 'Any' ? { k: 'any' } : { k: 'prim', n: m[0] };
+      return m[0] === 'Any' ? { k: 'any', n: 'Any' } : { k: 'prim', n: m[0] };
     };
     const t = type();
     return t === undefined || i !== src.length ? null : t;
   }
 
-  checkArgTypes(name, args, line) {
+  /** A type read by `parseTypeName`, written back. */
+  static typeName(T) {
+    const all = ts => ts.map(Checker.typeName).join(', ');
+    switch (T?.k) {
+      case 'array': return `[${Checker.typeName(T.e)}]`;
+      case 'tuple': return `(${all(T.items)})`;
+      case 'dict': return `#(${T.fields.map(f => `${f.name}: ${Checker.typeName(f.t)}`).join(', ')})`;
+      case 'fn': return `(${all(T.params)}) -> ${Checker.typeName(T.ret)}`;
+      default: return T?.n ?? 'Any';
+    }
+  }
+
+  checkArgTypes(name, args) {
     const sig = this.paramTypes?.get(name);
     if (!sig || sig.length !== (args ?? []).length) return;
     args.forEach((a, i) => {
       const node = a;
       const expected = sig[i];
-      const got = this.argType(node);
+      const got = this.typeOf(node);
       if (!Checker.argCompatible(got, expected)) {
         this.error('E_ARG_TYPE',
           `argument ${i + 1} has type ${got}, but function '${name}' expects ${expected}`,
-          node?.line ?? line, { index: i + 1, got, name, expected });
+          startOf(node), { index: i + 1, got, name, expected });
       }
     });
   }
 
-  // `is_compatible_with` in Rust, which is `types_compatible_static` since
-  // GLB-104 (decided 2026-10-07): a change of type is the relation an argument
-  // and an element are checked with, at every depth. Cannot-tell fits anything,
-  // Int and Float fit each other and Number fits either, and an array, a tuple,
-  // a dictionary or a function fits part by part — `(1, 2)` then `(1, 2.5)` is
-  // no more a change than `1` then `2.5`, and `[1]` then `[1.5]` is none either.
-  // A name this pass cannot parse is compared as written.
-  typesCompatible(a, b) {
-    if (a === null || b === null || a === undefined || b === undefined) return true;
-    const A = Checker.parseTypeName(a), B = Checker.parseTypeName(b);
-    if (A && B) return Checker.fitStatic(A, B);
-    return a === b;
-  }
-
-  noteLiteralType(name, value, line) {
-    const OF = { int: 'Int', float: 'Float', str: 'String', char: 'Char', bool: 'Bool' };
-    const t = value?.type === 'Literal' ? (OF[value.kind] ?? null) : null;
-    // The collection shape travels with the record, so `t = (1, 2)` on one line
-    // and `[a, b] = t` on the next is decided here rather than at run time. A
-    // reassignment to something whose shape is not known clears it — after two
-    // assignments this pass does not know which one ran.
-    const shape = value?.type === 'Array' ? '##]'
-                : value?.type === 'Tuple' ? (value.keys ? '##(' : '##)')
-                : null;
+  /**
+   * `name` holds a value of type `type` from here on — `TypeChecker::bind` in
+   * Rust. With `at`, a change of type is warned there (GLB-043).
+   */
+  holds(name, type, at = null) {
+    this.epoch++;
     let crossedLambda = false;
     for (let i = this.stack.length - 1; i >= 0; i--) {
       const found = this.stack[i].vars.get(name);
@@ -6094,40 +6084,16 @@ export class Checker {
         info = { ...found, shadowOf: found.shadowOf ?? found, used: true, isParam: false };
         this.stack[this.stack.length - 1].vars.set(name, info);
       }
-      // Reassigning a value of a different type. It used to be decided only
-      // literal against literal; it is decided now the way the Rust type
-      // checker decides it, from the inferred type of the right-hand side
-      // (GLB-043). `infType` is that record, kept apart from `litType` because
-      // the condition check reads `litType` and this step does not change it.
-      //
       // Unit on either side is not a change of type (GLB-043, decided
       // 2026-09-25): the new value is compared with the last type that was not
-      // Unit, `realType`, while `infType` keeps saying what the name holds now.
-      // Collections included, as `infer_expr` names them — `[Int]`, `(Int, Int)`,
-      // `#(k: Int)`: `inferType` knows scalars only, so a change to or from a
-      // collection passed in silence here and not in Rust (GLB-093, decided
-      // 2026-10-05). `argType` is that naming.
-      const inferred = this.argType(value);
-      const was = info.infType === 'Unit' ? info.realType : info.infType;
-      if (was !== undefined && inferred !== 'Unit' && !this.typesCompatible(was, inferred)) {
+      // Unit, `real`, while `holds` keeps saying what the name holds now.
+      const was = info.holds === 'Unit' ? info.real : info.holds;
+      if (at && was !== undefined && type !== 'Unit' && !Checker.typesCompatibleStatic(was, type)) {
         this.warn('W_TYPE_CHANGE',
-          `type mismatch: '${name}' was ${was} but assigned ${inferred}`,
-          line ?? null, { name, was, now: inferred });
+          `type mismatch: '${name}' was ${was} but assigned ${type}`, at, { name, was, now: type });
       }
-      // Overwritten, as `define_var` overwrites it: after `x = 5`, `x` IS an Int.
-      info.infType = inferred;
-      // How many parameters the lambda it holds takes, for `$>`/`$|`/`$<`.
-      info.lambdaArity = value?.type === 'Lambda' ? (value.params ?? []).length : undefined;
-      if (inferred !== 'Unit') info.realType = inferred;
-      info.litType = (info.litType === undefined || info.litType === t) ? t : null;
-      // And the element type when the value is an array literal, which is what
-      // lets `a = [1, 2]` then `a $+ "x"` be caught — the shape real code has.
-      // Anything else clears it rather than guessing: after `a = [1,2]` then
-      // `a = f()` the elements are whatever `f` returned.
-      info.elemKind = (value?.type === 'Array' && !value.declaredMixed)
-        ? this.arrayElemKind(value)
-        : null;
-      info.shape = shape;
+      info.holds = type;
+      if (type !== 'Unit') info.real = type;
       return;
     }
   }
@@ -6259,7 +6225,8 @@ export class Checker {
   defineOrKeep(name, at, isConst = false) {
     if (this.stack.length === 0 || !name) return;
     this.refuseAliasName(name, at, isConst ? 'constant' : 'variable');
-    if (this.has(name) && !this.onlyVisibleAcrossStrong(name)) return;
+    // A function of the name is another thing, and says so itself (MEM-7).
+    if (this.has(name) && !this.onlyVisibleAcrossStrong(name) && !this.visibleRecord(name)?.isFn) return;
     this.define(name, at, isConst);
   }
 
@@ -6293,36 +6260,65 @@ export class Checker {
     return false;
   }
 
-  // Mirror Env.hotDef: walk to nearest funcBoundary or root, define there
   /**
-   * Define a hot variable where its marker says it lives.
-   *
-   * The two markers anchor in different places, which is the whole reason the
-   * language has two — and why `°x°` is refused:
-   *
-   *   `°x`  prefix   anchors at the nearest function boundary or the root, so
-   *                  it OUTLIVES the loop it was written in
-   *   `x°`  postfix  anchors at the nearest enclosing `@`, so it dies when that
-   *                  loop ends
-   *
-   * This engine walked to the boundary for both, so a postfix `x°` survived its
-   * loop and a later `>> x` printed a number where both Rust engines said
-   * `undefined variable 'x'`. Two loops each accumulating into their own `x°`
-   * silently shared one.
+   * The frame a mark anchors to, as `Env.hotDef` has it: the nearest loop's for
+   * `x°`, the one above it for `°x`, and outside any loop the function's, the
+   * lambda's or the file's.
    */
-  hotDefine(name, at, postfix = false) {
-    const { line, col } = Checker.posOf(at);
-    if (this.stack.length === 0 || !name) return;
+  hotFrame(anchor) {
     let i = this.stack.length - 1;
-    if (postfix) {
-      while (i > 0 && !this.stack[i].isLoop && !this.stack[i].funcBoundary) i--;
-    } else {
-      while (i > 0 && !this.stack[i].funcBoundary) i--;
+    const up = () => {
+      while (i > 0 && !this.stack[i].isLoop && !this.stack[i].strong
+             && !this.stack[i].lambda && !this.stack[i].moduleScope) i--;
+    };
+    up();
+    if (anchor === 'above' && this.stack[i].isLoop) { i--; up(); }
+    return this.stack[i];
+  }
+
+  /**
+   * Whether a mark on `name` finds the variable already there. One of the file
+   * is not there for a function: `°x += 1` in it makes the function's own `x`
+   * (MEM-2).
+   */
+  hotExists(name) {
+    return this.has(name) && !this.crossesStrongBoundary(name) && !this.visibleRecord(name)?.isFn;
+  }
+
+  /** A hot name nobody has written yet, declared by the statement `at`. */
+  predeclareHot(frame, name, at) {
+    if (!name || this.hotExists(name)) return;
+    const { line, col } = Checker.posOf(at);
+    this.epoch++;
+    frame.vars.set(name, { line, col, isConst: false, used: false, unwritten: true });
+  }
+
+  /**
+   * Before the value of a marked assignment is read: `total = °total + n` finds
+   * `total` there. Returns the record when this is its first write, whose own
+   * reads of the name are not a use of the result — `unused variable` is about
+   * a later read (ZYJS-046).
+   */
+  firstUse(stmt, value) {
+    const name = stmt.name;
+    const known = this.hotExists(name) ? this.visibleRecord(name) : null;
+    if (known && !known.unwritten && this.loopLabels.length === 0) {
+      const marker = stmt.anchor === 'above' ? `°${name}` : `${name}°`;
+      this.warn('W_HOT_REDUNDANT', `'${marker}' is already defined — \`°\` initializer is redundant; remove it`,
+        stmt, { name: marker }, 'use `°` only on the first assignment to auto-initialize');
     }
-    // `isHot`: the marker's whole purpose is to place the name at a boundary
-    // and read it from inside, so reaching it is not a MEM-2 crossing. The Rust
-    // analyser sidesteps this earlier — `ident.hot` never reaches the check.
-    this.stack[i].vars.set(name, { line, col, isConst: false, used: false, isHot: true });
+    this.predeclareHot(this.hotFrame(stmt.anchor), name, stmt);
+    const rec = this.visibleRecord(name);
+    if (!rec?.unwritten) return null;
+    rec.unwritten = false;
+    rec.fromInner = !this.stack[this.stack.length - 1].vars.has(name);
+    // `^` stays at its neutral, whatever is on its right.
+    const op = stmt.type === 'CompoundAssign' ? stmt.op
+             : value?.type === 'BinOp' && value.left?.type === 'Ident' && value.left.name === name ? value.op : null;
+    if (op === '^') {
+      this.warn('W_HOT_POWER', `'${name}°' hot-initialized to 0 — '^' will always produce 0`, stmt, { name });
+    }
+    return rec;
   }
 
   /**
@@ -6338,32 +6334,8 @@ export class Checker {
       info = this.stack[i].vars.get(name) ?? null;
       if (!info && this.stack[i].funcBoundary && !name.startsWith('_')) break;
     }
-    if (!info) { this.define(name, at, false); return; }
-    const was = info.infType === 'Unit' ? info.realType : info.infType;
-    if (was !== undefined && type !== 'Unit' && !this.typesCompatible(was, type)) {
-      this.warn('W_TYPE_CHANGE',
-        `type mismatch: '${name}' was ${was} but assigned ${type}`,
-        at, { name, was, now: type });
-    }
-    info.infType = type;
-    if (type !== 'Unit') info.realType = type;
-    info.litType = null;
-    info.lambdaArity = undefined;
-    info.elemKind = null;
-    info.shape = null;
-  }
-
-  /**
-   * What a for-each hands its iterator, as `type_check.rs` infers it: an
-   * array's element type, a Char from a String, and cannot-tell otherwise.
-   */
-  iteratorElemType(iterable) {
-    if (!iterable) return null;
-    if (this.inferType(iterable) === 'String') return 'Char';
-    const k = iterable.type === 'Array' ? this.arrayElemKind(iterable)
-            : iterable.type === 'Ident' ? (this.peekVar(iterable.name)?.elemKind ?? null)
-            : null;
-    return k && !k.startsWith('[') ? k : null;
+    if (!info) this.define(name, at, false);
+    this.holds(name, type, at);
   }
 
   /** Is this name in scope? Unlike lookup(), it does not mark it used. */
@@ -6464,7 +6436,6 @@ export class Checker {
     if (rec?.isConst) return false;                // MEM-1: constants are global
     if (rec?.isFn) return false;                   // a function, not a variable
     if (rec?.isAlias) return false;                // a module alias, not a variable
-    if (rec?.isHot) return false;                  // `°name` lives at a boundary by design
     // The innermost strong environment between the use and the definition.
     for (let k = this.stack.length - 1; k > i; k--) {
       if (this.stack[k].strong) return true;
@@ -6485,8 +6456,9 @@ export class Checker {
         // that crosses at least one non-funcBoundary scope to reach the definition.
         // The rule is over variables (GUIDE § 4): a function declaration is not one,
         // and both Rust engines call a file-level `_f()` from any block (BUG-GOL-002).
+        // `_k°` written in an inner block is the loop's all the same.
         if (name.startsWith('_') && i < this.stack.length - 1 && !frame.moduleScope
-            && !frame.vars.get(name)?.isFn) {
+            && !frame.vars.get(name)?.isFn && !frame.vars.get(name)?.fromInner) {
           const crossedNonBoundary = this.stack.slice(i + 1).some(f => !f.funcBoundary);
           if (crossedNonBoundary) {
             const rec = frame.vars.get(name);
@@ -6623,18 +6595,6 @@ export class Checker {
     return best;
   }
 
-  // `name = °name …`: the prefix marker's sentinel first, then an expression
-  // whose leftmost name is the one being assigned.
-  static isSelfAccumulator(value, name) {
-    if (!['ImplicitConcat', 'JuxtaConcat', 'CommaJoin'].includes(value?.type)) return false;
-    const items = value.items ?? [];
-    if (items.length < 2) return false;
-    if (items[0]?.type !== 'Ident' || items[0]?.hot !== true || items[0]?.name) return false;
-    let e = items[1];
-    while (e && (e.type === 'BinOp' || e.type === 'ImplicitConcat')) e = e.left ?? e.items?.[0];
-    return e?.type === 'Ident' && e.name === name;
-  }
-
   // The operator of a statement that computes a value out of names and
   // literals alone — `x > 1`, `a + b * 2` — or null. Rust's `pure_statement_op`.
   static PURE_OPS = new Set(['+', '-', '*', '/', '/!', '%', '^',
@@ -6673,101 +6633,10 @@ export class Checker {
     return { line, col };
   }
 
-  // GAP-ZYB-006: walk the statements a top-level `<~` can be reached from —
-  // everything but a function body, which returns to its caller and not to the
-  // operating system — and require its value to be a whole number.
-  //
-  // Only a literal is judged, which is what this checker can see: it has no
-  // type inference, and the Rust one lets an inferred `Any` through for the
-  // same reason. A wrong literal is the case worth catching and the one a
-  // reader writes by mistake.
   // Rust's help, word for word: without it the two analysers refused the same
   // `<~` in different words (GLB-107).
   static HELP_EXIT = '`<~ 0` for success and `<~ 1` (or another number) for failure; ' +
     'to print something before leaving, use `>>` on the line above';
-
-  checkTopLevelExit(stmt) {
-    if (!stmt || stmt.type === 'FuncDecl') return;
-    const walk = (block) => {
-      if (!block) return;
-      for (const st of (Array.isArray(block) ? block : block.body ?? [])) {
-        this.checkTopLevelExit(st);
-      }
-    };
-    switch (stmt.type) {
-      case 'Return': {
-        const v = stmt.value;
-        if (v?.type === 'Literal' && v.kind !== 'int' && v.kind !== 'unit') {
-          const named = { str: 'String', float: 'Float', bool: 'Bool', char: 'Char' };
-          this.error(
-            'E-EXIT-TYPE',
-            `a top-level \`<~\` ends the program, so its value is the exit status ` +
-            `and must be a whole number — this one is ${named[v.kind] ?? v.kind}`,
-            stmt, null, Checker.HELP_EXIT);
-        } else if (v?.type === 'ArrayLit' || v?.type === 'TupleLit' || v?.type === 'NamedTuple') {
-          this.error(
-            'E-EXIT-TYPE',
-            'a top-level `<~` ends the program, so its value is the exit status ' +
-            'and must be a whole number — this one is a collection',
-            stmt, null, Checker.HELP_EXIT);
-        }
-        return;
-      }
-      case 'If':
-        walk(stmt.then ?? stmt.thenBody);
-        for (const b of stmt.elifs ?? []) walk(b.body ?? b.block);
-        walk(stmt.else ?? stmt.elseBody);
-        return;
-      case 'Loop':   walk(stmt.body); return;
-      case 'TryCatch':
-        walk(stmt.tryBody ?? stmt.try);
-        for (const c of stmt.catches ?? []) walk(c.body ?? c.block);
-        walk(stmt.finallyBody ?? stmt.finally);
-        return;
-      case 'TuiBlock': walk(stmt.body); return;
-      default: break;
-    }
-    // A `??` — written as a statement or inside an expression of this
-    // statement — runs its arms' blocks here, at the top level: their `<~` end
-    // the program too. A lambda's body returns to its caller and is not entered.
-    // The `case 'Match'` this replaced read `stmt.cases`, a shape the parser
-    // never builds, so `?? v { 1 => { <~ "b" } }` was not refused here (GLB-107).
-    const seen = new Set();
-    const scan = (node) => {
-      if (!node || typeof node !== 'object' || seen.has(node)) return;
-      seen.add(node);
-      if (Array.isArray(node)) { for (const x of node) scan(x); return; }
-      if (node.type === 'Lambda' || node.type === 'FuncDecl') return;
-      if (node.type === 'Match' && Array.isArray(node.arms)) {
-        scan(node.scrutinee);
-        for (const arm of node.arms) {
-          if (arm?.body?.type === 'block') walk(arm.body.stmts);
-          else {
-            scan(arm?.body?.value);
-            if (arm?.body?.effect) walk(arm.body.effect);
-          }
-        }
-        return;
-      }
-      for (const [k, v] of Object.entries(node)) {
-        if (k === 'line' || k === 'col' || k === 'zyLine' || k === 'zyCol') continue;
-        if (v && typeof v === 'object') scan(v);
-      }
-    };
-    if (stmt.type !== 'If' && stmt.type !== 'Loop' && stmt.type !== 'TryCatch' && stmt.type !== 'TuiBlock') {
-      scan(stmt);
-    }
-  }
-
-  _leftmostIdent(expr) {
-    if (!expr) return null;
-    if (expr.type === 'Ident') return expr.name || null;
-    if (expr.type === 'BinOp')       return this._leftmostIdent(expr.left);
-    if (expr.type === 'CollectionOp') return this._leftmostIdent(expr.obj);
-    if (expr.type === 'NavIndex')     return this._leftmostIdent(expr.obj);
-    if (expr.type === 'UnaryOp')      return this._leftmostIdent(expr.operand ?? expr.value);
-    return null;
-  }
 
   check() {
     this.collectArities(this.ast.body);
@@ -6778,10 +6647,15 @@ export class Checker {
       if (stmt.type === 'FuncDecl') this.define(stmt.name, stmt, false, true);
     }
     for (const stmt of this.ast.body) this.checkStmt(stmt);
-    // GAP-ZYB-006: a `<~` at the top level ends the program, and its value is
-    // the exit status the operating system receives — a whole number.
-    for (const stmt of this.ast.body) this.checkTopLevelExit(stmt);
     this.pop();
+    // In the order `zymbol check` prints: the scope errors and the unused names,
+    // by position, then the loops', then the types' (`check_one_file`).
+    const UNUSED = new Set(['W_WRITE_ONLY', 'W_UNUSED', 'W_UNUSED_CONST']);
+    const phase = d => d.code === 'E_SCOPE' ? 0 : UNUSED.has(d.code) ? 1 : d.code === 'E014' || d.code === 'E015' ? 2 : 3;
+    const place = d => (d.line ?? 0) * 1e6 + (d.col ?? 0);
+    const name = d => d.params?.name ?? '';
+    this.diagnostics.sort((a, b) => phase(a) - phase(b)
+      || (phase(a) === 1 ? place(a) - place(b) || (name(a) < name(b) ? -1 : name(a) > name(b) ? 1 : 0) : 0));
     return this.diagnostics;
   }
 
@@ -6795,9 +6669,6 @@ export class Checker {
 
   checkStmt(stmt) {
     if (!stmt) return;
-    const wasHot = this.pendingHot;
-    this.pendingHot = false;
-
     switch (stmt.type) {
 
       case 'VarAssign': {
@@ -6805,26 +6676,10 @@ export class Checker {
         // itself brings into being (a hot definition, an accumulator) is the
         // declaration, and its own write is not a second one (ZYJS-052).
         const prior = stmt.name ? this.visibleRecord(stmt.name) : null;
-        // Prefix hot-def (°name = expr): define target before checking RHS so self-references are valid
-        if (wasHot && stmt.name) {
-          const info = this.lookup(stmt.name, stmt.line);
-          if (!info) this.hotDefine(stmt.name, stmt);
-        }
-        // `s = °s i` — an accumulator that this statement brings into being.
-        // Its own `s` on the right, and the assignment, are not a use of it;
-        // only a later read is. Counted as one, `zyjs` never said what both
-        // Rust engines say when nobody reads the result: `unused variable`
-        // (ZYJS-046). Defined here, at the statement, so the warning points
-        // where Rust points: the assignment.
-        let accumulator = null;
-        if (!wasHot && stmt.name && Checker.isSelfAccumulator(stmt.value, stmt.name)
-            && !this.has(stmt.name)) {
-          this.hotDefine(stmt.name, stmt);
-          for (let i = this.stack.length - 1; i >= 0 && !accumulator; i--) {
-            accumulator = this.stack[i].vars.get(stmt.name) ?? null;
-          }
-        }
+        const fresh = stmt.anchor ? this.firstUse(stmt, stmt.value) : null;
+        const usedBefore = fresh?.used;
         this.checkExpr(stmt.value);
+        const type = this.typeOf(stmt.value);
         // Check for reassignment of a constant
         if (stmt.name) {
           // `peekVar`, not `lookup`: writing a constant is not reading it, and
@@ -6837,26 +6692,12 @@ export class Checker {
           // The lookup still refuses a `_name` written from an inner block;
           // what it marks is a write, not a read (ZYJS-052): it marked the
           // name used, so a variable written twice and never read was silent.
-          const rec = this.lookup(stmt.name, stmt.line, true);
+          const rec = this.lookup(stmt.name, stmt, true);
           if (rec && rec !== prior) rec.assigned = false;
         }
-        if (stmt.hot && wasHot) {
-          // See CompoundAssign: `°x° = …` asks for two lifetimes at once.
-          this.error('E_HOT_AMBIG',
-            `ambiguous hot-definition markers on '${stmt.name}': ` +
-            `use either '°${stmt.name}' (anchors above loop) or '${stmt.name}°' (anchors at loop), not both`,
-            stmt, { name: stmt.name });
-          return;
-        }
-        if (!wasHot) this.defineOrKeep(stmt.name, stmt, false);
-        // Remember the type when the value is a literal, which is the only case
-        // decided without inference — enough for `n = 1  ? n { … }`, and the
-        // same limit the Rust analyser works under when it cannot infer.
-        // A second assignment of a different kind clears it rather than
-        // guessing, because after `n = 1` then `n = #1` the type is whichever
-        // ran last and this pass does not know which.
-        if (!wasHot && stmt.name) this.noteLiteralType(stmt.name, stmt.value, stmt.line);
-        if (accumulator) accumulator.used = false;
+        this.defineOrKeep(stmt.name, stmt, false);
+        if (stmt.name) this.holds(stmt.name, type, stmt);
+        if (fresh) { fresh.used = usedBefore; fresh.assigned = false; }
         return;
       }
 
@@ -6864,58 +6705,43 @@ export class Checker {
         // A constant is declared once. This engine printed the second value and
         // said nothing; the rule lives in the analyzer, where `check` sees it,
         // the same place `C = 2` is refused (D5, GLB-019 C).
-        const prior = this.lookup(stmt.name, stmt.line);
+        const prior = this.lookup(stmt.name, stmt);
         if (prior?.isConst) {
           this.error('E_CONST_REDECL', `constant '${stmt.name}' already declared`, stmt, { name: stmt.name },
             'a constant is declared once; use a different name');
           return;
         }
         this.checkExpr(stmt.value);
+        const type = this.typeOf(stmt.value);
         this.define(stmt.name, stmt, true);
+        this.holds(stmt.name, type);
         if (Checker.isIntLiteral(stmt.value)) this.literalIntConsts.add(stmt.name);
         return;
       }
 
-      case 'CompoundAssign': {
-        // postfix hot: name° +=  → stmt.hot = true
-        // prefix hot:  °name +=  → wasHot = true (from ExprStmt sentinel)
-        const isHot = stmt.hot || wasHot;
-        // `°x°` — both markers on the same name is ambiguous, and the two
-        // anchor in DIFFERENT places: `°x` above the loop, `x°` at it. Asking
-        // for both asks for two lifetimes, so there is nothing to choose.
-        //
-        // Both Rust engines refuse it in the lexer; this engine ran the program
-        // and printed an answer, which is the shape that matters — a program
-        // that works in the playground and fails when it is installed.
-        if (stmt.hot && wasHot) {
-          this.error('E_HOT_AMBIG',
-            `ambiguous hot-definition markers on '${stmt.name}': ` +
-            `use either '°${stmt.name}' (anchors above loop) or '${stmt.name}°' (anchors at loop), not both`,
-            stmt, { name: stmt.name });
-          return;
-        }
-        if (!isHot) {
-          const info = this.lookup(stmt.name, stmt.line);
-          if (!info) this.error('E_VAR', `undefined variable '${stmt.name}'`, stmt, { name: stmt.name }, Checker.HELP_UNDEFINED);
-          else if (info.isConst) this.error('E_CONST', `cannot reassign constant '${stmt.name}'`, stmt, { name: stmt.name }, Checker.HELP_CONST);
-        } else {
-          const info = this.lookup(stmt.name, stmt.line);
-          if (!info) this.hotDefine(stmt.name, stmt, stmt.hot === true);
-        }
-        this.checkExpr(stmt.value);
-        return;
-      }
-
+      case 'CompoundAssign':
       case 'Increment': {
-        const isHot = stmt.hot || wasHot;
-        if (!isHot) {
-          const info = this.lookup(stmt.name, stmt.line);
-          if (!info) this.error('E_VAR', `undefined variable '${stmt.name}'`, stmt, { name: stmt.name }, Checker.HELP_UNDEFINED);
-          else if (info.isConst) this.error('E_CONST', `cannot reassign constant '${stmt.name}'`, stmt, { name: stmt.name }, Checker.HELP_CONST);
-        } else {
-          const info = this.lookup(stmt.name, stmt.line);
-          if (!info) this.hotDefine(stmt.name, stmt);
+        const fresh = stmt.anchor ? this.firstUse(stmt, null) : null;
+        const usedBefore = fresh?.used;
+        const info = this.lookup(stmt.name, stmt);
+        if (!info) this.error('E_VAR', `undefined variable '${stmt.name}'`, stmt, { name: stmt.name }, Checker.HELP_UNDEFINED);
+        else if (info.isConst) this.error('E_CONST', `cannot reassign constant '${stmt.name}'`, stmt, { name: stmt.name }, Checker.HELP_CONST);
+        // `n += 1` reads `n` before it writes it, so inside a function the `n`
+        // of the file is out of reach (MEM-2), as in `n = n + 1` (ZYJS-100).
+        else if (this.crossesStrongBoundary(stmt.name)) {
+          this.checkReachOutOfScope(stmt.name, stmt);
+          this.define(stmt.name, stmt, false);
         }
+        if (stmt.type === 'CompoundAssign') this.checkExpr(stmt.value);
+        // The assignment of an operation, and checked as one: its operands, and
+        // what the name holds after it.
+        if (info && !info.isConst) {
+          const value = Checker.compound(stmt);
+          this.warnBinaryOperandType(value);
+          this.refuseIntDivFloat(value);
+          this.holds(stmt.name, this.typeOf(value), stmt);
+        }
+        if (fresh) fresh.used = usedBefore;
         return;
       }
 
@@ -6923,7 +6749,7 @@ export class Checker {
         // obj is a string (the variable name being indexed)
         const obj = stmt.obj ?? stmt.name;
         if (obj) {
-          const info = this.lookup(obj, stmt.line);
+          const info = this.lookup(obj, stmt);
           if (!info) this.error('E_VAR', `undefined variable '${obj}'`, stmt, { name: obj }, Checker.HELP_UNDEFINED);
         }
         this.checkExpr(stmt.index);
@@ -6934,7 +6760,7 @@ export class Checker {
       case 'IndexedAssign': {
         const name = stmt.name ?? stmt.obj;
         if (name) {
-          const info = this.lookup(name, stmt.line);
+          const info = this.lookup(name, stmt);
           if (!info) this.error('E_VAR', `undefined variable '${name}'`, stmt, { name }, Checker.HELP_UNDEFINED);
         }
         for (const idx of (stmt.indices ?? [])) this.checkExpr(idx);
@@ -6951,7 +6777,7 @@ export class Checker {
           // catalogue by code, so reusing E_CONST or E_SCOPE would show the
           // wording of a different failure.
           const name = stmt.name;
-          const info = this.lookup(name, stmt.line);
+          const info = this.lookup(name, stmt);
           if (!info) this.error('E_VAR', `undefined variable '${name}'`, stmt, { name }, Checker.HELP_UNDEFINED);
           else if (info.isConst) this.error('E_DESTROY_CONST', `cannot destroy constant '${name}'`, stmt, { name },
             'a constant lives as long as the program; only a variable can be destroyed');
@@ -6994,7 +6820,7 @@ export class Checker {
             if (Parser.isEditNode(unwrapped) && start > prevLine) {
               this.warn('W_OUTPUT_EDIT',
                 'this line continues the `>>` above: an edit here is printed, not made — end the output with ¶ to make it a statement',
-                start);
+                startOf(item) ?? start);
             }
             prevLine = end;
           });
@@ -7002,26 +6828,16 @@ export class Checker {
         // `>> x°` — the marker initializes, it does not read, so in an output
         // position it says nothing and hides the fact that `x` may not exist.
         // Both Rust engines refuse it; this engine printed `5` and carried on.
-        const outItems = stmt.items ?? [];
-        for (let k = 0; k < outItems.length; k++) {
-          const item = outItems[k];
-          // Both spellings: `>> x°` is a hot Ident, and `>> °x` is the
-          // empty-name sentinel the prefix lexes to. Rust refuses both.
-          if (item?.type === 'Ident' && item.hot === true) {
-            // The NAME, not a literal `x`: the two Rust engines print the name
-            // the reader wrote, so the correction can be copied as it stands.
-            // A prefix `°` leaves the name on the NEXT item, because the
-            // sentinel it lexes to carries none — see `readIdent`.
-            let shown = item.name;
-            if (!shown) {
-              const next = outItems[k + 1];
-              shown = (next?.type === 'Ident' && next.name) ? next.name
-                    : (next?.obj?.type === 'Ident' && next.obj.name) ? next.obj.name
-                    : shown;
-            }
+        for (const item of (stmt.items ?? [])) {
+          // The mark is on the NAME: whatever is done to it afterwards does not
+          // change that. Only the prefix is wrong once something is — `x°[i]`
+          // is a place an edit writes (GLB-035).
+          let base = item;
+          while (base && (base.type === 'NavIndex' || (base.type === 'CollectionOp' && base.op.startsWith('$[')))) base = base.obj;
+          if (base?.type === 'Ident' && (base.preHot || (base === item && base.hot && !item.paren))) {
             this.error('E_HOT_OUTPUT',
-              `\`°\` has no effect in output context — use \`>> ${shown} ¶\``,
-              item.line ?? stmt.line, { name: shown });
+              `\`°\` has no effect in output context — use \`>> ${base.name} ¶\``,
+              base, { name: base.name }, 'the `°` marker is for initialization in assignments, not for reading');
           }
         }
         for (const item of (stmt.items ?? [])) this.checkExpr(item);
@@ -7042,13 +6858,7 @@ export class Checker {
         }
         if (varName) {
           this.define(varName, stmt, false);
-          // What the marker reads, as GLB-098 settled it in Rust: `<<` and `##"`
-          // a String, `###` an Int, `##.` a Float, `##'` a Char — and `#|…|`
-          // cannot tell, since the line decides (ZYJS-049).
-          const READ = { string: 'String', text: 'String', int: 'Int', float: 'Float', decimal: 'Float', char: 'Char', numeric: null };
-          const kind = stmt.cast?.kind ?? 'string';
-          const rec = this.stack[this.stack.length - 1].vars.get(varName);
-          if (rec && kind in READ) rec.infType = READ[kind];
+          this.holds(varName, Checker.typeRead(stmt.cast));
         }
         return;
       }
@@ -7080,8 +6890,10 @@ export class Checker {
         // a variable that only appears as a loop's iterator is not "used" — hence has().
         // A name of the file is not in view inside a function: the iterator is the
         // function's own (MEM-2, ZYJS-081), as for `x = …` (`defineOrKeep`).
-        const preexisting = stmt.var
-          ? this.has(stmt.var) && !this.onlyVisibleAcrossStrong(stmt.var) : false;
+        // A function of the name is no variable: the iterator is the loop's own (GLB-198).
+        // Nor is a `_name` of another block, which this one cannot reach (GLB-204).
+        const preexisting = stmt.var && !stmt.var.startsWith('_')
+          ? this.has(stmt.var) && !this.onlyVisibleAcrossStrong(stmt.var) && !this.visibleRecord(stmt.var)?.isFn : false;
         // The iterator is written on every turn, so a constant refuses to be
         // one (D5). This engine left the constant alone and iterated a copy,
         // which is a third answer to a question that has one.
@@ -7094,29 +6906,32 @@ export class Checker {
         // in both Rust engines. Checked inside, `_xs = [1, 2]  @ x:_xs { … }`
         // was refused as reading `_xs` from an inner scope (ZYJS-047).
         //
-        // The frame is marked as a loop so a POSTFIX `x°` can anchor here —
-        // see `hotDefine`.
+        // The frame is marked as a loop so a mark can anchor here: `hotFrame`.
+        //
+        // What the body marks with `°` is there from its second pass on, so it
+        // is declared before the body is read: `°x` above the loop, `x°` in the
+        // loop's own frame.
+        // The header is read before that: a name that only the body marks —
+        // `@ i:1..x { °x += i }` — is not there when the loop starts.
+        for (const e of [stmt.iterable ?? stmt.iter, stmt.from, stmt.to, stmt.step, stmt.cond]) if (e) this.checkExpr(e);
+        const hot = hotNamesOf(stmt.body);
+        const turned = new Set([stmt.var]);
+        if (stmt.pairs) for (const t of (stmt.body[0]?.targets ?? [])) turned.add(t.name);
+        const above = this.hotFrame('loop');
+        for (const [name, at] of hot.above) if (!turned.has(name) && !name.startsWith('_')) this.predeclareHot(above, name, at);
         if (stmt.kind === 'foreach' || stmt.iterable || stmt.iter) {
-          this.checkExpr(stmt.iterable ?? stmt.iter);
           // Asked before push(), like `preexisting`: the type of what the
           // loop hands its iterator.
-          const elemType = stmt.var ? this.iteratorElemType(stmt.iterable ?? stmt.iter) : null;
+          const elemType = stmt.var ? this.typeOfElement(stmt.iterable ?? stmt.iter) : null;
           this.push(false, false, true);
           if (stmt.var) {
             if (preexisting) this.assignIterator(stmt.var, elemType, stmt);
             else {
               this.define(stmt.var, stmt, false);
-              // A new iterator holds the element too, as Rust defines it; only
-              // a reused name used to learn it, so `@ c:"ab" { c - 1 }` warned
-              // in Rust and not here (ZYJS-049) — as the range loop below does.
-              const rec = this.stack[this.stack.length - 1].vars.get(stmt.var);
-              if (rec && elemType) rec.infType = elemType;
+              this.holds(stmt.var, elemType);
             }
           }
         } else if (stmt.kind === 'range' || stmt.from !== undefined) {
-          this.checkExpr(stmt.from);
-          this.checkExpr(stmt.to);
-          if (stmt.step) this.checkExpr(stmt.step);
           // A range infers its DIRECTION from its endpoints, so `i:2..n` is not
           // an empty range when n is 1 — it counts down, from 2 to 1, which is
           // how "walk the rest of the list" walks off the front of a
@@ -7130,7 +6945,7 @@ export class Checker {
             const n = (e && e.type === 'Group') ? (e.expr ?? e.inner) : e;
             if (Checker.isIntLiteral(n)) return true;
             return n?.type === 'Ident' && this.literalIntConsts.has(n.name)
-              && this.lookup(n.name, stmt.line)?.isConst === true;
+              && this.lookup(n.name, stmt)?.isConst === true;
           };
           const endKey = exprKey(stmt.to);
           const guarded = endKey !== null && this.guardedBounds.includes(endKey);
@@ -7142,30 +6957,30 @@ export class Checker {
               stmt.rangeAt ?? stmt.line ?? null);
           }
           for (const bound of [stmt.from, stmt.to, stmt.step]) {
-            if (bound && this.inferType(bound) === 'Float')
-              this.warn('W_RANGE_FLOAT', 'a range counts in Int, got Float', bound.line ?? stmt.line ?? null, null, INT_DIVISION_HELP);
+            if (bound && this.typeOf(bound) === 'Float')
+              this.warn('W_RANGE_FLOAT', 'a range counts in Int, got Float', startOf(bound), null, INT_DIVISION_HELP);
           }
           this.push(false, false, true);
           if (stmt.var && preexisting) {
             this.assignIterator(stmt.var, 'Int', stmt);
           } else if (stmt.var) {
             this.define(stmt.var, stmt, false);
-            // The iterator of a range is an Int, which a type change from it
-            // needs to know (ZYJS-034, step P4.4).
-            const rec = this.stack[this.stack.length - 1].vars.get(stmt.var);
-            if (rec) rec.infType = 'Int';
+            this.holds(stmt.var, 'Int');
           }
         } else if (stmt.cond) {
-          this.checkExpr(stmt.cond);
-          const got = this.inferType(stmt.cond);
-          if (got === 'Float')
-            this.warn('W_LOOP_FLOAT', `loop expects a count or a condition, got ${got}`, stmt.cond.line ?? stmt.line ?? null, null, INT_DIVISION_HELP);
+          const got = this.typeOf(stmt.cond);
+          if (Checker.known(got) && got !== 'Bool' && got !== 'Int' && got !== 'Number')
+            this.warn('W_LOOP_FLOAT', `loop expects a count or a condition, got ${got}`, startOf(stmt.cond), { type: got },
+              got === 'Float' ? INT_DIVISION_HELP : null);
           this.push(false, false, true);
         } else {
           this.push(false, false, true);
         }
         this.lifetimeWarnForIterator(stmt, preexisting);
         this.loopLabels.push(stmt.label ?? null);
+        for (const [name, at] of hot.here) this.predeclareHot(this.stack[this.stack.length - 1], name, at);
+        // The names of a pattern are iterators too: a `_name` is the loop's own.
+        if (stmt.pairs) for (const name of turned) if (name?.startsWith('_') && name !== '_' && name !== stmt.var) this.define(name, stmt, false);
         this.checkBlock(stmt.body);
         this.loopLabels.pop();
         this.pop();
@@ -7174,13 +6989,13 @@ export class Checker {
 
       case 'CliArgs': {
         // >< name: captures CLI args into a variable
-        if (stmt.variable) this.define(stmt.variable, stmt, false);
+        if (stmt.variable) { this.define(stmt.variable, stmt, false); this.holds(stmt.variable, '[String]'); }
         return;
       }
 
       case 'KeyInput': {
-        if (stmt.varName ?? stmt.variable) this.define(stmt.varName ?? stmt.variable, stmt, false);
-        if (stmt.modifiers) this.define(stmt.modifiers, stmt, false);
+        if (stmt.variable) { this.define(stmt.variable, stmt, false); this.holds(stmt.variable, 'Char'); }
+        if (stmt.modifiers) { this.define(stmt.modifiers, stmt, false); this.holds(stmt.modifiers, 'Int'); }
         return;
       }
 
@@ -7264,8 +7079,8 @@ export class Checker {
         this.checkExpr(stmt.subject ?? stmt.expr);
         // The type of every pattern against the scrutinee's, where this pass can
         // name it (ZYJS-071).
-        const scrutType = this.argType(stmt.subject ?? stmt.expr);
-        if (scrutType) for (const arm of (stmt.arms ?? [])) this.checkPatternType(arm.pattern, scrutType);
+        const scrutType = this.typeOf(stmt.subject ?? stmt.expr);
+        if (Checker.known(scrutType)) for (const arm of (stmt.arms ?? [])) this.checkPatternType(arm.pattern, scrutType);
         for (const arm of (stmt.arms ?? [])) {
           // An identifier in a pattern is a VALUE that gets compared, so it is a
           // use of that variable — at the top of the pattern and, equally,
@@ -7276,7 +7091,7 @@ export class Checker {
           // `##Kind(m) =>` is a birth like `m = …`: a visible `m` is kept and
           // assigned, a new one lives in the arm (MEM-7, no shadowing).
           const bind = arm.pattern?.type === 'errkind' ? arm.pattern.bind : null;
-          if (bind) { this.push(); this.defineOrKeep(bind, arm.pattern.at ?? arm.pattern, false); }
+          if (bind) { this.push(); this.defineOrKeep(bind, arm.pattern.at ?? arm.pattern, false); this.holds(bind, 'String'); }
           // The arm's body is `{type:'block', stmts}` or `{type:'expr', value}`,
           // never the array this looked for, so a block arm was never analysed:
           // `>> nada` inside one failed only at run time, or not at all when the
@@ -7307,7 +7122,7 @@ export class Checker {
         for (const p of (stmt.params ?? [])) {
           const pname = typeof p === 'string' ? p : p.name;
           if (pname) {
-            this.define(pname, stmt, false);
+            this.define(pname, p.line ? p : stmt, false);
             // A signature may fix a parameter an implementation does not use;
             // neither Rust analyser warns, and the author decided none does
             // (2026-09-15), as for a lambda's.
@@ -7321,7 +7136,7 @@ export class Checker {
           const sig = this.paramTypes.get(stmt.name) ?? [];
           (stmt.params ?? []).forEach((p, i) => {
             const info = this.stack[this.stack.length - 1].vars.get(typeof p === 'string' ? p : p.name);
-            if (info) info.paramType = sig[i] ?? null;
+            if (info) info.holds = sig[i] ?? 'Any';
           });
         }
         this.checkBlock(stmt.body);
@@ -7331,8 +7146,18 @@ export class Checker {
         return;
       }
 
+      // The `<~` of a file ends the program (GAP-ZYB-006): its value is the exit
+      // status, a whole number. Asked where the `<~` stands, whatever block or
+      // arm it stands in (GLB-107, GLB-190).
       case 'Return': {
-        if (stmt.value) this.checkExpr(stmt.value);
+        if (!stmt.value) return;
+        this.checkExpr(stmt.value);
+        const t = this.typeOf(stmt.value);
+        if (this.funcDepth === 0 && Checker.known(t) && t !== 'Int' && t !== 'Number') {
+          this.error('E-EXIT-TYPE',
+            `a top-level \`<~\` ends the program, so its value is the exit status and must be a whole number — this one is ${t}`,
+            stmt, { type: t }, Checker.HELP_EXIT);
+        }
         return;
       }
 
@@ -7340,7 +7165,8 @@ export class Checker {
         this.push(); this.checkBlock(stmt.tryBody ?? stmt.try); this.pop();
         for (const catch_ of (stmt.catches ?? [])) {
           this.push();
-          this.define('_err', stmt, false);
+          this.define('_err', catch_, false);
+          this.holds('_err', 'Error');
           this.checkBlock(catch_.body);
           this.pop();
         }
@@ -7372,30 +7198,33 @@ export class Checker {
             // is `assigned but never read` if nothing reads it (ZYJS-052).
             this.markWritten(t.name);
             this.defineOrKeep(t.name, stmt, false);
+            this.holds(t.name, 'Any');
           }
         }
         return;
       }
 
       case 'InPlaceEdit': {
+        const fresh = stmt.anchor ? this.firstUse(stmt, stmt.expr) : null;
+        const usedBefore = fresh?.used;
+        const outside = stmt.name && this.crossesStrongBoundary(stmt.name);
         this.checkExpr(stmt.expr);
+        // Refused once: from here on the name is the function's own.
+        if (outside && this.crossesStrongBoundary(stmt.name)) this.define(stmt.name, stmt, false);
+        if (stmt.name && !this.peekVar(stmt.name)?.isConst) this.holds(stmt.name, this.typeOf(stmt.expr), stmt);
+        if (fresh) fresh.used = usedBefore;
         return;
       }
 
       case 'ExprStmt': {
         const expr = stmt.expr ?? stmt.value;
-        // Prefix hot-def sentinel: ExprStmt with empty hot Ident (°name produces this)
-        if (expr?.type === 'Ident' && expr.hot === true && expr.name === '') {
-          this.pendingHot = true;
-          return;
-        }
         // A statement that is only a NAME does nothing (ERROR-ZYB-001). It is
         // the mechanism that made BUG-ZYB-002 silent: when a parse split in
         // two, the remainder landed in a statement with no effect and vanished.
         if (expr?.type === 'Ident' && expr.name && !expr.hot) {
           this.warn('W_NO_EFFECT',
             `this statement does nothing: '${expr.name}' is read and discarded`,
-            expr.line ?? stmt.line, { name: expr.name });
+            stmt, { name: expr.name }, 'remove it, or use it — `>> name ¶` to print it');
         }
         // Decision 19, the other half of the rule of the result: a consulting
         // `$` builds a value, so a statement that is only one throws it away.
@@ -7405,7 +7234,7 @@ export class Checker {
         // warning the Rust analyzer gives (GLB-016).
         if (expr?.type === 'Match' && (expr.arms ?? []).some(a => a.body?.type === 'expr')) {
           this.warn('W_UNUSED_MATCH', 'match expression returns values but result is unused',
-            expr.line ?? stmt.line, null,
+            stmt, null,
             'assign it — `r = ?? v { … }` — or give each arm a block: `pattern => { … }`');
         }
         // A value computed out of names and literals and thrown away: `x > 1`.
@@ -7416,15 +7245,15 @@ export class Checker {
           const branches = ['==', '<>', '<', '>', '<=', '>=', '&&', '||'].includes(pureOp);
           this.warn('W_NO_EFFECT',
             `this statement does nothing: \`${pureOp}\` computes a value and it is discarded`,
-            expr.line ?? stmt.line, { name: pureOp },
+            startOf(expr), { name: pureOp },
             branches
               ? 'to branch on it, write `? condition { … }` — otherwise remove it, or use the result'
               : 'remove it, or use the result — assign it, print it, or pass it on');
         }
         if (expr?.type === 'CollectionOp' && Parser.CONSULT_OPS.has(expr.op)) {
           this.warn('W_NO_EFFECT',
-            `this statement does nothing: \`${expr.op}\` builds a value and it is discarded`,
-            expr.line ?? stmt.line, { name: expr.op });
+            `this statement does nothing: \`${expr.op.startsWith('$[') ? '$[..]' : expr.op}\` builds a value and it is discarded`,
+            startOf(expr), { name: expr.op }, 'remove it, or use the result — assign it, print it, or pass it on');
         }
         this.checkExpr(expr);
         return;
@@ -7468,6 +7297,28 @@ export class Checker {
     (spec.groups || []).forEach((g) => (g.paths || []).forEach(path));
   }
 
+  // `/!` takes two Ints: a Float the inference reaches is refused here (D-11).
+  // A left side that is no number at all has been warned about instead.
+  refuseIntDivFloat(expr) {
+    if (expr.op !== '/!') return;
+    const l = this.typeOf(expr.left);
+    if (Checker.known(l) && !Checker.numeric(l)) return;
+    const side = l === 'Float' ? expr.left : this.typeOf(expr.right) === 'Float' ? expr.right : null;
+    if (side) this.error('E_INT_DIV_FLOAT', '/! requires Int operands, got Float', startOf(side), null,
+      'use / to divide a Float, or ##! to truncate it first');
+  }
+
+  /** Putting something INTO a `[…]` keeps it homogeneous (decision 15, L46). */
+  refuseMisfit(verb, collection, element) {
+    const want = Checker.elemOf(this.typeOf(collection));
+    if (want === null) return;
+    const got = this.typeOf(element);
+    if (Checker.typesCompatibleStatic(got, want)) return;
+    const into = `[${want}]`;
+    this.error('E_ARRAY_MIX',
+      `cannot ${verb} ${got} to ${into}: type mismatch`, startOf(element), null, `expected element of type ${want}`);
+  }
+
   checkExpr(expr) {
     if (!expr) return;
     switch (expr.type) {
@@ -7475,13 +7326,7 @@ export class Checker {
       case 'Ident': {
         if (!expr.name) return; // empty sentinel
         if (expr.name === '_') return; // wildcard placeholder — never an error
-        // hot Ident (name°): auto-initializes at function/root boundary
-        if (expr.hot) {
-          const info = this.lookup(expr.name, expr.line);
-          if (!info) this.hotDefine(expr.name, expr.line);
-          return;
-        }
-        const info = this.lookup(expr.name, expr.line);
+        const info = this.lookup(expr.name, expr);
         if (!info) this.error('E_VAR', `undefined variable '${expr.name}'`, expr, { name: expr.name }, Checker.HELP_UNDEFINED);
         // A module alias standing alone is not a value (GLB-125): `M.NAME` and
         // `M::f()` reach into a module and never come through here. This engine
@@ -7494,7 +7339,7 @@ export class Checker {
         // writing inside a function makes a local and never reaches out, so it
         // is not a crossing. Putting it there reported every `x = 1` written in
         // a function whose name also existed in the file.
-        else this.checkReachOutOfScope(expr.name, expr.line);
+        else this.checkReachOutOfScope(expr.name, expr);
         return;
       }
 
@@ -7502,13 +7347,7 @@ export class Checker {
         this.checkExpr(expr.left);
         this.checkExpr(expr.right);
         this.warnBinaryOperandType(expr);
-        // `/!` takes two Ints: a Float the inference reaches is refused here (D-11).
-        if (expr.op === '/!') {
-          const side = [expr.left, expr.right].find(e => this.inferType(e) === 'Float');
-          if (side) this.error('E_INT_DIV_FLOAT', '/! requires Int operands, got Float',
-            { line: side.line ?? expr.line ?? null, col: side.col ?? null }, null,
-            'use / to divide a Float, or ##! to truncate it first');
-        }
+        this.refuseIntDivFloat(expr);
         return;
       }
 
@@ -7522,16 +7361,16 @@ export class Checker {
         const operand = expr.operand ?? expr.value ?? expr.obj;
         this.checkExpr(operand);
         // `##!` took a Char until v0.0.11; its code is `#|c|` since D-25.
-        if (expr.op === '##!' && this.inferType(operand) === 'Char') {
+        if (expr.op === '##!' && this.typeOf(operand) === 'Char') {
           this.error('E021', "'##!' does not take a Char since v0.0.12: it truncates a Float",
-            expr.line ?? operand?.line, null,
+            startOf(expr), null,
             'a character becomes its code with #|c|, and a code its character with |n|');
         }
         // A String is refused by all three casts when it runs, every time; the
         // form that reads one as a number is `#|text|` (GAP-ZYE-008).
-        if (this.inferType(operand) === 'String') {
+        if (this.typeOf(operand) === 'String') {
           this.error('E022', `'${expr.op}' requires a numeric value, got String`,
-            expr.line ?? operand?.line, { op: expr.op }, 'to read a text as a number, write #|text|');
+            startOf(expr), { op: expr.op }, 'to read a text as a number, write #|text|');
         }
         return;
       }
@@ -7556,27 +7395,35 @@ export class Checker {
         // hoisted function, a variable holding a callable, or a module alias —
         // otherwise the function does not exist (e.g. `cos(x)` without `math::cos`).
         if (typeof expr.callee === 'string' && expr.callee) {
-          const info = this.lookup(expr.callee, expr.line);
-          if (!info) this.error('E_FUNC', `undefined function: '${expr.callee}'`, expr, { name: expr.callee });
-          else if (this.funcArity.has(expr.callee) && !this.reassigned.has(expr.callee)) {
+          const at = startOf(expr);
+          const info = this.lookup(expr.callee, at);
+          // The arguments first, as they are worked out first. Each is an
+          // expression node — the `<~` mark is kept apart, in `args.outArgs`.
+          // `a.value ?? a` handed a string literal's own parts to `checkExpr`
+          // instead of the literal, so the name read by `f("{t}")` was never
+          // marked: 28 false `unused variable` in GO's 棋戦.zy (ZYJS-054).
+          for (const a of (expr.args ?? [])) this.checkExpr(a);
+          if (!info) this.error('E_FUNC', `undefined function: '${expr.callee}'`, at, { name: expr.callee },
+            'functions must be defined before use, or imported with a module alias (e.g. `math::cos`)');
+          // A variable of the name hides the function where it is visible, and only
+          // there. One assignment to the name anywhere in the file turned the
+          // check off for every call, and a parameter of the name did not turn it
+          // off for its own (ZYJS-101).
+          else if (info.isFn && this.funcArity.has(expr.callee)) {
             this.checkArity(expr.callee, this.funcArity.get(expr.callee),
-                            (expr.args ?? []).length, expr.line,
+                            (expr.args ?? []).length, at,
                             this.funcParamList?.get(expr.callee) ?? null);
-            this.checkArgTypes(expr.callee, expr.args ?? [], expr.line);
-            this.checkOutputArgs(expr.callee, expr.args ?? [], expr.line);
+            this.checkArgTypes(expr.callee, expr.args ?? []);
+            this.checkOutputArgs(expr.callee, expr.args ?? []);
             // A locally declared function always has a known signature: no
             // recorded slots means it declares no output parameter.
             this.checkOutMarks(expr.callee, this.funcOutSlots.get(expr.callee) ?? [],
-                               expr.args ?? [], expr.line);
+                               expr.args ?? [], at);
           }
-        } else if (expr.callee && typeof expr.callee === 'object') {
-          this.checkExpr(expr.callee);
+        } else {
+          if (expr.callee && typeof expr.callee === 'object') this.checkExpr(expr.callee);
+          for (const a of (expr.args ?? [])) this.checkExpr(a);
         }
-        // Each argument is an expression node — the `<~` mark is kept apart, in
-        // `args.outArgs`. `a.value ?? a` handed a string literal's own parts to
-        // `checkExpr` instead of the literal, so the name read by `f("{t}")`
-        // was never marked: 28 false `unused variable` in GO's 棋戦.zy (ZYJS-054).
-        for (const a of (expr.args ?? [])) this.checkExpr(a);
         return;
       }
 
@@ -7591,11 +7438,11 @@ export class Checker {
           const expected = this.qualifiedArity(callee.obj.name, callee.field);
           if (expected !== null) {
             this.checkArity(`${callee.obj.name}::${callee.field}`, expected,
-                            (expr.args ?? []).length, expr.line);
+                            (expr.args ?? []).length, startOf(expr));
             // The signature is known, so the call-site mark can be checked too.
             const slots = this.moduleOutSlots.get(callee.obj.name)?.get(callee.field) ?? [];
             this.checkOutMarks(`${callee.obj.name}::${callee.field}`, slots,
-                               expr.args ?? [], expr.line);
+                               expr.args ?? [], startOf(expr));
           }
         }
         // The callee's own walk, without the `.` read check: a call is judged
@@ -7654,66 +7501,52 @@ export class Checker {
         // `[1, "dos", 3.0]` ran here and was `array element 2 has type String`
         // in both Rust engines — a program written in the playground failed
         // outside it (DM-04).
-        // `staticKind` and not a local literal-only rule: it recurses into
-        // nested array literals and reads a variable's remembered type, which
-        // is what the Rust analyser does. Without the recursion
-        // `[[1], ["x"]]` was accepted here and `array element 2 has type
-        // [String], but expected [Int]` in both Rust engines.
-        // `staticKind` knows literals and arrays; `inferType` is the mirror of
-        // `infer_expr` for everything else it decides — `k[1]`, a call to a
-        // function of this file, `a$#`. `Any` is a type Rust names but cannot
-        // compare, so here it is "cannot tell".
-        const kindOf = (el) => {
-          const k = this.staticKind(el) ?? this.inferType(el);
-          return k === 'Any' ? null : k;
-        };
-        const kinds = items.map(kindOf);
-        if (kinds.length > 1) {
-          // Int and Float mix freely, as they do in every arithmetic position —
-          // at any depth, so `[[1], [2.5]]` is not a mix either. The elements
-          // are compared as Rust compares them, part by part
-          // (`typesCompatibleStatic`): two lambdas of the same arity are the
-          // same function when one of them returns `Any` (ZYJS-049).
-          const first = kinds[0];
-          // Each element against the FIRST, as `type_check.rs` does, and an
-          // element this pass cannot type is compatible with anything. This
-          // used to compare only when every kind was known, so one untyped
-          // element switched the whole check off: `[9, "x", p]` ran here and
-          // was refused by both Rust engines (Depurando_GO.md DG-05, a
-          // remainder of DM-04). One error per element, as there.
-          const bad = first === null ? [] : kinds
-            .map((k, i) => (i > 0 && k !== null && !Checker.typesCompatibleStatic(k, first)) ? i : -1)
-            .filter(i => i > 0);
-          if (bad.length && !expr.declaredMixed) {
-            // The guidance goes on its own `help:` line, not folded into the
-            // headline with an em dash: the Rust engines emit two lines and
-            // `zyq consensus` compares the text.
-            for (const b of bad) {
-              this.error('E_ARRAY_MIX',
-                `array element ${b + 1} has type ${kinds[b]}, but expected ${first} ` +
-                `(same as first element)\n` +
-                `= help: all array elements must have the same type — write \`#[…]\` if the mix is deliberate`,
-                expr);
-            }
-          } else if (!bad.length && expr.declaredMixed && kinds.every(k => k !== null)) {
-            // Decision 18: the escape hatch used where it is not needed.
-            this.warn('W_MIX_UNNEEDED',
-              `this \`#[…]\` has no mixed types: every element is ${first}\n` +
-              `= help: use \`[…]\` — \`#[…]\` is for declaring a mix that is deliberate`,
-              expr);
+        // Each element against the FIRST, as `type_check.rs` does, and one
+        // nothing is known of fits anything (DG-05). One error per element.
+        if (items.length === 0) return;
+        const types = items.map(it => this.typeOf(it));
+        const first = types[0];
+        const bad = types.map((_, i) => i).slice(1).filter(i => !Checker.typesCompatibleStatic(types[i], first));
+        if (!expr.declaredMixed) {
+          for (const i of bad) {
+            this.error('E_ARRAY_MIX',
+              `array element ${i + 1} has type ${types[i]}, but expected ${first} ` +
+              '(same as first element)',
+              startOf(items[i]), null, 'all array elements must have the same type — write `#[…]` if the mix is deliberate');
           }
+        } else if (!bad.length && types.every(Checker.determined)) {
+          // Decision 18: the escape hatch used where it is not needed.
+          this.warn('W_MIX_UNNEEDED',
+            `this \`#[…]\` has no mixed types: every element is ${first}`,
+            ownStartOf(expr), null, 'use `[…]` — `#[…]` is for declaring a mix that is deliberate');
         }
         return;
       }
 
       case 'Tuple': {
-        for (const f of (expr.items ?? expr.fields ?? [])) this.checkExpr(f.value ?? f);
+        for (const f of (expr.items ?? expr.fields ?? [])) this.checkExpr(f.type ? f : f.value);
         return;
       }
 
       case 'NavIndex': {
         this.checkExpr(expr.obj);
         this.checkNavSpec(expr.spec);
+        if (expr.spec?.kind !== 'simple') return;
+        // `d["k"]` is how a dictionary is addressed, so a String is wrong only
+        // on a receiver known to be something else; a Bool is left to the run,
+        // where `!?` can catch it.
+        const on = this.typeOf(expr.obj), by = this.typeOf(expr.spec.index);
+        const key = by === 'String' && on !== 'String' && Checker.elemOf(on) === null;
+        if (Checker.known(by) && !key && !['Int', 'Bool', 'Number'].includes(by)) {
+          this.error('E_INDEX_TYPE', `array index must be Int, got ${by}`, startOf(expr.spec.index), { type: by },
+            by === 'Float' ? INT_DIVISION_HELP : null);
+        }
+        const at = Checker.literalInt(expr.spec.index);
+        const T = at > 0 ? Checker.parseTypeName(on) : null;
+        if (T?.k === 'tuple' && at > T.items.length) {
+          this.error('E_TUPLE_INDEX', `tuple index ${at} is out of bounds (tuple has ${T.items.length} elements)`,
+            startOf(expr.spec.index), { index: at, size: T.items.length });
+        }
         return;
       }
 
@@ -7729,7 +7562,7 @@ export class Checker {
       case 'CollectionOp': {
         this.checkExpr(expr.obj);
         if (expr.arg)  this.checkExpr(expr.arg);
-        this.checkHofArity(expr);
+        this.checkHof(expr);
         if (expr.arg2) this.checkExpr(expr.arg2);
         // ZYJS-018: the parser puts operands in more places than `arg`, and a
         // field not visited here is a use nobody counts — `a$[n..2]` and
@@ -7753,31 +7586,7 @@ export class Checker {
         // side by side when somebody moves a program between them.
         const VERBS = { '$+': 'append', '$++': 'append', '$+[i]': 'insert', '$~': 'write' };
         const verb = VERBS[expr.op];
-        if (verb) {
-          const want = expr.obj?.type === 'Ident'
-            ? this.peekVar(expr.obj.name)?.elemKind ?? null
-            : (expr.obj?.type === 'Array' && !expr.obj.declaredMixed
-                ? this.arrayElemKind(expr.obj)
-                : null);
-          // `$++` takes several; the others take one.
-          const given = expr.op === '$++' ? (expr.items ?? []) : [expr.arg];
-          const norm = (k) => k.replace(/Float/g, 'Int');
-          for (const g of given) {
-            const got = this.staticKind(g);
-            if (want && got && norm(want) !== norm(got)) {
-              // Where, and the help on its own line, as the literal's check
-              // above does: this one said neither, because a CollectionOp
-              // carries no line and the guidance was folded in with a dash
-              // (ZYJS-069). The element is where Rust points; failing that,
-              // the receiver.
-              const at = [g, expr, expr.obj].find(n => n && (n.line ?? n.zyLine) != null) ?? null;
-              this.error('E_ARRAY_MIX',
-                `cannot ${verb} ${got} to [${want}]: type mismatch\n` +
-                `= help: expected element of type ${want}`,
-                at);
-            }
-          }
-        }
+        if (verb) for (const g of (expr.op === '$++' ? expr.items ?? [] : [expr.arg])) this.refuseMisfit(verb, expr.obj, g);
         return;
       }
 
@@ -7805,24 +7614,31 @@ export class Checker {
         this.checkExpr(expr.obj);
         if (expr.index !== undefined) this.checkExpr(expr.index);
         this.checkExpr(expr.value);
-        const want = expr.obj?.type === 'Ident'
-          ? this.peekVar(expr.obj.name)?.elemKind ?? null
-          : null;
-        const got = this.staticKind(expr.value);
-        const norm = (k) => k.replace(/Float/g, 'Int');
-        if (want && got && norm(want) !== norm(got)) {
-          const at = [expr.value, expr, expr.obj].find(n => n && (n.line ?? n.zyLine) != null) ?? null;
-          this.error('E_ARRAY_MIX',
-            `cannot write ${got} to [${want}]: type mismatch\n` +
-            `= help: expected element of type ${want}`,
-            at);
-        }
+        if (expr.key === undefined) this.refuseMisfit('write', expr.obj, expr.value);
         return;
       }
 
       case 'Pipe': {
         this.checkExpr(expr.value);
-        this.checkExpr(expr.rhs ?? expr.fn);
+        const called = this.typeOfPiped(expr.rhs);
+        const whole = !['Call', 'CallExpr'].includes(expr.rhs?.type) || expr.rhs.paren;
+        if (whole) this.checkExpr(expr.rhs);
+        else {
+          const { callee, args } = expr.rhs;
+          this.checkExpr(typeof callee === 'string' ? { type: 'Ident', name: callee, ...startOf(expr.rhs) } : callee);
+          for (const a of args) if (!(a.type === 'Ident' && a.name === '_')) this.checkExpr(a);
+        }
+        if (Checker.parseTypeName(called)?.k === 'fn') {
+          const holes = whole ? 1 : expr.rhs.args.filter(a => a?.type === 'Ident' && a.name === '_').length;
+          if (holes === 0) {
+            this.warn('W_PIPE_NO_HOLE', "pipe expression has no placeholder '_'", ownStartOf(expr), null,
+              "use '_' to indicate where the piped value should go");
+          } else if (holes > 1) {
+            this.warn('W_PIPE_HOLES', `pipe expression has ${holes} placeholders, only first will be used`, ownStartOf(expr), { n: holes });
+          }
+        } else if (Checker.known(called)) {
+          this.error('E_PIPE_TYPE', `pipe callable must be a function, got ${called}`, startOf(expr.rhs), { type: called });
+        }
         return;
       }
 
@@ -7830,17 +7646,6 @@ export class Checker {
       case 'JuxtaConcat':
       case 'CommaJoin': {
         const items = expr.items ?? [];
-        // Prefix hot-def in expression context: °name op expr
-        // Parsed as ImplicitConcat[{Ident name:'' hot:true}, <expr starting with name>]
-        if (items.length >= 2 &&
-            items[0]?.type === 'Ident' && items[0]?.hot === true && !items[0]?.name) {
-          // Only when the name is not in view yet, as the interpreter does
-          // (`if (!exists) env.hotDef(…)`). A name that exists — `v = °m` on
-          // the loop's own `m` — is a read; defining it again put an unread
-          // `m` at the boundary and warned `unused variable` (ZYJS-044).
-          const hotName = this._leftmostIdent(items[1]);
-          if (hotName && !this.has(hotName)) this.hotDefine(hotName, items[1]?.line ?? expr.line);
-        }
         for (const item of items) this.checkExpr(item);
         return;
       }
@@ -7878,9 +7683,9 @@ export class Checker {
                 // something is read like an identifier, MEM-2 included — the
                 // author's decision on GLB-018 A, as `check_interpolated_name`
                 // in the Rust analyser. It used to print `{name}` as text.
-                const info = this.lookup(name, expr.line);
-                if (!info) this.error('E_VAR_INTERP', `undefined variable '${name}' in string interpolation`, expr, { name }, Checker.HELP_UNDEFINED_INTERP);
-                else this.checkReachOutOfScope(name, expr.line);
+                const info = this.lookup(name, startOf(expr));
+                if (!info) this.error('E_VAR_INTERP', `undefined variable '${name}' in string interpolation`, startOf(expr), { name }, Checker.HELP_UNDEFINED_INTERP);
+                else this.checkReachOutOfScope(name, startOf(expr));
               }
             }
           }
@@ -7892,8 +7697,8 @@ export class Checker {
       // is known and is not a String, as the Rust analyser refuses it.
       case 'ErrorConstruct': {
         this.checkExpr(expr.value);
-        const t = this.inferType(expr.value);
-        if (t && t !== 'String') {
+        const t = this.typeOf(expr.value);
+        if (Checker.known(t) && t !== 'String') {
           const kind = expr.kind.slice(2);
           this.error('E_TYPE', `an error's message is a String, got ${t}`,
             { line: expr.valueLine ?? expr.line, col: expr.valueCol ?? null }, { type: t, kind },
@@ -8072,20 +7877,67 @@ const plainValue = n => plainOperand(n)
 /** The characters of a text and the keys of a dictionary, one at a time. */
 function* eachChar(text) { for (const c of text) yield mkChar(c); }
 function* eachKey(dict, pairs) {
-  const { keys, v } = dict;
-  for (let i = 0; i < keys.length; i++)
-    yield pairs ? { type: 'tuple', v: [mkStr(keys[i]), Interpreter.handedOut(v[i])], keys: null } : mkStr(keys[i]);
+  const { keys, v } = dict.holes ?? dict;
+  for (let i = dict.holes?.first ?? 0; i < keys.length; i++)
+    if (keys[i] !== null) yield pairs ? { type: 'tuple', v: [mkStr(keys[i]), Interpreter.handedOut(v[i])], keys: null } : mkStr(keys[i]);
 }
 
 /** An array of elements read out of another one, which are now in both. */
 const partOf = v => { v.forEach(Interpreter.handedOut); return mkArr(v); };
+
+/**
+ * The names a loop's body gives birth to with `°`, by where they live — with the
+ * first assignment that marks each. `HotNames` in zymbol-ast/src/variables.rs:
+ * `here`, in the loop's own scope (its `x°`, and the `°x` of a loop written
+ * directly in it), and `above` it (its `°x`). A lambda and a function are frames
+ * of their own and are not looked into.
+ */
+function hotNamesOf(body) {
+  const here = new Map(), above = new Map();
+  const add = (into, name, at) => { if (!into.has(name)) into.set(name, at); };
+  const read = stmts => {
+    for (const s of stmts ?? []) {
+      if (s?.anchor) add(s.anchor === 'loop' ? here : above, s.name, s);
+      switch (s?.type) {
+        case 'Loop': for (const [name, at] of hotNamesOf(s.body).above) add(here, name, at); break;
+        case 'If':
+          read(s.then);
+          for (const b of s.elseifs ?? []) read(b.body);
+          read(s.else);
+          break;
+        case 'TryCatch':
+          read(s.tryBody);
+          for (const c of s.catches ?? []) read(c.body);
+          read(s.finallyBody);
+          break;
+        case 'ExprStmt':
+          if (s.expr?.type === 'Match')
+            for (const a of s.expr.arms ?? []) read(a.body?.type === 'block' ? a.body.stmts : a.body?.effect);
+          break;
+        case 'TuiBlock': read(s.body); break;
+      }
+    }
+  };
+  read(body);
+  return { here, above };
+}
+
+/** Every name some assignment in `node` marks with `°`, at any depth. */
+function markedNames(node, acc = new Set()) {
+  if (Array.isArray(node)) for (const n of node) markedNames(n, acc);
+  else if (node && typeof node === 'object') {
+    if (node.anchor && node.name) acc.add(node.name);
+    for (const k of Object.keys(node)) if (typeof node[k] === 'object') markedNames(node[k], acc);
+  }
+  return acc;
+}
 
 // Whether `edit` starts from the variable `name`: directly, or through the
 // appends before it — `a$+ x$+ y` is an append onto an append.
 function ownRoot(edit, name) {
   let obj = edit?.obj;
   if (edit?.op === '$+') while (obj?.type === 'CollectionOp' && obj.op === '$+') obj = obj.obj;
-  return obj?.type === 'Ident' && obj.name === name && !obj.hot;
+  return obj?.type === 'Ident' && obj.name === name;
 }
 
 const mkArr   = v => ({ type: 'arr',   v });
@@ -8144,7 +7996,7 @@ const INT_DIVISION_HELP = '/ gives a Float; /! divides two Ints and gives an Int
 
 function loopCond(val) {
   if (val.type === 'bool') return val.v;
-  const got = LOOP_TYPE_WORDS[val.type] ?? val.type;
+  const got = val.name === '<lambda>' ? 'lambda' : LOOP_TYPE_WORDS[val.type] ?? val.type;
   throw new ZyRuntimeError(`loop expects a count or a condition, got ${got}`, '##Type');
 }
 
@@ -8308,21 +8160,25 @@ function deepUpdateValue(col, indices, newVal, inPlace = false, own = false) {
   // A dictionary step addresses a KEY. Adds the key when it is not there, just
   // as the single-level `d["k"]$~ v` does; refuses a position, because a
   // positional write corrupts data rather than returning the wrong value.
+  const holds = col.type === 'arr' || col.type === 'tuple' || col.type === 'str';
+  if (holds && typeof i === 'object')
+    throw new ZyRuntimeError(
+      `a navigation step is a position (Int) or a dictionary key (String), got ${typeLabel(i)}`, '##Type');
   if (isDict(col)) {
     if (typeof i !== 'string')
       throw new ZyRuntimeError(Interpreter.notPositionalMsg('d[n>…]$~ value', col.keys), '##Type');
-    const ki = keyIndex(col, i);
+    const had = dictGet(col, i);
     // Added only as the LAST step. A path that goes on past an absent key fails
     // as reading it does (COLLECTIONS.md, "An absent key is `##Key`"); it walked
     // on into a Unit and said "cannot index into Unit" (GLB-141).
-    if (ki < 0 && indices.length > 1)
+    if (had === undefined && indices.length > 1)
       throw new ZyRuntimeError(Interpreter.missingKeyMsg(i, col.keys), '##Key');
-    const sub = ki < 0 ? mkUnit() : col.v[ki];
-    const updatedSub = down(sub);
+    const updatedSub = down(had ?? mkUnit());
     if (inPlace) {
-      if (ki < 0) dictPut(col, i, updatedSub); else col.v[ki] = updatedSub;
+      dictPut(col, i, updatedSub);
       return held(col, updatedSub);
     }
+    const ki = keyIndex(col, i);
     if (ki < 0) return { type:'tuple', v:[...col.v, updatedSub], keys:[...col.keys, i] };
     const r = [...col.v]; r[ki] = updatedSub;
     // Keys of its own, or a later add in place would reach the original's.
@@ -8337,6 +8193,10 @@ function deepUpdateValue(col, indices, newVal, inPlace = false, own = false) {
   if (col.type !== 'arr' && col.type !== 'tuple' && col.type !== 'str')
     throw new ZyRuntimeError(
       `cannot index into ${typeLabel(col)} — expected array, tuple, or string`, '##Type');
+  // A key leads nowhere in what is held by position: `offsetOf` read "" as 0.
+  if (typeof i === 'string')
+    throw new ZyRuntimeError(
+      `a navigation step is a position (Int) or a dictionary key (String), got ${typeLabel({ type: 'str', v: i })}`, '##Type');
   // A string is an array of characters here too: walked by position, written
   // by position, and a LEAF — there is nothing inside a character to go into.
   if (col.type === 'str') {
@@ -9608,6 +9468,8 @@ function collectIdentNames(node, out) {
   // destroys ITS copy (MEM-6: it writes only what it declares), so the copy has
   // to be taken — without it `\ x` walked up and ended the file's `x`.
   if (node.type === 'LifetimeEnd' && typeof node.name === 'string') out.add(node.name);
+  // `b += x` reads `b`, and names it as a bare string (ZYJS-102).
+  if ((node.type === 'CompoundAssign' || node.type === 'Increment') && typeof node.name === 'string') out.add(node.name);
   // A name read inside a string — the `{log}` of `"{log}{s}"` — is a string
   // PART, not an Ident node, and the walk passed over it. A lambda then did not
   // capture it, `{log}` could not resolve at the call, and the evaluation of the
@@ -9961,7 +9823,7 @@ export class Interpreter {
     // appears when the block runs.
     for (const stmt of program.body) {
       if (stmt.type === 'FuncDecl')
-        env.def(stmt.name, { type: 'func', name: stmt.name, params: stmt.params, body: stmt.body, fnId: nextFnId(), moduleAliases: this.moduleAliases, homeEnv: this.globalEnv, srcFile: this.srcFile });
+        env.declare(stmt.name, { type: 'func', name: stmt.name, params: stmt.params, body: stmt.body, fnId: nextFnId(), moduleAliases: this.moduleAliases, homeEnv: this.globalEnv, srcFile: this.srcFile });
     }
     // GAP-ZYB-006: a `<~` that reaches the top level ends the program, and its
     // value is the exit status. This engine already stopped here — the value
@@ -9992,19 +9854,6 @@ export class Interpreter {
   async execBlock(stmts, env) {
     for (let i = 0; i < stmts.length; i++) {
       const stmt = stmts[i];
-      // Prefix hot-def sentinel: ExprStmt{Ident{hot:true, name:''}} followed by the actual op.
-      // Pre-initialize the target variable in the enclosing function/root scope.
-      if (stmt.type === 'ExprStmt' &&
-          stmt.expr?.type === 'Ident' && stmt.expr.hot && stmt.expr.name === '') {
-        const next = stmts[i + 1];
-        const targetName = this._hotTargetName(next);
-        if (targetName) {
-          let exists = false;
-          try { env.get(targetName); exists = true; } catch (_) {}
-          if (!exists) env.hotDef(targetName, this._hotNeutralForStmt(next));
-        }
-        continue;
-      }
       const sig = await this.exec(stmt, env);
       if (sig instanceof ZyReturn || sig instanceof ZyBreak || sig instanceof ZyContinue)
         return sig;
@@ -10121,17 +9970,15 @@ export class Interpreter {
       case 'VarAssign': {
         // `t = t$+ x`, written in full, is the same edit as the statement
         // `t$+ x`, and may write where the array is too (ZYJS-014).
+        if (stmt.anchor) this.firstUse(stmt, stmt.value, env);
         const v0 = stmt.value;
-        if (!stmt.hot && (v0?.type === 'CollectionOp' || v0?.type === 'FuncUpdate' || v0?.type === 'DeepUpdate')
+        if ((v0?.type === 'CollectionOp' || v0?.type === 'FuncUpdate' || v0?.type === 'DeepUpdate')
             && ownRoot(v0, stmt.name)) {
           this._ownEdit = v0;
         }
         const val = await this.eval(stmt.value, env);
         this._ownEdit = null;
-        if (!env.set(stmt.name, val)) {
-          if (stmt.hot) env.hotDef(stmt.name, val);
-          else env.def(stmt.name, val);
-        }
+        if (!env.set(stmt.name, val)) env.def(stmt.name, val);
         return;
       }
 
@@ -10142,33 +9989,23 @@ export class Interpreter {
       }
 
       case 'CompoundAssign': {
-        let cur;
-        try { cur = env.get(stmt.name); }
-        catch (e) {
-          if (!stmt.hot) throw e;
-          cur = (stmt.op === '*' || stmt.op === '/' || stmt.op === '/!') ? mkInt(1) : mkInt(0);
-          env.hotDef(stmt.name, cur);
-        }
+        if (stmt.anchor) this.firstUse(stmt, null, env);
+        const cur = env.get(stmt.name);
         const rhs = await this.eval(stmt.value, env);
         env.set(stmt.name, this.applyOp(stmt.op, cur, rhs));
         return;
       }
 
       case 'Increment': {
-        let cur;
-        try { cur = env.get(stmt.name); }
-        catch (e) {
-          if (!stmt.hot) throw e;
-          cur = mkInt(0);
-          env.hotDef(stmt.name, cur);
-        }
+        if (stmt.anchor) this.firstUse(stmt, null, env);
+        const cur = env.get(stmt.name);
         const one = cur.type === 'float' ? mkFloat(1) : mkInt(1);
         env.set(stmt.name, this.applyOp(stmt.op === '++' ? '+' : '-', cur, one));
         return;
       }
 
       case 'FuncDecl': {
-        env.def(stmt.name, { type: 'func', name: stmt.name, params: stmt.params, body: stmt.body, fnId: nextFnId(), moduleAliases: this.moduleAliases, homeEnv: this.globalEnv, srcFile: this.srcFile });
+        env.declare(stmt.name, { type: 'func', name: stmt.name, params: stmt.params, body: stmt.body, fnId: nextFnId(), moduleAliases: this.moduleAliases, homeEnv: this.globalEnv, srcFile: this.srcFile });
         return;
       }
 
@@ -10231,7 +10068,7 @@ export class Interpreter {
         if (stmt.caret) return await this.execCaret(stmt, env);
         const { slots, items } = stmt;
         let row = null, col = null, bks = 0, fg = null, bg = null;
-        const lone = slots.length === 1 && slots[0]?.type === 'Ident' ? await this.eval(slots[0], env) : null;
+        const lone = slots.length === 1 && slots[0] ? await this.eval(slots[0], env) : null;
         if (lone?.type === 'tuple') {
           const tv = lone;
           const get = i => tv.v?.[i]?.v ?? null;
@@ -10253,6 +10090,8 @@ export class Interpreter {
           if (vals[3] != null) fg = Number(vals[3].v);
           if (vals[4] != null) bg = Number(vals[4].v);
         }
+        // The cursor moves to a row and a column; one alone moves nothing.
+        if (row === null || col === null) row = col = null;
         const parts = [];
         for (const i of items) parts.push(await this.eval(i, env));
         const text = parts.map(v => this.displayOutput(v)).join('');
@@ -10337,6 +10176,7 @@ export class Interpreter {
         // A positional tuple does not change, whatever the operator.
         // Immutability is a property of the value, not of the operator, so this
         // is one check rather than an exception inside each of `$+`, `$-`, `$^`…
+        if (stmt.anchor) this.firstUse(stmt, stmt.expr, env);
         let recv = null;
         try { recv = env.peek(stmt.name); } catch { /* undefined: let eval report it */ }
         if (recv?.type === 'tuple' && !isDict(recv))
@@ -10347,15 +10187,12 @@ export class Interpreter {
         // `name <edit> …` on a plain name: the edit may write into the array
         // where it is, when this variable is its only holder (ZYJS-014). The
         // evaluator is told which node that is, and consumes the note at once.
-        if (!stmt.hot && ownRoot(stmt.expr, stmt.name)) {
+        if (ownRoot(stmt.expr, stmt.name)) {
           this._ownEdit = stmt.expr;
         }
         const edited = await this.eval(stmt.expr, env);
         this._ownEdit = null;
-        if (!env.set(stmt.name, edited)) {
-          if (stmt.hot) env.hotDef(stmt.name, edited);
-          else env.def(stmt.name, edited);
-        }
+        if (!env.set(stmt.name, edited)) env.def(stmt.name, edited);
         return;
       }
 
@@ -10474,7 +10311,7 @@ export class Interpreter {
       if (!(err instanceof ZyErrorPropagate)) first = err;
       if (!stmt.finallyBody) throw err;
       try {
-        await this.execBlock(stmt.finallyBody, new Env(env));
+        await this.execCleanup(stmt, env);
       } catch (second) {
         throw first ?? second;
       }
@@ -10483,11 +10320,22 @@ export class Interpreter {
     if (stmt.finallyBody) {
       // With nothing leaving, an `@!` or an `@>` written in the `:>` counts; with
       // a return or a jump on its way, that one goes on (D-10, GLB-164).
-      const own = await this.execBlock(stmt.finallyBody, new Env(env));
+      const own = await this.execCleanup(stmt, env);
       const leaving = result instanceof ZyReturn || result instanceof ZyBreak || result instanceof ZyContinue;
       if (!leaving && (own instanceof ZyBreak || own instanceof ZyContinue)) return own;
     }
     return result;
+  }
+
+  // The `:>`. A `<~` in it ends it and decides nothing (BUG-ZYB-011), and a
+  // `$!!` is one.
+  async execCleanup(stmt, env) {
+    try {
+      return await this.execBlock(stmt.finallyBody, new Env(env));
+    } catch (e) {
+      if (e instanceof ZyErrorPropagate) return undefined;
+      throw e;
+    }
   }
 
   // The body of a `!?` and the `:!` that takes its error, if one does.
@@ -10522,9 +10370,9 @@ export class Interpreter {
         // `set` keeps a `_` name from reaching a parent.
         const errVal = { type: 'error', errType, v: errMsg };
         catchEnv.def('_err', errVal);
-        let holder = env;
-        while (holder && !holder.vars.has('_err')) holder = holder.funcBoundary ? null : holder.parent;
-        if (holder) holder.vars.set('_err', errVal);
+        // Every one on the way: a clause inside a clause inside a clause has two.
+        for (let holder = env; holder; holder = holder.funcBoundary ? null : holder.parent)
+          if (holder.vars.has('_err')) holder.vars.set('_err', errVal);
         result = await this.execBlock(matched.body, catchEnv);
       } else {
         throw err;
@@ -10550,13 +10398,18 @@ export class Interpreter {
   // pre-change binary, both answer `error: undefined variable 'i'` from
   // zymbol-semantic. The entry contradicted the *Descartadas* table of the same
   // document, which said the opposite and was right.
-  publishIter(env, name, lastEnv) {
+  publishIter(env, loop, lastEnv) {
     if (!lastEnv) return;
-    try { env.set(name, lastEnv.get(name)); } catch { /* iterator was destroyed */ }
+    // Of a pattern, a plain name has been written where it lives; a `_name` has not.
+    const names = loop.pairs ? loop.body[0].targets.map(t => t.name).filter(n => n?.startsWith('_') && n !== '_') : [loop.var];
+    for (const name of names) {
+      try { env.leave(name, lastEnv.get(name)); } catch { /* iterator was destroyed */ }
+    }
   }
 
   async execLoop(loop, env) {
     const outer = new Env(env);
+    outer.isLoop = true;
     const brk = sig => sig instanceof ZyBreak    && (sig.label === null || sig.label === loop.label);
     const cnt = sig => sig instanceof ZyContinue && (sig.label === null || sig.label === loop.label);
 
@@ -10625,11 +10478,11 @@ export class Interpreter {
       const toV   = await this.eval(loop.to,   env);
       const stepV = loop.step ? await this.eval(loop.step, env) : null;
       if (stepV) {
-        if (stepV.type !== 'int') throw new ZyRuntimeError(`step must be an integer, got ${typeIdent(stepV)}`, '##Type', loop.line);
+        if (stepV.type !== 'int') throw new ZyRuntimeError(`step must be an integer, got ${typeLabel(stepV)}`, '##Type', loop.line);
         if (stepV.v <= 0) throw new ZyError(`step must be positive, got ${stepV.v}`, loop.line);
       }
       if (fromV.type !== 'int' || toV.type !== 'int') {
-        throw new ZyRuntimeError(`range bounds must be integers, got ${typeIdent(fromV)} and ${typeIdent(toV)}`, '##Type', loop.line);
+        throw new ZyRuntimeError(`range bounds must be integers, got ${typeLabel(fromV)} and ${typeLabel(toV)}`, '##Type');
       }
       const from = fromV.v, to = toV.v;
       const magnitude = stepV ? stepV.v : 1;
@@ -10656,11 +10509,11 @@ export class Interpreter {
         const sig = await this.execBlock(loop.body, iter);
         if (brk(sig)) break;
         if (cnt(sig)) continue;
-        if (sig instanceof ZyReturn) { this.publishIter(env, loop.var, lastEnv); return sig; }
-        if (sig instanceof ZyBreak || sig instanceof ZyContinue) { this.publishIter(env, loop.var, lastEnv); return sig; }
+        if (sig instanceof ZyReturn) { this.publishIter(env, loop, lastEnv); return sig; }
+        if (sig instanceof ZyBreak || sig instanceof ZyContinue) { this.publishIter(env, loop, lastEnv); return sig; }
         await this.maybeYield();
       }
-      this.publishIter(env, loop.var, lastEnv);
+      this.publishIter(env, loop, lastEnv);
       return;
     }
 
@@ -10680,7 +10533,7 @@ export class Interpreter {
       // which asks for both halves. With `d[k]` available the key is enough to
       // reach the value, so no destructuring pattern has to enter `@`.
       else if (isDict(it)) items = eachKey(it, loop.pairs);
-      else throw new ZyRuntimeError(`can only iterate over ranges, arrays, strings, tuples and dictionaries, got ${typeIdent(it)}`, '##Type', loop.line);
+      else throw new ZyRuntimeError(`can only iterate over ranges, arrays, strings, tuples and dictionaries, got ${typeLabel(it)}`, '##Type', loop.line);
       try {
         return await this.walkItems(loop, items, env, outer, brk, cnt);
       } finally {
@@ -10704,11 +10557,11 @@ export class Interpreter {
       const sig = await this.execBlock(loop.body, iter);
       if (brk(sig)) break;
       if (cnt(sig)) continue;
-      if (sig instanceof ZyReturn) { this.publishIter(env, loop.var, lastEnv); return sig; }
-      if (sig instanceof ZyBreak || sig instanceof ZyContinue) { this.publishIter(env, loop.var, lastEnv); return sig; }
+      if (sig instanceof ZyReturn) { this.publishIter(env, loop, lastEnv); return sig; }
+      if (sig instanceof ZyBreak || sig instanceof ZyContinue) { this.publishIter(env, loop, lastEnv); return sig; }
       await this.maybeYield();
     }
-    this.publishIter(env, loop.var, lastEnv);
+    this.publishIter(env, loop, lastEnv);
   }
 
   /** Evaluate `nodes` left to right, one at a time.
@@ -10742,26 +10595,11 @@ export class Interpreter {
         }
         break;
 
-      case 'Ident': {
-        if (expr.hot) {
-          try { return env.get(expr.name); }
-          catch (_) { const n = mkInt(0); env.hotDef(expr.name, n); return n; }
-        }
-        const v = env.get(expr.name);
-        // A named function read AS A VALUE captures what its body reads from
-        // the scope it is being taken in, exactly as a lambda does and exactly
-        // as `func_def_to_value` does in the tree-walker. A direct call does
-        // not come through here — `case 'Call'` reads `env.get(expr.callee)` —
-        // so calling stays isolated, which is the asymmetry the two Rust
-        // engines have and this one did not.
-        //
-        // The copy keeps `fnId`, so `f = adder` is still the same function as
-        // `adder` when compared.
-        if (v?.type === 'func' && !v.native && !v.captures) {
-          return { ...v, captures: captureFor(v.params ?? [], v.body, env) };
-        }
-        return v;
-      }
+      // A named function read as a value captures nothing (MEM-2): it is called
+      // as by its name, over the file it was written in. It took a copy of the
+      // names of its body from HERE (GLB-200), its module's state among them
+      // (GLB-201).
+      case 'Ident': return env.get(expr.name);
 
       case 'TerminalSize': {
         if (!this.tui) return { type: 'tuple', v: [mkInt(24), mkInt(80)], keys: null };
@@ -10775,14 +10613,14 @@ export class Interpreter {
       case 'Execute':
         // An `##IO`, declared, as the Rust engines raise a subscript they cannot
         // run (GLB-099): the path's words chose the family before.
-        throw new ZyRuntimeError(`cannot run '${expr.path}': a subscript runs another file as a process, and the browser has none`, '##IO', expr.line);
+        throw new ZyRuntimeError(`cannot run '${expr.path}': a subscript runs another file as a process, and the browser has none`, '##IO');
 
       case 'ErrorConstruct': {
         // A soft error value, never a raise: `$!` is #1, `$!!` propagates it,
         // no `:!` sees it — the same shape std/io's errors have here.
         const m = await this.eval(expr.value, env);
         if (m.type !== 'str') {
-          throw new ZyRuntimeError(`an error's message is a String, got ${typeLabel(m)}`, '##Type', expr.line);
+          throw new ZyRuntimeError(`an error's message is a String, got ${typeLabel(m)}`, '##Type');
         }
         return { type: 'error', errType: expr.kind, v: m.v };
       }
@@ -10881,36 +10719,6 @@ export class Interpreter {
 
       case 'ImplicitConcat': {
         const items = expr.items ?? [];
-        // Prefix hot-def sentinel in RHS: [Ident{hot:true, name:''}, <inner_expr>]
-        if (items.length >= 2 &&
-            items[0]?.type === 'Ident' && items[0]?.hot && items[0]?.name === '') {
-          // Everything after the sentinel is still a juxtaposition, and it used
-          // to return `items[1]` alone — so `s = °s "x"` evaluated to `s` and
-          // dropped the `"x"`, and the accumulator never grew. `ZyBank`'s
-          // `transliterar` is exactly that loop and came back empty, which is
-          // how a four-failure test in an application found it.
-          const rest = items.slice(1);
-          const inner = rest[0];
-          const hotName = this._leftmostIdentName(inner);
-          if (hotName) {
-            let exists = false;
-            try { env.get(hotName); exists = true; } catch (_) {}
-            // The neutral follows the OPERATOR, and here the operator is
-            // juxtaposition, whose neutral is the empty string — the same
-            // answer the LHS form `°s = s ch` already gives. Only when the
-            // sentinel governs a lone expression does the operator inside it
-            // decide.
-            if (!exists)
-              env.hotDef(hotName,
-                rest.length > 1 ? mkStr('') : this._hotNeutralForExpr(inner));
-          }
-          if (rest.length === 1) return await this.eval(inner, env);
-          const parts = [];
-          for (const item of rest) parts.push(await this.eval(item, env));
-          let out = '';
-          for (const v of parts) out += this.displayOutput(v);   // `+`, not `join`: see below
-          return mkStr(out);
-        }
         const vals = [];
         for (const item of items) vals.push(await this.eval(item, env));
         // displayOutput: implicit concatenation is display text -> numeral mode applies.
@@ -10943,11 +10751,11 @@ export class Interpreter {
           const name  = isAnd ? 'AND' : 'OR';
           const l = await this.eval(expr.left, env);
           if (l.type !== 'bool')
-            throw new ZyRuntimeError(`logical ${name} requires boolean operands, got ${typeIdent(l)}`, '##Type', expr.line);
+            throw new ZyRuntimeError(`logical ${name} requires boolean operands, got ${typeIdent(l)}`, '##Type');
           if (l.v !== isAnd) return mkBool(l.v);
           const r = await this.eval(expr.right, env);
           if (r.type !== 'bool')
-            throw new ZyRuntimeError(`logical ${name} requires boolean operands, got ${typeIdent(r)}`, '##Type', expr.line);
+            throw new ZyRuntimeError(`logical ${name} requires boolean operands, got ${typeIdent(r)}`, '##Type');
           return mkBool(r.v);
         }
         // `==` keeps neither side: a variable compared whole stays its own.
@@ -10967,17 +10775,17 @@ export class Interpreter {
         // value, which is the family of ZYJS-003 and ZYJS-006.
         if (expr.op === '-') {
           if (val.type !== 'int' && val.type !== 'float')
-            throw new ZyRuntimeError(`negation requires numeric operand, got ${typeIdent(val)}`, '##Type', expr.line);
+            throw new ZyRuntimeError(`negation requires numeric operand, got ${typeIdent(val)}`, '##Type');
           return val.type === 'float' ? mkFloat(-val.v) : mkInt(negInt(val.v));
         }
         if (expr.op === '!') {
           if (val.type !== 'bool')
-            throw new ZyRuntimeError(`logical NOT requires boolean operand, got ${typeIdent(val)}`, '##Type', expr.line);
+            throw new ZyRuntimeError(`logical NOT requires boolean operand, got ${typeIdent(val)}`, '##Type');
           return mkBool(!val.v);
         }
         if (expr.op === '+') {
           if (val.type !== 'int' && val.type !== 'float')
-            throw new ZyRuntimeError(`unary plus requires numeric operand, got ${typeIdent(val)}`, '##Type', expr.line);
+            throw new ZyRuntimeError(`unary plus requires numeric operand, got ${typeIdent(val)}`, '##Type');
           return val;
         }
         break;
@@ -11048,12 +10856,12 @@ export class Interpreter {
           // The dot only reaches keys that are identifiers; the bracket reaches
           // any key, which is what JSON needs — `d["mi clave"]` cannot be
           // written any other way.
-          if (iVal.type === 'str' && obj.type === 'tuple' && obj.keys) {
-            const ki = keyIndex(obj, iVal.v);
-            if (ki < 0)
+          if (iVal.type === 'str' && isDict(obj)) {
+            const val = dictGet(obj, iVal.v);
+            if (val === undefined)
               throw new ZyRuntimeError(
                 Interpreter.missingKeyMsg(iVal.v, obj.keys), '##Key');
-            return obj.v[ki];
+            return val;
           }
           // A position is an Int. `[1, 2][1.5]` used to read `v[0.5]`, which is
           // nothing, and print an empty line (GLB-012 A).
@@ -11061,10 +10869,10 @@ export class Interpreter {
           // A String reaches a dictionary KEY, so on anything else it says so —
           // the same words as the navigation form since step 3.5b.
           if (iVal.type === 'str') {
-            throw new ZyRuntimeError(`a String addresses a dictionary key, and this is ${typeLabel(obj)}`, '##Type', expr.line);
+            throw new ZyRuntimeError(`a String addresses a dictionary key, and this is ${typeLabel(obj)}`, '##Type');
           }
           if (iVal.type !== 'int') {
-            throw new ZyRuntimeError(`index must be an integer, got ${typeLabel(iVal)}`, '##Type', expr.line);
+            throw new ZyRuntimeError(`index must be an integer, got ${typeLabel(iVal)}`, '##Type');
           }
           // Decision 11: a dictionary is addressed by KEY, never by position.
           // In a mutable dictionary a positional index is fragile — adding a key
@@ -11083,17 +10891,15 @@ export class Interpreter {
 
         if (spec.kind === 'path') {
           // Single nav path — may return scalar or flat array if path has ranges
-          const resolvedSteps = await this.resolveNavSteps(spec.path, env);
-          return await this.evalNavPath(obj, resolvedSteps);
+          return await this.walkNav(obj, spec.path, env);
         }
 
         if (spec.kind === 'flat') {
           // Multiple nav paths — flat array result
           const results = [];
           for (const path of spec.paths) {
-            const resolvedSteps = await this.resolveNavSteps(path, env);
-            const val = await this.evalNavPath(obj, resolvedSteps);
-            if (navPathFans(resolvedSteps)) results.push(...val.v);
+            const val = await this.walkNav(obj, path, env);
+            if (navPathFans(path)) results.push(...val.v);
             else results.push(val);
           }
           return mkArr(results);
@@ -11105,9 +10911,8 @@ export class Interpreter {
             const group = spec.groups[0];
             const results = [];
             for (const path of group.paths) {
-              const resolvedSteps = await this.resolveNavSteps(path, env);
-              const val = await this.evalNavPath(obj, resolvedSteps);
-              if (navPathFans(resolvedSteps)) results.push(...val.v);
+            const val = await this.walkNav(obj, path, env);
+              if (navPathFans(path)) results.push(...val.v);
               else results.push(val);
             }
             return mkArr(results);
@@ -11117,9 +10922,8 @@ export class Interpreter {
           for (const group of spec.groups) {
             const results = [];
             for (const path of group.paths) {
-              const resolvedSteps = await this.resolveNavSteps(path, env);
-              const val = await this.evalNavPath(obj, resolvedSteps);
-              if (navPathFans(resolvedSteps)) results.push(...val.v);
+            const val = await this.walkNav(obj, path, env);
+              if (navPathFans(path)) results.push(...val.v);
               else results.push(val);
             }
             groups.push(mkArr(results));
@@ -11162,12 +10966,18 @@ export class Interpreter {
         const val = await this.eval(expr.value, env);
         const pipeEnv = new Env(env);
         pipeEnv.def('_', val);
+        // A name called in place that holds no function is refused as a name
+        // piped to is: by the pipe.
+        const called = expr.rhs?.type === 'Call' && !expr.rhs.paren && env.has?.(expr.rhs.callee) ? env.peek(expr.rhs.callee) : null;
+        if (called && called.type !== 'func')
+          throw new ZyRuntimeError('pipe operator requires a callable function or lambda', '##Type');
         const result = await this.eval(expr.rhs, pipeEnv);
-        if (result && result.type === 'func') return await this.callFunc(result, [val]);
         // A call written in place — `f(_, 1)` — has already run with the value
-        // and this is its result. Anything else had to be a function: `5 |> v`
-        // with `v = 5` answered 5 (GLB-015 B).
-        if (expr.rhs?.type === 'Call' || expr.rhs?.type === 'CallExpr') return result;
+        // and this is its result, a function included: `5 |> mk(_)` called what
+        // `mk` gave back once more (ZYJS-094). Anything else has to be a
+        // function: `5 |> v` with `v = 5` answered 5 (GLB-015 B).
+        if (['Call', 'CallExpr'].includes(expr.rhs?.type) && !expr.rhs.paren) return result;
+        if (result && result.type === 'func') return await this.callFunc(result, [val]);
         throw new ZyRuntimeError('pipe operator requires a callable function or lambda', '##Type');
       }
 
@@ -11217,7 +11027,7 @@ export class Interpreter {
         // compares the text, and "named tuple" is the retired vocabulary.
         // A `##Type` (D1), declared: the words of the name chose the family —
         // `t.index` was an `##Index` (GLB-099).
-        if (obj.type === 'tuple' && !obj.keys)
+        if (obj.type === 'tuple' && !isDict(obj))
           throw new ZyRuntimeError(
             `a positional tuple is addressed by position, not by name: '${expr.field}'\n` +
             `help: use t[1] — names live in a dictionary, #(key: value)`, '##Type');
@@ -11225,14 +11035,14 @@ export class Interpreter {
           throw new ZyRuntimeError(
             `the dot reaches a dictionary key, and this is ${typeLabel(obj)}\n` +
             `help: use d.${expr.field} on a #(…) — for a position, use x[1]`, '##Type');
-        const i = keyIndex(obj, expr.field);
+        const val = dictGet(obj, expr.field);
         // ##Key, not ##_: an absent key is its own kind whichever way the
         // reader arrived — through the dot or through the bracket (decision 10).
-        if (i < 0) throw new ZyRuntimeError(
+        if (val === undefined) throw new ZyRuntimeError(
           Interpreter.missingKeyMsg(expr.field, obj.keys),
           '##Key'
         );
-        return obj.v[i];
+        return val;
       }
 
       case 'CollectionOp':
@@ -11242,7 +11052,7 @@ export class Interpreter {
         // `t[i]$~ v` for its own variable — see `Env.get` (ZYJS-014).
         const own = this._ownEdit === expr;
         if (own) this._ownEdit = null;
-        let arr = (own && expr.obj?.type === 'Ident' && !expr.obj.hot
+        let arr = (own && expr.obj?.type === 'Ident'
                    && plainOperand(expr.index) && plainValue(expr.value))
           ? toEdit(env.peek(expr.obj.name)) : null;
         if (arr?.type !== 'arr' && arr?.type !== 'str' && !isDict(arr)) arr = await this.eval(expr.obj, env);
@@ -11262,7 +11072,6 @@ export class Interpreter {
                 : `$~ writes into a collection, and this is ${typeLabel(arr)}\n` +
                   `help: use a[1]$~ v on an array or tuple, d["key"]$~ v on a #(…)`, '##Type');
           }
-          const fi = keyIndex(arr, iVal.v);
           // A key that is not there gets ADDED, as `d[k] = v` does in Python.
           // The array refuses the same move (decision 13) and the two are not
           // inconsistent: an array is addressed by POSITION, so writing past the
@@ -11274,11 +11083,12 @@ export class Interpreter {
           // written (ZYJS-014): copying both lists on every write made building
           // a dictionary cost n² whatever the lookup did (GLB-132).
           if (own && arr.own === true) {
-            if (fi < 0) dictPut(arr, iVal.v, val); else arr.v[fi] = val;
+            dictPut(arr, iVal.v, val);
             return arr;
           }
           // A dictionary that will be owned gets keys of its own too: one it
           // shared with the original would be pushed into in place later.
+          const fi = keyIndex(arr, iVal.v);
           const r = fi < 0
             ? { type: 'tuple', v: [...arr.v, val], keys: [...arr.keys, iVal.v] }
             : { type: 'tuple', v: [...arr.v], keys: own ? [...arr.keys] : arr.keys };
@@ -11346,7 +11156,7 @@ export class Interpreter {
         // no operand can write `m` (GLB-115).
         const own = this._ownEdit === expr;
         if (own) this._ownEdit = null;
-        let root = (own && expr.obj?.type === 'Ident' && !expr.obj.hot
+        let root = (own && expr.obj?.type === 'Ident'
                     && expr.path.every(a => a.kind !== 'range' && (a.key !== undefined || plainOperand(a.expr)))
                     && plainValue(expr.value))
           ? toEdit(env.peek(expr.obj.name)) : null;
@@ -11356,11 +11166,9 @@ export class Interpreter {
           if (atom.kind === 'range') throw new ZyError('deep update ($~) does not support ranges in the path');
           // A dot step carries its key directly; a bracket step has an expression.
           const iv = atom.key !== undefined ? mkStr(atom.key) : await this.eval(atom.expr, env);
-          // Int → position, String → dictionary key. Same rule as the read.
-          if (iv.type !== 'int' && iv.type !== 'str')
-            throw new ZyRuntimeError(
-              `a navigation step is a position (Int) or a dictionary key (String), got ${typeIdent(iv)}`, '##Type');
-          indices.push(iv.v);
+          // Int → position, String → dictionary key. Same rule as the read; any
+          // other goes as it is, and `deepUpdateValue` refuses it where it leads.
+          indices.push(iv.type === 'int' || iv.type === 'str' ? iv.v : iv);
         }
         const newVal = await this.evalElementValue(expr.value, root, indices, own, env);
         const r = deepUpdateValue(root, indices, newVal, own && root.own === true, own);
@@ -11442,12 +11250,12 @@ export class Interpreter {
             if (n !== null) return n;
             // Reading the text as a number is what failed: a `##Parse`, declared,
             // because the words of the text chose the family (GLB-097).
-            if (op === 'round') throw new ZyRuntimeError(`cannot convert string '${v.v}' to number for rounding`, '##Parse', expr.line);
-            if (op === 'trunc') throw new ZyRuntimeError(`cannot convert string '${v.v}' to number for truncation`, '##Parse', expr.line);
+            if (op === 'round') throw new ZyRuntimeError(`cannot convert string '${v.v}' to number for rounding`, '##Parse');
+            if (op === 'trunc') throw new ZyRuntimeError(`cannot convert string '${v.v}' to number for truncation`, '##Parse');
           }
-          if (op === 'round') throw new ZyRuntimeError(`round expressions only work with numbers or numeric strings, got ${typeIdent(v)}`, '##Type', expr.line);
-          if (op === 'trunc') throw new ZyRuntimeError(`truncate expressions only work with numbers or numeric strings, got ${typeIdent(v)}`, '##Type', expr.line);
-          throw new ZyRuntimeError(`format expressions only work with numbers, got ${typeIdent(v)}`, '##Type', expr.line);
+          if (op === 'round') throw new ZyRuntimeError(`round expressions only work with numbers or numeric strings, got ${typeLabel(v)}`, '##Type');
+          if (op === 'trunc') throw new ZyRuntimeError(`truncate expressions only work with numbers or numeric strings, got ${typeLabel(v)}`, '##Type');
+          throw new ZyRuntimeError(`format expressions only work with numbers, got ${typeLabel(v)}`, '##Type');
         };
         switch (expr.kind) {
           case 'eval': {
@@ -11507,16 +11315,16 @@ export class Interpreter {
             else if (val.type === 'int') n = val.v;
             else if (val.type === 'str') {
               const r = parseBaseText(val.v, base || 10);
-              if (!('n' in r)) throw new ZyRuntimeError(r.message, '##' + r.family, expr.line);
+              if (!('n' in r)) throw new ZyRuntimeError(r.message, '##' + r.family);
               n = r.n;
             } else {
               throw new ZyRuntimeError(base
-                ? `base conversion expressions work with char, int, or string, got ${typeIdent(val)}`
-                : `|…| works with char, int, or string, got ${typeIdent(val)}`, '##Type', expr.line);
+                ? `base conversion expressions work with char, int, or string, got ${typeLabel(val)}`
+                : `|…| works with char, int, or string, got ${typeLabel(val)}`, '##Type', expr.line);
             }
             if (base) return mkStr(baseString(n, base));
             // A code with no character is `##Range`, without the value (GLB-113).
-            if (!isCharCode(n)) throw new ZyRuntimeError('character out of range: |…| cannot represent this code', '##Range', expr.line);
+            if (!isCharCode(n)) throw new ZyRuntimeError('character out of range: |…| cannot represent this code', '##Range');
             return mkChar(String.fromCodePoint(n));
           }
         }
@@ -11531,8 +11339,7 @@ export class Interpreter {
           throw new ZyRuntimeError("##! requires a numeric value, got Char: a character's code is #|c|", '##Type');
         }
         if (val.type !== 'int' && val.type !== 'float') {
-          const _typeNames = { str:'String', int:'Integer', float:'Float', bool:'Bool', char:'Char', arr:'Array', tuple:'Tuple', unit:'Unit' };
-          const typeName = _typeNames[val.type] ?? (val.type.charAt(0).toUpperCase() + val.type.slice(1));
+          const typeName = typeIdent(val);
           // A String gets the way to read it as a number, `#|text|`, which the
           // casts' error never named (GAP-ZYE-008).
           const help = typeName === 'String' ? TEXT_AS_NUMBER_HELP : '';
@@ -11558,40 +11365,20 @@ export class Interpreter {
 
   // ─── Navigation helpers ───────────────────────────────────────────────────
 
-  // Resolve an AST nav step array to concrete { kind, val } or { kind, from, to } steps
-  async resolveNavSteps(steps, env) {
-    const resolved = [];
-    for (const step of steps) {
-      // The value decides how a step addresses — an Int a position, a String a
-      // key — and anything else is refused, as index_nav.rs refuses it. The raw
-      // `.v` went through before, so `v[1>1.5..2]` and `v[1>"a"]` on an array
-      // answered an empty value (GLB-012 A).
-      if (step.kind === 'index') {
-        const iv = await this.eval(step.expr, env);
-        if (iv.type !== 'int' && iv.type !== 'str') {
-          throw new ZyRuntimeError(`a navigation step is a position (Int) or a dictionary key (String), got ${typeIdent(iv)}`, '##Type');
-        }
-        resolved.push({ kind: 'index', val: iv.v });
-      } else {
-        const fromV = await this.eval(step.from, env);
-        const toV   = await this.eval(step.to,   env);
-        for (const b of [fromV, toV]) {
-          if (b.type !== 'int') throw new ZyRuntimeError(`index must be an integer, got ${typeLabel(b)}`, '##Type');
-        }
-        resolved.push({ kind: 'range', from: fromV.v, to: toV.v });
-      }
-    }
-    return resolved;
-  }
+  // The value at the end of a path, or the array of them when a step is a range.
+  // Each step is evaluated where the walk reaches it, as the Rust engines do: one
+  // that leads nowhere is refused before the next is evaluated.
+  async walkNav(obj, steps, env) {
+    if (steps.length === 0) return obj;
+    const [step, ...rest] = steps;
 
-  // Evaluate a nav path against an object; returns scalar or flat array
-  async evalNavPath(obj, resolvedSteps) {
-    if (resolvedSteps.length === 0) return obj;
-    const [step, ...rest] = resolvedSteps;
-
+    // The value decides how a step addresses — an Int a position, a String a
+    // key — and anything else is refused, as index_nav.rs refuses it.
     if (step.kind === 'index') {
-      const elem = this.navGetAt(obj, step.val);
-      return await this.evalNavPath(elem, rest);
+      const at = await this.eval(step.expr, env);
+      if (at.type !== 'int' && at.type !== 'str')
+        throw new ZyRuntimeError(`a navigation step is a position (Int) or a dictionary key (String), got ${typeLabel(at)}`, '##Type');
+      return await this.walkNav(this.navGetAt(obj, at.v), rest, env);
     }
 
     // Range step — fan out.
@@ -11608,7 +11395,12 @@ export class Interpreter {
     //
     // Only the direction is read this way. A position outside the collection
     // is still refused, by `navGetAt` below.
-    const { from, to } = step;
+    const fromV = await this.eval(step.from, env);
+    const toV   = await this.eval(step.to,   env);
+    for (const b of [fromV, toV]) {
+      if (b.type !== 'int') throw new ZyRuntimeError(`index must be an integer, got ${typeLabel(b)}`, '##Type');
+    }
+    const from = fromV.v, to = toV.v;
     if (from < 0 || to < 0)
       throw new ZyRuntimeError(
         'range indices in nav path must be positive integers', '##Index');
@@ -11620,7 +11412,7 @@ export class Interpreter {
     // `navGetAt` refuses the first position outside, so the walk never gets far.
     for (let i = from; dir > 0 ? i <= to : i >= to; i = addInt(i, dir)) {
       const elem = this.navGetAt(obj, i);
-      const sub = await this.evalNavPath(elem, rest);
+      const sub = await this.walkNav(elem, rest, env);
       // One level is flattened when the REST of the path fans out too — then
       // `sub` is the list of what it walked. A rest with no range found one
       // value, and an array found that way is a value, not a list (ZYJS-058).
@@ -11641,9 +11433,9 @@ export class Interpreter {
     // `[…]` is a VARIABLE, which is exactly what makes a computed key possible.
     if (isDict(obj)) {
       if (typeof idx === 'string') {
-        const ki = keyIndex(obj, idx);
-        if (ki < 0) throw new ZyRuntimeError(Interpreter.missingKeyMsg(idx, obj.keys), '##Key');
-        return obj.v[ki];
+        const val = dictGet(obj, idx);
+        if (val === undefined) throw new ZyRuntimeError(Interpreter.missingKeyMsg(idx, obj.keys), '##Key');
+        return val;
       }
       throw new ZyRuntimeError(Interpreter.notPositionalMsg('d[n>…]', obj.keys), '##Type');
     }
@@ -11651,7 +11443,8 @@ export class Interpreter {
       throw new ZyRuntimeError(`a String addresses a dictionary key, and this is ${typeLabel(obj)}`, '##Type');
     }
     if (typeof idx === 'boolean') throw new ZyRuntimeError('Cannot use Bool as array index', '##Index');
-    if (idx === 0) throw new ZyRuntimeError('index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)', '##Index');
+    // What holds nothing says so before its position is looked at.
+    if (idx === 0 && (obj.type === 'arr' || obj.type === 'tuple' || obj.type === 'str')) throw new ZyRuntimeError('index 0 is invalid — Zymbol uses 1-based indexing (use 1 for the first element, -1 for the last)', '##Index');
     if (obj.type === 'arr') {
       const i = offsetOf(idx, obj.v.length);
       if (i < 0 || i >= obj.v.length) throw new ZyRuntimeError(`array index out of bounds: index ${idx} for array of length ${obj.v.length}`, '##Index');
@@ -11751,49 +11544,32 @@ export class Interpreter {
 
   // ─── Hot-def helpers ─────────────────────────────────────────────────────────
 
-  // Return the name of the variable targeted by a statement (for sentinel pre-init)
-  _hotTargetName(stmt) {
-    if (!stmt) return null;
-    if (stmt.type === 'CompoundAssign' || stmt.type === 'VarAssign' || stmt.type === 'Increment')
-      return stmt.name;
-    if (stmt.type === 'ExprStmt' && stmt.expr?.type === 'CollectionOp')
-      return stmt.expr.obj?.name ?? null;
-    return null;
+  /**
+   * The first use of the name a marked assignment writes: it holds the neutral
+   * of the assignment's operation, in the scope its mark anchors it to. A name
+   * `\` ended is not new — reading it is the error it always is.
+   */
+  firstUse(stmt, value, env) {
+    if (env.reaches(stmt.name) || env.wasDestroyed(stmt.name)) return;
+    env.hotDef(stmt.name, Interpreter.hotNeutral(stmt, value), stmt.anchor);
   }
 
-  // Return the neutral value for the first use of a hot-def variable (2-stmt prefix form)
-  _hotNeutralForStmt(stmt) {
-    if (!stmt) return mkInt(0);
-    if (stmt.type === 'CompoundAssign' && (stmt.op === '*' || stmt.op === '/' || stmt.op === '/!')) return mkInt(1);
-    if (stmt.type === 'ExprStmt' && stmt.expr?.type === 'CollectionOp' && stmt.expr.op === '$+')
-      return mkArr([]);
-    if (stmt.type === 'VarAssign' && this._exprContainsOp(stmt.value, '$+')) return mkArr([]);
-    if (stmt.type === 'VarAssign') return mkStr('');
+  // `Assignment::neutral` in zymbol-ast/src/variables.rs.
+  static hotNeutral(stmt, value) {
+    const own = e => e?.type === 'Ident' && e.name === stmt.name;
+    const op = stmt.type === 'CompoundAssign' ? stmt.op
+             : value?.type === 'BinOp' && own(value.left) ? value.op : null;
+    if (op === '*' || op === '/' || op === '/!') return mkInt(1);
+    if (value?.type === 'CollectionOp') {
+      // `x$+ a$+ b` appends to `x` twice.
+      let receiver = value.obj;
+      if (value.op === '$+') {
+        while (receiver?.type === 'CollectionOp' && receiver.op === '$+') receiver = receiver.obj;
+        if (own(receiver)) return mkArr([]);
+      } else if (value.op === '$++' && own(receiver)) return mkStr('');
+    }
+    if (value?.type === 'ImplicitConcat') return mkStr('');
     return mkInt(0);
-  }
-
-  // Return the neutral value for the first use of a hot-def variable (RHS ImplicitConcat form)
-  _hotNeutralForExpr(expr) {
-    if (!expr) return mkInt(0);
-    if (expr.type === 'CollectionOp' && expr.op === '$+') return mkArr([]);
-    return mkInt(0);
-  }
-
-  // Walk an expression and return the leftmost Ident name
-  _leftmostIdentName(expr) {
-    if (!expr) return null;
-    if (expr.type === 'Ident') return expr.name || null;
-    if (expr.type === 'CollectionOp') return this._leftmostIdentName(expr.obj);
-    if (expr.type === 'BinOp') return this._leftmostIdentName(expr.left);
-    return null;
-  }
-
-  // Check if an expression tree contains a CollectionOp with the given op
-  _exprContainsOp(expr, op) {
-    if (!expr) return false;
-    if (expr.type === 'CollectionOp' && expr.op === op) return true;
-    if (expr.type === 'ImplicitConcat') return (expr.items ?? []).some(i => this._exprContainsOp(i, op));
-    return false;
   }
 
   /**
@@ -11829,7 +11605,7 @@ export class Interpreter {
 
   /** A side of a comparison, which reads it and keeps nothing. */
   evalToCompare(node, env) {
-    if (node.type !== 'Ident' || node.hot) return this.eval(node, env);
+    if (node.type !== 'Ident') return this.eval(node, env);
     const v = env.peek(node.name);
     return v?.type === 'arr' || v?.type === 'str' || isDict(v) ? v : this.eval(node, env);
   }
@@ -11849,7 +11625,6 @@ export class Interpreter {
    */
   async peekAt(node, env) {
     if (node.type === 'Ident') {
-      if (node.hot || node.pre_hot) return null;
       let v = null;
       try { v = env.peek(node.name); } catch { return null; }
       return v?.type === 'arr' || v?.type === 'str' || isDict(v) ? v : null;
@@ -11857,8 +11632,7 @@ export class Interpreter {
     if (node.type === 'FieldAccess') {
       if (node.scoped || !node.obj || (node.obj.type === 'Ident' && this.moduleAliases.has(node.obj.name))) return null;
       const obj = await this.peekAt(node.obj, env);
-      const i = isDict(obj) ? keyIndex(obj, node.field) : -1;
-      return i < 0 ? null : obj.v[i];
+      return (isDict(obj) ? dictGet(obj, node.field) : null) ?? null;
     }
     if (node.type !== 'NavIndex' || !node.obj) return null;
     const spec = node.spec;
@@ -11879,9 +11653,8 @@ export class Interpreter {
         if (k < 0 || k >= n) return null;
         at = mkChar(textAt(at, k));
       } else if (isDict(at) && i.type === 'str') {
-        const k = keyIndex(at, i.v);
-        if (k < 0) return null;
-        at = at.v[k];
+        at = dictGet(at, i.v);
+        if (at === undefined) return null;
       } else {
         return null;
       }
@@ -11902,9 +11675,8 @@ export class Interpreter {
       const chain = [root];
       for (const i of indices) {
         const at = chain[chain.length - 1];
-        const k = isDict(at) ? (typeof i === 'string' ? keyIndex(at, i) : -1)
-          : at?.type === 'arr' && typeof i !== 'string' && i !== 0 ? offsetOf(i, at.v.length) : -1;
-        const next = k < 0 ? undefined : at.v[k];
+        const next = isDict(at) ? (typeof i === 'string' ? dictGet(at, i) : undefined)
+          : at?.type === 'arr' && typeof i !== 'string' && typeof i !== 'object' && i !== 0 ? at.v[offsetOf(i, at.v.length)] : undefined;
         if (next === undefined) break;
         chain.push(next);
       }
@@ -11945,11 +11717,6 @@ export class Interpreter {
     let col;
     if (inside) {
       col = inside.elem;
-    } else if (expr.op === '$+' && expr.obj?.type === 'Ident' && expr.obj?.hot) {
-      let existing = null;
-      try { existing = env.get(expr.obj.name); } catch (_) {}
-      if (existing === null) { col = mkArr([]); env.hotDef(expr.obj.name, col); }
-      else col = existing;
     } else {
       // The receiver is read without being marked shared when this operator
       // keeps nothing of it — it edits it for its own variable, or only
@@ -11958,7 +11725,7 @@ export class Interpreter {
       const asks = expr.op === '$#' || (expr.op === '$?' && plainOperand(expr.arg))
         || ((expr.op === '$[i..j]' || expr.op === '$[i:n]')
             && plainOperand(expr.range?.from) && plainOperand(expr.range?.to) && plainOperand(expr.range?.count));
-      const keepsNothing = expr.obj?.type === 'Ident' && !expr.obj.hot && (
+      const keepsNothing = expr.obj?.type === 'Ident' && (
         (own && expr.op === '$+' && plainOperand(expr.arg))
         || (own && expr.op === '$-[i]' && plainOperand(expr.index))
         // BUG-ZYE-014: inserting and removing a run, too.
@@ -11995,6 +11762,17 @@ export class Interpreter {
       if (v?.type !== 'int')
         throw new ZyRuntimeError(`${what} must be an integer, got ${typeLabel(v)}`, '##Type');
       return v.v;
+    };
+    // The bounds are evaluated, then the collection is asked, then the bounds
+    // are: what holds no positions says so whatever was asked of it.
+    const evalBounds = async (...bounds) => {
+      const out = [];
+      for (const b of bounds) out.push(b == null ? null : await this.eval(b, env));
+      return out;
+    };
+    const needPositions = (op, form) => {
+      if (isDict(col)) throw new ZyRuntimeError(Interpreter.notPositionalMsg(form, col.keys), '##Type');
+      if (col.type !== 'arr' && col.type !== 'str' && col.type !== 'tuple') notSupported(op);
     };
     const needCharStr = (v, msg) => {
       if (v?.type !== 'char' && v?.type !== 'str') throw new ZyRuntimeError(msg, '##Type');
@@ -12091,7 +11869,7 @@ export class Interpreter {
       case '$#': {
         if (col.type === 'arr')   return mkInt(col.v.length);
         if (col.type === 'str')   return mkInt(textLen(col));
-        if (col.type === 'tuple') return mkInt(col.v.length);
+        if (col.type === 'tuple') return mkInt(isDict(col) ? dictSize(col) : col.v.length);
         notSupported('$#');
       }
 
@@ -12112,10 +11890,9 @@ export class Interpreter {
         notSupported('$+');
       }
       case '$+[i]': {
-        if (isDict(col))
-          throw new ZyRuntimeError(
-            '$+[i] is not supported on named tuples — no field name available', '##Type');
-        const nRaw = needInt(await this.eval(expr.index, env), '$+[i] index');
+        const at = await this.eval(expr.index, env);
+        const v = await arg();
+        const nRaw = needInt(at, '$+[i] index');
         // A position to insert AT is 1 or more, in the tree-walker's words
         // (P4-3 E4, decided 2026-09-26). `-1` was read as "before the last" here
         // and inserted, while both Rust engines refuse it.
@@ -12123,6 +11900,10 @@ export class Interpreter {
           throw new ZyRuntimeError(
             `$+[i] index must be positive (1-based, use 1 to insert at the beginning), got ${nRaw}`, '##Index');
         }
+        if (isDict(col))
+          throw new ZyRuntimeError(
+            '$+[i] is not supported on named tuples — no field name available', '##Type');
+        if (col.type !== 'arr' && col.type !== 'str' && col.type !== 'tuple') notSupported('$+[i]');
         const i = resolveIdx(nRaw, lenOf(col));
         if (i < 0 || i > lenOf(col)) {
           const L = lenOf(col);
@@ -12132,7 +11913,6 @@ export class Interpreter {
             throw new ZyRuntimeError(`$+[${nRaw}] index out of bounds for string of length ${L}`, '##Index');
           throw new ZyRuntimeError(`$+[${nRaw}] index out of bounds for tuple of length ${L}`, '##Index');
         }
-        const v = await arg();
         if (col.type === 'arr') {
           // In place when the variable is the only holder, as `$+` (BUG-ZYE-014).
           if (alone()) { col.v.splice(i, 0, v); return col; }
@@ -12192,21 +11972,19 @@ export class Interpreter {
         // `d$-["beta"]` delete the FIRST key here instead of the named one.
         const rawIdx = await this.eval(expr.index, env);
         if (rawIdx.type === 'str' && isDict(col)) {
-          const ki = keyIndex(col, rawIdx.v);
-          if (ki < 0)
+          if (dictGet(col, rawIdx.v) === undefined)
             throw new ZyRuntimeError(Interpreter.missingKeyMsg(rawIdx.v, col.keys), '##Key');
           // Where it is, when this variable is its only holder, as an array.
           if (alone()) {
-            dictDrop(col, ki);
+            dictDrop(col, rawIdx.v);
             return col;
           }
+          const ki = keyIndex(col, rawIdx.v);
           const nv = [...col.v], nk = [...col.keys];
           nv.splice(ki, 1); nk.splice(ki, 1);
           return mine({ type: 'tuple', v: nv, keys: nk });
         }
-        if (isDict(col))
-          throw new ZyRuntimeError(Interpreter.notPositionalMsg('d$-[n]', col.keys), '##Type');
-        if (col.type !== 'arr' && col.type !== 'str' && col.type !== 'tuple') notSupported('$-[i]');
+        needPositions('$-[i]', 'd$-[n]');
         const nRaw = needInt(rawIdx, 'remove index');
         const i = needInBounds(nRaw, resolveIdx(nRaw, lenOf(col)), col);
         if (col.type === 'arr') {
@@ -12222,12 +12000,12 @@ export class Interpreter {
         notSupported('$-[i]');
       }
       case '$-[i:n]': {
-        if (isDict(col))
-          throw new ZyRuntimeError(Interpreter.notPositionalMsg('d$-[a..b]', col.keys), '##Type');
-        const sv = needInt(await this.eval(expr.start, env), '$-[..] start');
-        const nv = needInt(await this.eval(expr.count, env), '$-[..] count');
+        const [sVal, nVal] = await evalBounds(expr.start, expr.count);
+        needPositions('$-[i:n]', 'd$-[a..b]');
+        const sv = needInt(sVal, '$-[..] start');
         if (sv <= 0)
           throw new ZyRuntimeError(`$-[start..] start must be positive (1-based), got ${sv}`, '##Index');
+        const nv = needInt(nVal, '$-[..] count');
         if (nv < 0)
           throw new ZyRuntimeError(`$-[..] count must be non-negative, got ${nv}`, '##Index');
         const len = lenOf(col);
@@ -12251,12 +12029,14 @@ export class Interpreter {
         notSupported('$-[i:n]');
       }
       case '$-[i..j]': {
+        const [fVal, tVal] = await evalBounds(expr.range.from, expr.range.to);
+        needPositions('$-[i..j]', 'd$-[a..b]');
         const len = lenOf(col);
-        const fv = expr.range.from ? needInt(await this.eval(expr.range.from, env), '$-[..] start') : 1;
-        const tv = expr.range.to   ? needInt(await this.eval(expr.range.to,   env), '$-[..] end')   : len;
+        const fv = fVal ? needInt(fVal, '$-[..] start') : 1;
         if (fv <= 0)
           throw new ZyRuntimeError(`$-[start..] start must be positive (1-based), got ${fv}`, '##Index');
-        if (tv <= 0)
+        const tv = tVal ? needInt(tVal, '$-[..] end') : len;
+        if (tVal && tv <= 0)
           throw new ZyRuntimeError(`$-[..end] end must be positive (1-based), got ${tv}`, '##Index');
         const [fi, tiEx] = rangeBounds(fv, tv, len, 'remove');
         const ti = tiEx - 1;
@@ -12268,8 +12048,6 @@ export class Interpreter {
           return mine(r);
         }
         if (col.type === 'str')   return textCut(col, fi, fi + count);
-        if (isDict(col))
-          throw new ZyRuntimeError(Interpreter.notPositionalMsg('d$-[a..b]', col.keys), '##Type');
         if (col.type === 'tuple') { const r=[...col.v]; r.splice(fi,count); const ks=col.keys?[...col.keys]:null; if(ks)ks.splice(fi,count); return {type:'tuple',v:r,keys:ks}; }
         notSupported('$-[i..j]');
       }
@@ -12292,20 +12070,21 @@ export class Interpreter {
           if (v?.type !== 'str')
             throw new ZyRuntimeError(
               `a dictionary is asked about a key, so \`$?\` needs a String, got ${typeLabel(v)}`, '##Type');
-          return mkBool(keyIndex(col, v.v) >= 0);
+          return mkBool(dictGet(col, v.v) !== undefined);
         }
         if (col.type === 'tuple') return mkBool(col.v.some(el=>this.equals(el,v)));
         notSupported('$?');
       }
       case '$??': {
         const v = await arg(), target = this.display(v);
+        if (isDict(col)) notSupported('$??');
         const result = [];
         if (col.type === 'arr' || col.type === 'tuple') {
           col.v.forEach((el,i) => { if (this.equals(el,v)) result.push(mkInt(i+1)); }); // 1-based
         } else if (col.type === 'str') {
           needCharStr(v, `$?? on string requires char or string value, got ${typeLabel(v)}`);
           // An empty pattern is refused (GLB-078, decided 2026-10-03).
-          if (target === '') throw new ZyRuntimeError('$?? pattern must not be empty', '##Index', expr.line);
+          if (target === '') throw new ZyRuntimeError('$?? pattern must not be empty', '##Index');
           const chars = strChars(col);
           for (let i=0; i<=chars.length-target.length; i++) {
             if (chars.slice(i,i+target.length).join('')===target) result.push(mkInt(i+1)); // 1-based
@@ -12323,11 +12102,11 @@ export class Interpreter {
       }
 
       case '$[i..j]': {
+        const [fVal, tVal] = await evalBounds(expr.range.from, expr.range.to);
+        needPositions('$[i..j]', 'd$[a..b]');
         const len = lenOf(col);
-        const fRaw = expr.range.from == null ? 0 : needInt(await this.eval(expr.range.from, env), 'slice start');
-        const tRaw = expr.range.to   == null ? len : needInt(await this.eval(expr.range.to,   env), 'slice end');
-        if (isDict(col))
-          throw new ZyRuntimeError(Interpreter.notPositionalMsg('d$[a..b]', col.keys), '##Type');
+        const fRaw = fVal ? needInt(fVal, 'slice start') : 1;
+        const tRaw = tVal ? needInt(tVal, 'slice end') : len;
         const span = sliceSpan(fRaw, tRaw, len);
         if (span.down) {
           const back = (xs) => { const r = []; for (let p = span.a; p >= span.b; p--) r.push(xs[p - 1]); return r; };
@@ -12344,11 +12123,10 @@ export class Interpreter {
       }
 
       case '$[i:n]': {
-        if (col.type !== 'arr' && col.type !== 'str' && col.type !== 'tuple') notSupported('$[i:n]');
-        const fv = needInt(await this.eval(expr.range.from, env), 'slice start');
-        const n  = needInt(await this.eval(expr.range.count, env), 'slice count');
-        if (isDict(col))
-          throw new ZyRuntimeError(Interpreter.notPositionalMsg('d$[a..b]', col.keys), '##Type');
+        const [fVal, nVal] = await evalBounds(expr.range.from, expr.range.count);
+        needPositions('$[i:n]', 'd$[a..b]');
+        const fv = needInt(fVal, 'slice start');
+        const n  = needInt(nVal, 'slice count');
         const len = lenOf(col);
         // Strict, as the two Rust engines are (GLB-129): a start or a count
         // that runs past the end is refused, not clamped, and the message
@@ -12391,7 +12169,7 @@ export class Interpreter {
         // `a - b` sorted (GLB-024, decided a ##Type).
         const says = async (x, y) => {
           const r = await this.callFunc(cmpFn, [x, y]);
-          if (r.type !== 'bool') throw new ZyRuntimeError(`sort comparator must return a Bool, got ${typeIdent(r)}`, '##Type', expr.line);
+          if (r.type !== 'bool') throw new ZyRuntimeError(`sort comparator must return a Bool, got ${typeIdent(r)}`, '##Type');
           return r.v;
         };
         // The Rust engines' bottom-up merge sort, call for call (GLB-108,
@@ -12433,7 +12211,7 @@ export class Interpreter {
         for (const el of items) {
           const keep = await this.callFunc(fn,[el]);
           // A predicate answers a Bool; truthiness stood in for one here (GLB-080).
-          if (keep.type !== 'bool') throw new ZyRuntimeError(`filter lambda must return boolean, got ${typeLabel(keep)}`, '##Type', expr.line);
+          if (keep.type !== 'bool') throw new ZyRuntimeError(`filter lambda must return boolean, got ${typeLabel(keep)}`, '##Type');
           if (keep.v) kept.push(el);
         }
         return fromStr(kept);
@@ -12461,26 +12239,29 @@ export class Interpreter {
       }
 
       case '$~~': {
-        if (col.type !== 'str') notSupported('$~~');
+        // All four are worth something before any is asked what it is, as in
+        // every operation, and then in the order of the other engines.
         const fromV = await this.eval(expr.from, env);
-        needCharStr(fromV, `$~~ pattern must be a string or char, got ${typeLabel(fromV)}`);
         const toV = await this.eval(expr.to, env);
+        const countV = expr.count ? await this.eval(expr.count, env) : null;
+        if (col.type !== 'str') notSupported('$~~');
         if (toV?.type !== 'str')
           throw new ZyRuntimeError(`$~~ replacement must be a string, got ${typeLabel(toV)}`, '##Type');
-        const from = this.display(fromV);
-        const to   = this.display(toV);
         let maxN = Infinity;
-        if (expr.count) {
-          maxN = needInt(await this.eval(expr.count, env), '$~~ count');
+        if (countV) {
+          maxN = needInt(countV, '$~~ count');
           if (maxN < 0)
             throw new ZyRuntimeError(
               `replacement count must be non-negative, got ${maxN}`, '##Index');
           if (maxN === 0) maxN = Infinity;   // 0 means "all", as both Rust engines read it
         }
+        needCharStr(fromV, `$~~ pattern must be a string or char, got ${typeLabel(fromV)}`);
+        const from = this.display(fromV);
+        const to   = this.display(toV);
         // An empty pattern is refused (GLB-078/079, decided 2026-10-03). Here it
         // never ended: `indexOf('', i)` is always `i`, and the loop found the
         // empty string again in front of the same character.
-        if (from === '') throw new ZyRuntimeError('$~~ pattern must not be empty', '##Index', expr.line);
+        if (from === '') throw new ZyRuntimeError('$~~ pattern must not be empty', '##Index');
         // One pass over the text: joining it again at each match, and looking
         // for the next one there, walked it once per match.
         let result = '', idx2 = 0, n = 0;
@@ -12495,14 +12276,14 @@ export class Interpreter {
       }
 
       case '$/': {
-        if (col.type !== 'str') notSupported('$/');
         const delimVal = await arg();
+        if (col.type !== 'str') notSupported('$/');
         needCharStr(delimVal, `$/ delimiter must be a char or string, got ${typeLabel(delimVal)}`);
         const delim = this.display(delimVal);
         // An empty delimiter is refused (GLB-079, decided 2026-10-03): `split('')`
         // gave the characters here and Rust gave them with an empty string at
         // each end.
-        if (delim === '') throw new ZyRuntimeError('$/ delimiter must not be empty', '##Index', expr.line);
+        if (delim === '') throw new ZyRuntimeError('$/ delimiter must not be empty', '##Index');
         const parts = col.v.split(delim);
         return mkArr(parts.map(p => mkStr(p)));
       }
@@ -12594,7 +12375,7 @@ export class Interpreter {
         // (GLB-014 F).
         const kind = val.type;
         if (!((kind === 'int' || kind === 'char') && fromV.type === kind && toV.type === kind)) {
-          throw new ZyError('range pattern type mismatch', pattern.line ?? null);
+          throw new ZyError('range pattern type mismatch');
         }
         return val.v >= fromV.v && val.v <= toV.v;
       }
@@ -12602,17 +12383,11 @@ export class Interpreter {
         // Once: `== eco(7)` evaluated its operand a second time for `==` and
         // `<>`, so each call in it ran twice (ZYJS-065).
         const pval = await this.eval(pattern.value, env);
-        const pv = pval.v;
-        const sv = val.v;
-        switch (pattern.op) {
-          case '<':  return sv < pv;
-          case '>':  return sv > pv;
-          case '<=': return sv <= pv;
-          case '>=': return sv >= pv;
-          case '==': return this.equals(val, pval);
-          case '<>': return !this.equals(val, pval);
-        }
-        return false;
+        if (pattern.op === '==') return this.equals(val, pval);
+        if (pattern.op === '<>') return !this.equals(val, pval);
+        // The comparison of an expression, with its refusals: `"a"` against
+        // `> 9` fell to `_` here (ZYJS-096).
+        return this.applyOp(pattern.op, val, pval).v;
       }
       case 'literal': {
         const pv = await this.eval(pattern.value, env);
@@ -12723,7 +12498,7 @@ export class Interpreter {
    * owner's again after `giveBack`, unless it was edited or kept meanwhile.
    */
   async evalLent(a, env, lent) {
-    if (a?.type === 'Ident' && !a.hot) {
+    if (a?.type === 'Ident') {
       const v = env.peek(a.name);
       if (v?.own === true) { v.own = LENT; lent.push({ v, by: null }); }
       if (v?.own === LENT) return v;
@@ -12770,7 +12545,7 @@ export class Interpreter {
     const out = [];
     for (let i = 0; i < expr.args.length; i++) {
       const a = expr.args[i];
-      const lent = params[i]?.isOut && a?.type === 'Ident' && !a.hot
+      const lent = params[i]?.isOut && a?.type === 'Ident'
         && outNames.indexOf(a.name) === outNames.lastIndexOf(a.name)
         && !Interpreter.isModuleState(env, a.name);
       out.push(lent ? env.peek(a.name) : await this.eval(a, env));
@@ -12873,6 +12648,7 @@ export class Interpreter {
     // module state is shared and mutable, a local is not.
     const foreign = fn.homeEnv != null && fn.homeEnv !== this.globalEnv;
     const funcEnv = new Env(fn.closureEnv ?? home, fn.closureEnv == null && !foreign);
+    funcEnv.isFrame = true;
     if (fn.captures) {
       for (const [name, value] of fn.captures) funcEnv.def(name, value);
     } else if (fn.body && !foreign) {
@@ -12888,6 +12664,9 @@ export class Interpreter {
       if (!fn._freeNames) {
         fn._freeNames = [...collectIdentNames(fn.body, new Set())]
           .filter(n => !(fn.params ?? []).some(p => (p?.name ?? p) === n));
+        // A name the body marks with `°` is the function's own (MEM-2).
+        const marked = markedNames(fn.body);
+        fn._freeNames = fn._freeNames.filter(n => !marked.has(n));
       }
       for (const name of fn._freeNames) {
         let v;
@@ -13547,13 +13326,15 @@ const CONFUSABLES = new Map([
 const isLatinLetter = c => /^[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]$/.test(c) && c !== '×' && c !== '÷';
 const hex4 = c => 'U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
 
+const NAME_TOKENS = new Set(['IDENT', 'HOT_IDENT', 'PRE_HOT_IDENT']);
+
 /** One warning per confusable character in a name, for an editor to show. */
 export function confusableHints(src) {
   let tokens;
   try { tokens = new Lexer(src).tokenize(); } catch { return []; }
   const out = [];
   for (const t of tokens) {
-    if (t.type !== 'IDENT' || !t.value) continue;
+    if (!NAME_TOKENS.has(t.type) || !t.value) continue;
     // The characters as typed: the value is in NFC (D-20), and a column counted
     // in it misses the place of a name typed decomposed.
     const chars = [...(t.written ?? t.value)];
@@ -13589,7 +13370,7 @@ function lookAlikeNames(tokens) {
   const seen = new Set();
   let afterMember = false;
   for (const t of tokens) {
-    if (t.type === 'IDENT' || t.type === 'ERRCON') {
+    if (NAME_TOKENS.has(t.type) || t.type === 'ERRCON') {
       const name = t.value.startsWith('##') ? t.value.slice(2) : t.value;
       if (name && !afterMember && !seen.has(name)) { seen.add(name); first.push({ name, t }); }
     }
@@ -13802,10 +13583,10 @@ function destroyedReads(ast) {
         if (funcNames.has(s.name)) return st;
         st.delete(s.name); st.set(s.name, s.line); return st;
       case 'VarAssign': expr(s.value, st); st.delete(s.name); return st;
-      case 'Increment': expr({ type: 'Ident', name: s.name, line: s.line, col: s.col ?? null }, st); st.delete(s.name); return st;
+      case 'Increment': expr({ type: 'Ident', name: s.name, ...Checker.posOf(s) }, st); st.delete(s.name); return st;
       // `x += v` reads `x` first, as Rust's `Assignment` of `x + v` does.
       case 'CompoundAssign':
-        expr({ type: 'Ident', name: s.name, line: s.line, col: s.col ?? null }, st);
+        expr({ type: 'Ident', name: s.name, ...Checker.posOf(s) }, st);
         expr(s.value, st); st.delete(s.name); return st;
       case 'TupleDestruct': case 'ArrayDestruct': case 'NamedDestruct': expr(s.value, st); destructNames(s).forEach(n => st.delete(n)); return st;
       case 'Input': st.delete(s.varName); return st;
@@ -14118,7 +13899,9 @@ export function checkSource(src, opts = {}) {
   // Both are about a variable the program plainly meant to use, and Rust reports
   // only the second. Saying both invites the reader to fix the wrong one.
   const quiet = new Set(
-    diagnostics.filter(d => d.code === 'E_VAR' && d.params?.name).map(d => d.params.name));
+    diagnostics.filter(d => (d.code === 'E_VAR' && d.params?.name)
+      // Nor one that is a function's too: that is the mistake.
+      || (d.code === 'E_NAME' && d.params?.both)).map(d => d.params.name));
   if (quiet.size > 0) {
     diagnostics = diagnostics.filter(
       d => !((d.code === 'W_UNUSED' || d.code === 'W_WRITE_ONLY') && quiet.has(d.params?.name)));

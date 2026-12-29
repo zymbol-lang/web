@@ -82,7 +82,7 @@ function firstDiff(a, b, path = '') {
 
 // Only a statement's line is compared: its column reaches the bytecode's `src`
 // table and no output, and zymbol.js does not count columns in graphemes.
-const lines = v => JSON.parse(JSON.stringify(v, (k, x) => (k === 'span' && x ? { line: x.line } : x)));
+const lines = v => JSON.parse(JSON.stringify(v, (k, x) => (k === 'span' && x ? { line: x.line } : typeof x === 'bigint' ? `${x}n` : x)));
 
 const files = targets.flatMap(t => walk(t));
 let same = 0, skipped = 0;

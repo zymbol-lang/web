@@ -5,8 +5,8 @@
 // An opcode is the position of its variant in Rust's `Instruction` enum, which
 // is also the variant index bincode writes for it.
 
-export const ISA_FINGERPRINT = '7a8bc7ad6b5b5e7a';
-export const ISA_SIZE = 177;
+export const ISA_FINGERPRINT = '6254572288b6f4c7';
+export const ISA_SIZE = 178;
 
 // [name, operand types], in declaration order.
 export const OPS = [
@@ -173,20 +173,21 @@ export const OPS = [
   ["PrintAt", ["Reg","Vec<Reg>"]], // 160
   ["EnterTui", []], // 161
   ["ExitTui", []], // 162
-  ["HotInit", ["Reg","HotNeutral"]], // 163
-  ["LoadCliArgs", ["Reg"]], // 164
-  ["DeepSet", ["Reg","Reg","Reg"]], // 165
-  ["DeepSetInPlace", ["Reg","Reg","Reg","StrIdx"]], // 166
-  ["SetOne", ["Reg","Reg","Reg"]], // 167
-  ["SetOneInPlace", ["Reg","Reg","Reg","StrIdx"]], // 168
-  ["IterNextPair", ["Reg","Reg","Reg"]], // 169
-  ["AssertMutable", ["Reg","StrIdx"]], // 170
-  ["ReadKeyMods", ["Reg","Reg","bool"]], // 171
-  ["ShowCursor", ["Reg"]], // 172
-  ["TryCause", ["Reg","Reg","Reg"]], // 173
-  ["DetachAt", ["Reg","Reg","Reg","bool"]], // 174
-  ["AssertAppend", ["Reg","Reg"]], // 175
-  ["Halt", []], // 176
+  ["HotInit", ["Reg","Reg","HotNeutral"]], // 163
+  ["HotCheck", ["Reg","StrIdx"]], // 164
+  ["LoadCliArgs", ["Reg"]], // 165
+  ["DeepSet", ["Reg","Reg","Reg"]], // 166
+  ["DeepSetInPlace", ["Reg","Reg","Reg","StrIdx"]], // 167
+  ["SetOne", ["Reg","Reg","Reg"]], // 168
+  ["SetOneInPlace", ["Reg","Reg","Reg","StrIdx"]], // 169
+  ["IterNextPair", ["Reg","Reg","Reg"]], // 170
+  ["AssertMutable", ["Reg","StrIdx"]], // 171
+  ["ReadKeyMods", ["Reg","Reg","bool"]], // 172
+  ["ShowCursor", ["Reg"]], // 173
+  ["TryCause", ["Reg","Reg","Reg"]], // 174
+  ["DetachAt", ["Reg","Reg","Reg","bool"]], // 175
+  ["AssertAppend", ["Reg","Reg"]], // 176
+  ["Halt", []], // 177
 ];
 
 export const OP = Object.freeze(Object.fromEntries(OPS.map(([n], i) => [n, i])));

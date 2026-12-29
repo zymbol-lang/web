@@ -64,19 +64,6 @@ export function expr(n) {
 
 function ident(name, hot = false, pre = false) { return { k: 'Identifier', name, hot, pre_hot: pre }; }
 
-const isSentinel = n => n?.type === 'Ident' && n.hot === true && n.name === '';
-/** The name an expression starts with, where a prefix `°` lands. */
-function markPreHot(n) {
-  while (n) {
-    if (n.type === 'Ident') { n.preHot = true; return; }
-    n = n.type === 'BinOp' ? n.left
-      : n.type === 'CollectionOp' || n.type === 'NavIndex' || n.type === 'FieldAccess' ? n.obj
-      : n.type === 'ImplicitConcat' || n.type === 'JuxtaConcat' ? n.items[0]
-      : n.type === 'Pipe' ? n.value
-      : null;
-  }
-}
-
 function concatChain(items) {
   let acc = expr(items[0]);
   for (let i = 1; i < items.length; i++) acc = { k: 'Binary', op: 'Concat', left: acc, right: expr(items[i]) };
@@ -93,14 +80,7 @@ function exprBare(n) {
     }
     case 'UnaryOp': return { k: 'Unary', op: UN[n.op] ?? fail('unary op', n), operand: expr(n.operand) };
     case 'JuxtaConcat': case 'ImplicitConcat': {
-      // `°x + 1` arrives as the prefix sentinel (an unnamed hot name) and the
-      // expression it governs; Rust has one name marked `pre_hot` instead.
-      const items = n.items;
-      if (items.length >= 2 && isSentinel(items[0])) {
-        markPreHot(items[1]);
-        return items.length === 2 ? expr(items[1]) : concatChain(items.slice(1));
-      }
-      return concatChain(items);
+      return concatChain(n.items);
     }
     case 'Array': return { k: 'ArrayLiteral', elements: n.items.map(expr), declared_mixed: !!n.declaredMixed };
     case 'Tuple':
@@ -317,43 +297,36 @@ function pattern(p) {
 
 // ── Statements ────────────────────────────────────────────────────────────────
 
-function isPreHotSentinel(s) {
-  return s.type === 'ExprStmt' && s.expr?.type === 'Ident' && s.expr.name === '' && s.expr.hot === true;
-}
-
-/** A list of zymbol.js statements into Rust's: one may become two (`>> x ¶`),
- *  and a prefix `°` sentinel merges into the assignment after it. */
+/** A list of zymbol.js statements into Rust's: one may become two (`>> x ¶`). */
 export function stmtList(list) {
   const out = [];
-  let preHot = false;
   for (const s of list) {
     if (s.type === 'Import' || s.type === 'ExportDecl') continue;
-    if (isPreHotSentinel(s)) { preHot = true; continue; }
-    const r = stmt(s, preHot);
-    preHot = false;
+    const r = stmt(s);
     if (Array.isArray(r)) out.push(...r); else if (r) out.push(r);
   }
   return out;
 }
 
-function assignment(s, name, value, sugar, preHot, hot = !!s.hot) {
-  return { k: 'Assignment', name, value, span: spanOf(s), hot, pre_hot: preHot, sugar };
+function assignment(s, name, value, sugar) {
+  return { k: 'Assignment', name, value, span: spanOf(s), hot: !!s.hot, pre_hot: !!s.preHot,
+    anchor: s.anchor === 'above' ? 'Above' : s.anchor === 'loop' ? 'Loop' : null, sugar };
 }
 
-function stmt(s, preHot = false) {
+function stmt(s) {
   const span = spanOf(s);
   switch (s.type) {
-    case 'VarAssign': return assignment(s, s.name, expr(s.value), null, preHot);
+    case 'VarAssign': return assignment(s, s.name, expr(s.value), null);
     case 'CompoundAssign': {
       const op = BIN[s.op.replace('=', '')] ?? fail('compound op', s);
-      return assignment(s, s.name, { k: 'Binary', op, left: ident(s.name), right: expr(s.value) }, { k: 'Compound', _: [op] }, preHot);
+      return assignment(s, s.name, { k: 'Binary', op, left: ident(s.name), right: expr(s.value) }, { k: 'Compound', _: [op] });
     }
     case 'Increment': {
       const inc = s.op === '++';
       return assignment(s, s.name, { k: 'Binary', op: inc ? 'Add' : 'Sub', left: ident(s.name), right: { k: 'Literal', value: { t: 'Int', v: 1 } } },
-        inc ? 'Increment' : 'Decrement', preHot);
+        inc ? 'Increment' : 'Decrement');
     }
-    case 'InPlaceEdit': return assignment(s, s.name, expr(s.expr), 'InPlaceEdit', preHot);
+    case 'InPlaceEdit': return assignment(s, s.name, expr(s.expr), 'InPlaceEdit');
     case 'ConstAssign': return { k: 'ConstDecl', name: s.name, value: expr(s.value), span };
     case 'Output': {
       // Rust's `¶` and `\\` are statements of their own, with their own position.

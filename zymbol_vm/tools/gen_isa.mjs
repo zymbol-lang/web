@@ -107,8 +107,15 @@ function checkMachine() {
   const rare = text.slice(rareAt, text.indexOf('\n  }\n', rareAt));
   const numbers = t => [...t.matchAll(/case (\d+):/g)].map(m => m[1]).sort((x, y) => x - y).join(' ');
   if (numbers(sent[1]) !== numbers(rare)) problems.push(`the dispatch sends ${numbers(sent[1])} to rare(), which has ${numbers(rare)}`);
+  let group = [];
   for (const line of (dispatch + rare).split('\n')) {
     const nums = [...line.matchAll(/case (\d+):/g)].map(m => Number(m[1]));
+    // `ins.op === 168` inside a case tells its own opcodes apart: one that is not
+    // of the group is a number an inserted instruction left behind.
+    if (nums.length > 0) group = nums;
+    for (const m of line.matchAll(/ins\.op === (\d+)/g)) {
+      if (!group.includes(Number(m[1]))) problems.push(`\`ins.op === ${m[1]}\` inside case ${group.join('/')}: it can never be true`);
+    }
     if (nums.length === 0) continue;
     const comment = line.match(/\/\/\s*(.*)$/);
     const names = comment ? comment[1].match(/[A-Z][A-Za-z]*/g) ?? [] : [];

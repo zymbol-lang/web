@@ -64,7 +64,7 @@ export function parseDebug(text) {
       const m = /^-?(inf|NaN|[0-9]+(\.[0-9]+)?(e[-+]?[0-9]+)?)/.exec(text.slice(i, i + 64));
       i += m[0].length;
       const t = m[0];
-      return t === 'inf' ? Infinity : t === '-inf' ? -Infinity : t === 'NaN' ? NaN : (t.includes('.') || t.includes('e') ? { float: Number(t) } : Number(t));
+      return t === 'inf' ? Infinity : t === '-inf' ? -Infinity : t === 'NaN' ? NaN : (t.includes('.') || t.includes('e') ? { float: Number(t) } : Number.isSafeInteger(Number(t)) ? Number(t) : BigInt(t));
     }
     const name = ident();
     if (name === 'true') return true;
