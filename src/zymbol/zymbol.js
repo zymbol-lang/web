@@ -3843,10 +3843,10 @@ export class Parser {
         return { type: 'CollectionOp', op: '$-', obj: left, arg: this.parseUnary(true) };
 
       case 'DFINDALL':
-        return { type: 'CollectionOp', op: '$??', obj: left, arg: this.parseUnary() };
+        return { type: 'CollectionOp', op: '$??', obj: left, arg: this.parseUnary(true) };
 
       case 'DCONTAINS':
-        return { type: 'CollectionOp', op: '$?', obj: left, arg: this.parseUnary() };
+        return { type: 'CollectionOp', op: '$?', obj: left, arg: this.parseUnary(true) };
 
       case 'DUPDATE':
         this.eat('LBRACKET');
@@ -3915,10 +3915,10 @@ export class Parser {
           return { type: 'CollectionOp', op: '$~~', obj: left, from, to, count }; }
 
       case 'DSPLIT':
-        return { type: 'CollectionOp', op: '$/', obj: left, arg: this.parseUnary() };
+        return { type: 'CollectionOp', op: '$/', obj: left, arg: this.parseUnary(true) };
 
       case 'DREPEAT':
-        return { type: 'CollectionOp', op: '$*', obj: left, arg: this.parseUnary() };
+        return { type: 'CollectionOp', op: '$*', obj: left, arg: this.parseUnary(true) };
 
       case 'DCONCATBUILD': {
         const opLine = this.toks[this.pos - 1].line;
