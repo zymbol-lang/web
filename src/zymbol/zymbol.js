@@ -3810,7 +3810,7 @@ export class Parser {
           throw new ZyStaticError('$--[position:count] is retired — use $-[start..end] instead', this.peek(),
             'v0.0.2: s$--[0:6] → s$-[0..6]');
         }
-        return { type: 'CollectionOp', op: '$--', obj: left, arg: this.parseUnary() };
+        return { type: 'CollectionOp', op: '$--', obj: left, arg: this.parseUnary(true) };
 
       case 'DREMOVE':
         // `$-[` in one piece; `$- [5, 6]` takes that value out.
@@ -3839,7 +3839,8 @@ export class Parser {
             'remove syntax: $-[index], $-[start..end], or $-[start:count]');
           return { type: 'CollectionOp', op: '$-[i]', obj: left, index: from };
         }
-        return { type: 'CollectionOp', op: '$-', obj: left, arg: this.parseUnary() };
+        // As in `$+`: `a$- 1$- 2` takes out two (it was `a$- (1$- 2)`).
+        return { type: 'CollectionOp', op: '$-', obj: left, arg: this.parseUnary(true) };
 
       case 'DFINDALL':
         return { type: 'CollectionOp', op: '$??', obj: left, arg: this.parseUnary() };
@@ -6415,7 +6416,8 @@ export class Checker {
    * (MEM-4) are not crossings at all.
    */
   checkReachOutOfScope(name, usageLine) {
-    if (!this.crossesStrongBoundary(name)) return;
+    // Of a `_name` the lookup has said it already: one mistake, one error.
+    if (name.startsWith('_') || !this.crossesStrongBoundary(name)) return;
     // A code of its own: the playground renders `chk.<code>`, and under
     // E_SCOPE it showed the underscore sentence for this one (ZYJS-031).
     this.error('E_SCOPE_FN', `'${name}' is read from outside this function`, usageLine,
@@ -6444,6 +6446,24 @@ export class Checker {
   }
 
   /**
+   * Whether a write to the `_name` here is a function's first of a name the file
+   * has too: a function is a strong environment (MEM-6), so what it writes is its
+   * own, with or without the `_` (MEM-2, decided 2026-12-29). A constant is global
+   * and a write to it is refused; a module's `_name` stays refused, because there a
+   * write to a plain name is one to the module's state (MEM-4). `declared_around`
+   * in Rust.
+   */
+  takesOwn(name) {
+    if (!name?.startsWith('_')) return false;
+    for (let k = this.stack.length - 1, crossed = false; k >= 0; k--) {
+      const rec = this.stack[k].vars.get(name);
+      if (rec) return crossed && !this.stack[k].moduleScope && !rec.isConst;
+      if (this.stack[k].strong) crossed = true;
+    }
+    return false;
+  }
+
+  /**
    * Find a visible name and mark it read — or, with `write`, written: a write is
    * not a use, and a name written and never read is reported (ZYJS-052).
    */
@@ -6456,8 +6476,10 @@ export class Checker {
         // that crosses at least one non-funcBoundary scope to reach the definition.
         // The rule is over variables (GUIDE § 4): a function declaration is not one,
         // and both Rust engines call a file-level `_f()` from any block (BUG-GOL-002).
-        // `_k°` written in an inner block is the loop's all the same.
-        if (name.startsWith('_') && i < this.stack.length - 1 && !frame.moduleScope
+        // `_k°` written in an inner block is the loop's all the same. A module's
+        // is no exception: GUIDE § 4 makes a `_name` invisible to what is inside,
+        // and here its functions read it and lost what they wrote.
+        if (name.startsWith('_') && i < this.stack.length - 1
             && !frame.vars.get(name)?.isFn && !frame.vars.get(name)?.fromInner) {
           const crossedNonBoundary = this.stack.slice(i + 1).some(f => !f.funcBoundary);
           if (crossedNonBoundary) {
@@ -6662,7 +6684,7 @@ export class Checker {
   checkBlock(stmts) {
     if (!Array.isArray(stmts)) return;
     for (const s of stmts) {
-      if (s?.type === 'FuncDecl') this.define(s.name, s, false);
+      if (s?.type === 'FuncDecl') this.define(s.name, s, false, true);
     }
     for (const s of stmts) this.checkStmt(s);
   }
@@ -6686,13 +6708,16 @@ export class Checker {
           // `lookup` marked it used, so an unused constant never warned
           // (GLB-061). Constants are global (MEM-1), so no boundary matters here.
           if (this.peekVar(stmt.name)?.isConst) {
+            // A `_K` from outside is out of reach before it is a constant.
+            if (stmt.name.startsWith('_') && this.lookup(stmt.name, stmt, true)?.isScope) return;
             this.error('E_CONST', `cannot reassign constant '${stmt.name}'`, stmt, { name: stmt.name }, Checker.HELP_CONST);
             return;
           }
           // The lookup still refuses a `_name` written from an inner block;
           // what it marks is a write, not a read (ZYJS-052): it marked the
           // name used, so a variable written twice and never read was silent.
-          const rec = this.lookup(stmt.name, stmt, true);
+          const rec = this.takesOwn(stmt.name) ? null : this.lookup(stmt.name, stmt, true);
+          if (rec?.isScope) return;   // refused, and no variable here
           if (rec && rec !== prior) rec.assigned = false;
         }
         this.defineOrKeep(stmt.name, stmt, false);
@@ -6705,7 +6730,7 @@ export class Checker {
         // A constant is declared once. This engine printed the second value and
         // said nothing; the rule lives in the analyzer, where `check` sees it,
         // the same place `C = 2` is refused (D5, GLB-019 C).
-        const prior = this.lookup(stmt.name, stmt);
+        const prior = this.takesOwn(stmt.name) ? null : this.lookup(stmt.name, stmt);
         if (prior?.isConst) {
           this.error('E_CONST_REDECL', `constant '${stmt.name}' already declared`, stmt, { name: stmt.name },
             'a constant is declared once; use a different name');
@@ -6785,7 +6810,7 @@ export class Checker {
             'a function lives as long as the program; only a variable can be destroyed');
           else if (info.isAlias) this.error('E_DESTROY_ALIAS', `cannot destroy module alias '${name}'`, stmt, { name },
             'a module alias lives as long as the program; only a variable can be destroyed');
-          else if (this.crossesStrongBoundary(name)) this.error('E_DESTROY_SCOPE', `'${name}' is destroyed from outside this function`, stmt, { name },
+          else if (!name.startsWith('_') && this.crossesStrongBoundary(name)) this.error('E_DESTROY_SCOPE', `'${name}' is destroyed from outside this function`, stmt, { name },
             'a function is a self-contained space: it can end the life of its own names, never of one it cannot see');
           // GLB-008: the name is NOT removed here. Deleting it made every later
           // use an `undefined variable`, which refuses correct programs — a `\`
@@ -7031,13 +7056,10 @@ export class Checker {
         // unreported and the module simply ran — MM-4, which the Rust engines
         // settled in v0.0.8 by giving a module the same gate as the entry file.
         // Analysed in the current frame, not a nested one: the module body *is*
-        // the module's root scope, and its `_private` helpers are visible to the
-        // module's own functions. Pushing a frame here put a non-boundary scope
-        // between a `_name` and its use, which is exactly what the underscore
-        // rule refuses.
-        // `moduleScope`: a `_name` declared here is module-private, not
-        // block-local, so the module's own functions may read it — the same
-        // distinction `Env` makes with `isModuleScope` at run time.
+        // the module's root scope, and its `_private` helpers — functions, which
+        // the underscore rule is not about — are visible to the module's own.
+        // `moduleScope`: a variable declared here is the module's state, which
+        // its functions read and write (MEM-4).
         //
         // Warnings raised inside are dropped: what MM-4 asks for is the error
         // gate, and this engine's `unused variable` analysis reports a false
@@ -7420,6 +7442,10 @@ export class Checker {
             this.checkOutMarks(expr.callee, this.funcOutSlots.get(expr.callee) ?? [],
                                expr.args ?? [], at);
           }
+          // Calling a lambda is reading the variable that holds it, and one of the
+          // file is out of reach (MEM-2, decided 2026-12-29): `xs$> dbl` was
+          // refused here and `dbl(a)` was not.
+          else if (!info.isScope) this.checkReachOutOfScope(expr.callee, at);
         } else {
           if (expr.callee && typeof expr.callee === 'object') this.checkExpr(expr.callee);
           for (const a of (expr.args ?? [])) this.checkExpr(a);
@@ -13899,7 +13925,7 @@ export function checkSource(src, opts = {}) {
   // Both are about a variable the program plainly meant to use, and Rust reports
   // only the second. Saying both invites the reader to fix the wrong one.
   const quiet = new Set(
-    diagnostics.filter(d => (d.code === 'E_VAR' && d.params?.name)
+    diagnostics.filter(d => ((d.code === 'E_VAR' || d.code === 'E_FUNC') && d.params?.name)
       // Nor one that is a function's too: that is the mistake.
       || (d.code === 'E_NAME' && d.params?.both)).map(d => d.params.name));
   if (quiet.size > 0) {
